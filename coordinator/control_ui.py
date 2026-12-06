@@ -5,7 +5,6 @@ import logging
 import re
 import time
 
-from .extension import optional
 
 
 CANCEL_DATA = re.compile(r'envelope:(\d{1,18}):cancel\Z')
@@ -179,13 +178,7 @@ def control_report(store, topic, text, command, args, reply_to=None):
     if command == '/secrets':
         return view(store, topic, 'secrets:0', reply_to, prefix)
     if command == '/projects':
-        return _projects(store, topic, reply_to, prefix, text=None if args else text)
-    if command == '/help' and args:
-        from .controls import _help
-        text = _help(store)
-    if command == '/health' and args:
-        from .control_api import call
-        text = call(store, 'health.show', {}, topic=topic, source='telegram', message=reply_to).text
+        return _projects(store, topic, reply_to, prefix, text=text)
     rows = [[_view('Accounts', 'accounts:0')]] if command == '/health' else []
     emit(store, topic, (prefix + '\n\n' if prefix else '') + text, rows, reply_to,
          where=' '.join([command] + [str(a) for a in args]))
@@ -275,7 +268,7 @@ def _accounts_view(store, page):
                     line += ' · same login as ' + _plain(account_label(store, first))
             lines.append(line)
         named = {group: _plain(account_label(store, pick)) if pick else 'automatic' for group, pick in picks.items()}
-        lines[0] = ('\n**Claude** (left: week · Fable)\n'
+        lines[0] = ('\n**Claude** (week · Fable, resets in)\n'
                     + ('Fable: %s · Other models: %s\n' % (named['fable'], named['other']) if any(picks.values())
                        else 'Automatic\n') + lines[0])
     if codex:
@@ -285,19 +278,19 @@ def _accounts_view(store, page):
             buttons.append((_ACCOUNT_BUTTONS.get(mark, _ACCOUNT_BUTTONS[None]), 'ChatGPT', broker.label(alias), alias))
             lines.append(line)
         lines[start] = ('\n**ChatGPT** · auto-switch ' + ('on' if broker.automatic() else 'off')
-                        + ' (usage left)\n' + lines[start])
-    antigravity = optional('antigravity_accounts')
+                        + ' (left, resets in)\n' + lines[start])
+    from . import antigravity_accounts
     start = len(lines)
-    for alias, mark, line in antigravity.lines(store) if antigravity else []:
+    for alias, mark, line in antigravity_accounts.lines(store):
         buttons.append((_ACCOUNT_BUTTONS.get(mark, _ACCOUNT_BUTTONS[None]), 'Antigravity', alias, alias))
         lines.append(line)
     if len(lines) > start:
-        lines[start] = '\n' + antigravity.HEADING + '\n' + lines[start]
+        lines[start] = '\n' + antigravity_accounts.HEADING + '\n' + lines[start]
     opencode = opencode_subscription.card(store)
     if opencode:
         lines.append('\n' + opencode)
-    routing = optional('routing')
-    tail = [routing.order_line(routing.Brokers(store))] if routing is not None else []
+    from . import routing
+    tail = [routing.order_line(routing.Brokers(store))]
     if claude and not next_alias:
         tail.append('No Claude account can take work now.')
     if record:
@@ -385,7 +378,8 @@ def _remove_view(store, alias):
     signed = account_authenticated(store, alias, provider)
     detail = ''
     if provider == 'antigravity' and signed:
-        detail = optional('antigravity_accounts').card(store, alias) + '\n\n'
+        from .antigravity_accounts import card
+        detail = card(store, alias) + '\n\n'
     text = (detail + 'Remove %s from Torii? ' % _plain(signin_label(store, alias, provider))
             + ('New work moves to your other accounts. ' if signed else "It's signed out, so no work uses it. ")
             + ('Its profile folder goes to the Trash.' if provider == 'antigravity' else
@@ -423,12 +417,12 @@ def _settings_view(store):
         until = broker.earliest_reset()
         quota = (' · the active Codex account %s is ' % (_plain(broker.label(active)) if active else 'none') +
                  ('limited, back in ' + _until(until) if until else 'unavailable'))
-    routing = optional('routing')
+    from .routing import table_lines
     text = '\n'.join(['**Models**']
                      + [_MODEL_TITLES[role] + ': ' + _plain(_model_value(store, role)) for role in _MODEL_TITLES]
                      + ['Codex: ' + ('on' if enabled else 'off') + quota]
                      + _opencode_line(store)
-                     + (routing.table_lines(store) if routing is not None else [])
+                     + table_lines(store)
                      + ['Worker and Codex changes apply to future dispatches. '
                         'The coordinator change applies at its next launch.'])
     return text, ([[_view(title, 'model:' + role)] for role, title in _MODEL_TITLES.items()]

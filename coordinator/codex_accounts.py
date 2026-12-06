@@ -178,21 +178,21 @@ def full_windows(usage):
             and not (_number(window.get('resets_at')) and window['resets_at'] <= now)]
 
 
-def window_name(key, window, *, reset=False):
+def window_name(key, window):
     minutes = window.get('window_minutes')
     if not _number(minutes):
         minutes = 7 * DAY_MINUTES if key == 'seven_day' else 300
     if minutes == 7 * DAY_MINUTES:
-        return 'week' if reset else 'weekly'
+        return 'weekly'
     if minutes == 30 * DAY_MINUTES:
-        return 'month' if reset else 'monthly'
+        return 'monthly'
     if minutes % DAY_MINUTES == 0:
         name = f'{minutes / DAY_MINUTES:g}-day'
     elif minutes % 60 == 0:
         name = f'{minutes / 60:g}-hour'
     else:
         name = f'{minutes:g}-minute'
-    return name + ' window' if reset else name
+    return name
 
 
 def usage_line(usage):
@@ -757,7 +757,7 @@ class CodexBroker:
             lines.append('Banked usage resets on this account: %d.' % snapshot['resets_available'])
         lines.append('Other Codex accounts:\n' + '\n'.join(self.headroom(other) for other in sorted(
             others, key=lambda name: self.label(name).casefold())) if others else 'No other Codex account is signed in.')
-        redeem = 'To use a banked reset, tap Reset in /accounts or ask the coordinator to call account.redeem.'
+        redeem = 'To use a banked reset, ask the coordinator to call account.redeem.'
         parent_paused = bool(self.store.get('coordinator_account_retry_at') and alias == self.active())
         if parent_paused:
             lines.append('The main chat waits until an account has allowance or credits.' if self.automatic() else

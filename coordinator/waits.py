@@ -846,14 +846,16 @@ def _pr_checked(store, identifier, proof, outcome, check, detail, now):
     return True
 
 
+def _check_later(store, wait, now, detail=None):
+    store.db.execute("UPDATE waits SET checks=checks+1,next_check=?,updated=?,detail=COALESCE(?,detail) WHERE id=? AND state='armed'", (now + 900, now, detail, wait))
+
+
 def _pr_unavailable(store, identifier, now, not_found=False, moved=None):
     item = store.wait_get(identifier)
     if not item or item['state'] != 'armed':
         return
-    detail = item['detail']
-    detail['not_found'] = detail.get('not_found', 0) + 1 if not_found else 0
-    store.db.execute('UPDATE waits SET checks=checks+1,next_check=?,updated=?,detail=? WHERE id=?',
-                     (now + 900, now, json.dumps(detail), identifier))
+    detail = dict(item['detail'], not_found=item['detail'].get('not_found', 0) + 1 if not_found else 0)
+    _check_later(store, identifier, now, json.dumps(detail))
     if not moved and detail['not_found'] < 3:
         problems.record(store, 'waits', 'github-pr-unavailable', 'Not found' if not_found else 'Invalid PR observation')
         return True
@@ -915,8 +917,7 @@ async def _poll_repository(store, now, repository, items):
         failed = time.time()
         with store.transaction():
             for item in items:
-                store.db.execute("""UPDATE waits SET next_check=?,checks=checks+1,updated=?
-                    WHERE id=? AND state='armed'""", (failed + 900, failed, item['id']))
+                _check_later(store, item['id'], failed)
         raise
     for item in due:
         number = PR.fullmatch(item['detail']['url'])[2]
@@ -939,8 +940,7 @@ async def _poll_repository(store, now, repository, items):
             result = store.wait_hook('pr-trigger-failed', _pr_checked, store, item['id'], proof, outcome, check, detail, now)
         if result is None:
             with store.transaction():
-                store.db.execute("UPDATE waits SET next_check=? WHERE id=? AND state='armed'",
-                                 (time.time() + 900, item['id']))
+                store.db.execute("UPDATE waits SET next_check=? WHERE id=? AND state='armed'", (time.time() + 900, item['id']))
 
 
 async def update_landed(updater, armed=False):

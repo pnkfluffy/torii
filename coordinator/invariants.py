@@ -19,6 +19,8 @@ CHECKS = (
     ('worker-temp', 3600, "SELECT MIN(w.updated) FROM worker_temp_state s JOIN workers w ON w.id=s.worker WHERE s.pending!=0 AND w.status IN ('done','interrupted')"),
     ('sweep', DAY, 'SELECT MIN(since) FROM sweep_failures WHERE failed>?'),
     ('finish', 21600, "SELECT MIN(s.created) FROM tasks t JOIN task_stamps s ON s.task=t.id AND s.iteration=t.iteration AND s.stage=t.finish WHERE t.status='open'"),
+    ('parent-orphan', 1800, "SELECT MIN(m.turn_started) FROM messages m WHERE m.kind='owner' AND m.delivered='received' "
+                            "AND m.turn_started>? AND NOT EXISTS (SELECT 1 FROM parent_reply_owners p WHERE p.message=m.id)"),
 )
 PENDING_TEXT = {
     'record-missing': 'Closed jobs without a record after 10 min',
@@ -26,6 +28,7 @@ PENDING_TEXT = {
     'worker-temp': 'Finished workers with temporary files not cleared after 1 h',
     'sweep': 'Periodic cleanup has failed for over a day',
     'finish': 'Jobs reached their finish stage but are still open after 6 h',
+    'parent-orphan': 'Owner messages started a chat agent turn but got no reply or notice after 30 min',
 }
 PENDING_JOBS = {
     'outbox': 'SELECT task AS id, MIN(created) AS since FROM outbox WHERE delivered=0 AND retired=0 AND task IS NOT NULL GROUP BY task',
@@ -123,7 +126,7 @@ def pending_check(store, now, code, budget, query):
     if code == 'record-missing':
         check_missing_records(store, now, budget)
         return
-    oldest = store.db.execute(query, (recent(now),) if code == 'sweep' else ()).fetchone()[0]
+    oldest = store.db.execute(query, (recent(now),) if code in ('sweep', 'parent-orphan') else ()).fetchone()[0]
     if oldest is not None and oldest <= now - budget:
         notice(store, code, pending_text(store, code, budget, now), now)
 

@@ -419,14 +419,15 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(records_redact.redact('Deploy with ' + secret)[1], 0)
         clean = closed(self.store, 'Clean job')
         dirty = closed(self.store, 'Deploy with ' + secret)
+        other = closed(self.store, 'Rotate ' + secret)
         self.store.vault = Vault([secret])
         with patch.object(records, 'sync_async', direct):
             result = asyncio.run(records.commit_tick(self.store, {}))
-        self.assertEqual(result['blocked'], [self.relative(self.store, dirty, '')])
+        self.assertEqual(sorted(result['blocked']), sorted(self.relative(self.store, job, '') for job in (dirty, other)))
         log = self.git(self.store, 'log', '-p')
         self.assertNotIn(secret, log)
         self.assertIn(self.relative(self.store, clean), log)
-        self.assertEqual(self.problems('commit-blocked'), 1)
+        self.assertEqual(self.problems('commit-blocked'), 2)
 
     def test_known_value_in_history_blocks_the_first_push(self):
         secret = 'plain-known-value-' + 'q' * 12

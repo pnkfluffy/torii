@@ -1,7 +1,6 @@
 """Write, restore, and check closed-job records and settings."""
 
 import json
-import hashlib
 import logging
 import os
 import re
@@ -385,11 +384,8 @@ def check(store, known=None, config_known=None):
     differences = [{'id': row['task'], 'round': row['k'], 'fields': ['missing']} for row in missing]
     differences += [{'id': row['task'], 'round': row['k'], 'fields': ['unwritten']} for row in store.db.execute(UNWRITTEN)
                     if (row['task'], row['k']) not in {(item['task'], item['k']) for item in missing}]
-    if not (root / 'settings.json').exists() and not (root / 'rules.json').exists() and store.get('records_config_projection') is None:
+    if not (root / 'settings.json').exists() and not (root / 'rules.json').exists():
         write_config(store, config_known)
-        with store.transaction():
-            store.put('records_config_projection', hashlib.sha256(
-                json.dumps(config_files(store, config_known), sort_keys=True, ensure_ascii=False).encode()).hexdigest())
     for name, content in config_files(store, config_known).items():
         try:
             actual = (root / name).read_text(encoding='utf-8')

@@ -312,6 +312,26 @@ class ParentProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item['id'] for item in self.store.messages_pending()], [row['id']])
         self.assertEqual(self.store.get('coordinator_provider'), 'codex')
 
+    async def test_a_failed_fallback_start_keeps_the_previous_conversation(self):
+        self.claude(limited=True)
+        old = str(uuid.uuid4())
+        row = self.store.message_save('Atlas', 'owner', 'waiting')
+        self.store.message_sending(row['id'])
+        self.store.message_delivered(row['id'], 'uncertain')
+        saved = {'coordinator_session': old, 'coordinator_provider': 'claude', 'coordinator_fresh': True,
+                 'coordinator_switch': None, 'coordinator_opencode': {'account': 'kept'},
+                 'coordinator_antigravity': {'account': 'kept'}, 'coordinator_lost': [row['id']]}
+        for error in (RuntimeError('Provider host did not become ready'), AccountsUnavailable(None)):
+            with self.subTest(error=type(error).__name__):
+                with self.store.db:
+                    for name, value in saved.items():
+                        self.store.put(name, value)
+                with patch('coordinator.codex_session.CodexCoordinatorSession.start', AsyncMock(side_effect=error)), \
+                        self.assertRaises((RuntimeError, AccountsUnavailable)):
+                    await parent.start(self.store, self.runner, self.root, 'model', 'policy')
+                self.assertEqual({name: self.store.get(name) for name in saved}, saved)
+                self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM messages WHERE kind='callback'").fetchone()[0], 0)
+
     async def test_claude_activation_race_returns_to_the_saved_codex_thread(self):
         self.claude()
         old = str(uuid.uuid4())

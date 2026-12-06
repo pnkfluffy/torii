@@ -317,10 +317,8 @@ class Service:
                         "I'll check again every five minutes.") % alias
             text += ' No other agent of its queue can take it now. Your messages are saved.'
         elif error.provider == 'antigravity':
-            from .extension import optional
-            antigravity_accounts = optional('antigravity_accounts')
-            held = (antigravity_accounts is not None and error.alias
-                    and antigravity_accounts.AntigravityBroker(self.store).held(error.alias))
+            from .antigravity_accounts import AntigravityBroker
+            held = error.alias and AntigravityBroker(self.store).held(error.alias)
             reason = 'out_of_usage' if held else 'unavailable'
             text = ('This chat is paused: no Antigravity account can run its model now%s. '
                     "I'll continue when an Antigravity account has usage again. "
@@ -1957,9 +1955,8 @@ class Service:
         freeze = self.updater.freeze
         if freeze is not None:
             loops.insert(3, ('update_freeze', lambda: freeze.run()))
-        antigravity = extension.optional('antigravity_accounts')
-        if antigravity is not None:
-            loops.append(('antigravity_accounts', lambda: antigravity.monitor(self.store)))
+        from .antigravity_accounts import monitor
+        loops.append(('antigravity_accounts', lambda: monitor(self.store)))
         loops.append(('group_setup', self.group_setup))
         if not self.pair_only:
             loops += [('feed', self.feed), ('workers', self.workers_loop), ('controls', self.controls),

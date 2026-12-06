@@ -73,6 +73,49 @@ class ModelAwareAccountTests(AccountTestsSupport, unittest.IsolatedAsyncioTestCa
         for model in ('opus', 'fable', 'native-default'):
             self.assertEqual(self.broker.select(model=model), 'second')
 
+    async def test_a_managed_refusal_waits_one_rejection_hold_before_the_same_account_is_ready(self):
+        launches = []
+
+        async def run(provider, prompt, cwd, sid, account_alias=None, **options):
+            launches.append(account_alias)
+            return RunResult(sid, error='limit', failure_code='quota_limited', quota_limited=True,
+                             rate_limit_info=None, transcript_path=str(self.transcript), managed=True)
+
+        worker = {'model': 'opus', 'session': self.sid, 'fresh': 0}
+        start = time.time()
+        result = await self.broker.run(run, 'claude', 'work', self.root, self.sid, fresh=False, model='opus')
+        self.assertTrue(result.quota_limited)
+        self.assertEqual(sorted(launches), ['primary', 'second'])
+        self.assertFalse(await self.broker.ready(worker))
+        self.assertGreaterEqual(self.broker.reset(worker), start + AccountBroker.REJECTION_HOLD_SECONDS)
+        with patch('time.time', return_value=start + AccountBroker.REJECTION_HOLD_SECONDS + 1):
+            self.assertTrue(await self.broker.ready(worker))
+
+    async def test_a_managed_refusal_keeps_a_longer_recorded_hold(self):
+        until = time.time() + 86400
+        with self.store.db:
+            self.broker.hold('primary', until, 'quota', 'seven_day')
+            self.broker.hold_refusal('primary')
+        self.assertEqual(self.store.get('account_blocks')['primary']['until'], until)
+
+    async def test_a_managed_opus_refusal_holds_an_account_that_has_only_a_fable_hold(self):
+        start = time.time()
+        with self.store.db:
+            self.broker.hold('primary', start + 86400, 'quota', 'seven_day_fable')
+            self.broker.hold('second', start + 86400, 'quota', 'seven_day_fable')
+
+        async def run(provider, prompt, cwd, sid, account_alias=None, **options):
+            return RunResult(sid, error='limit', failure_code='quota_limited', quota_limited=True,
+                             rate_limit_info=None, transcript_path=str(self.transcript), managed=True)
+
+        worker = {'model': 'opus', 'session': self.sid, 'fresh': 0}
+        self.assertTrue(await self.broker.ready(worker))
+        await self.broker.run(run, 'claude', 'work', self.root, self.sid, fresh=False, model='opus')
+        self.assertFalse(await self.broker.ready(worker))
+        self.assertGreaterEqual(self.broker.reset(worker), start + AccountBroker.REJECTION_HOLD_SECONDS)
+        with patch('time.time', return_value=start + AccountBroker.REJECTION_HOLD_SECONDS + 1):
+            self.assertTrue(await self.broker.ready(worker))
+
     def third_account(self):
         directory = self.root / 'third'
         directory.mkdir()

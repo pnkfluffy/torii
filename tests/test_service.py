@@ -766,15 +766,11 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(row['kind'] in ('event', 'worker_result') for row in self.store.messages_pending()))
         self.assertEqual(self.telegram.sent, [])
 
-    async def test_named_codex_reset_is_queued_then_refused_below_99_percent(self):
-        from coordinator import control_api
+    async def test_queued_codex_reset_is_refused_below_99_percent(self):
         self.store.put('codex_accounts', {'gpt': {'config_dir': str(self.root), 'enabled': True}})
         self.store.put('codex_account_status', {'gpt': {'identity': {'logged_in': True},
                                                       'usage': {'seven_day': {'utilization': 99}}}})
-        queued = control_api.call(self.store, 'account.codex_reset', {'alias': 'gpt'}, topic=TOPIC, source='telegram')
-        self.assertTrue(queued.ok)
-        self.assertEqual(queued.state, 'queued')
-        self.assertEqual(queued.text, 'Banked reset queued. Torii will send the result here.')
+        queued = self.store.service_request('account.codex_reset', {'alias': 'gpt', '_topic': TOPIC})
         server = AsyncMock()
         server.request.side_effect = [
             {'account': {'type': 'chatgpt'}},
@@ -787,7 +783,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.service.controls_once())
             self.assertFalse(await self.service.controls_once())
         request = self.store.db.execute('SELECT state,result FROM service_requests WHERE id=?',
-                                        (queued.data['request'],)).fetchone()
+                                        (queued,)).fetchone()
         notice = 'This Codex account is below 99% on its resettable meters'
         self.assertEqual((request['state'], json.loads(request['result'])), ('refused', {'text': notice}))
         self.assertEqual([row[0] for row in self.store.db.execute('SELECT text FROM outbox')], [notice])

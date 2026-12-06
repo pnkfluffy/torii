@@ -130,14 +130,11 @@ class Brokers:
     def __init__(self, store):
         from .accounts import AccountBroker
         from .codex_accounts import CodexBroker
-        from .extension import optional
         self.store = store
         self.accounts = AccountBroker(store)
         self.codex_accounts = CodexBroker(store)
-        antigravity = optional('antigravity_accounts')
-        self.brokers = {'claude': self.accounts, 'codex': self.codex_accounts}
-        if antigravity is not None:
-            self.brokers['antigravity'] = antigravity.AntigravityBroker(store)
+        from .antigravity_accounts import AntigravityBroker
+        self.brokers = {'claude': self.accounts, 'codex': self.codex_accounts, 'antigravity': AntigravityBroker(store)}
 
 
 def order_line(pool):

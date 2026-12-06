@@ -1,7 +1,7 @@
 """Bounded Telegram attachment intake and private, durable local artifacts."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import logging
 import math
 import mimetypes
@@ -299,12 +299,10 @@ async def prepare_agent_image(store, message, row):
     """Keep the original durable path and reuse a private sibling copy for image readers."""
     original = Path(row['path'])
     copy = original.with_name(original.stem + '-agent.jpg')
+    failed = original.with_name('.' + original.stem + '-agent.failed')
     if copy.is_file() and not copy.is_symlink() and 0 < copy.stat().st_size <= MAX_AGENT_IMAGE_BYTES:
         return str(copy)
-    if not host_os.image_resize_available():
-        return str(original)
-    if store.db.execute("SELECT 1 FROM problems WHERE area='attachment' AND code='image-shrink-failed' "
-                        'AND attachment=? LIMIT 1', (row['id'],)).fetchone():
+    if not host_os.image_resize_available() or failed.exists():
         return str(original)
     temporary = None
     try:
@@ -327,6 +325,8 @@ async def prepare_agent_image(store, message, row):
     except Exception as error:
         problems.record(store, 'attachment', 'image-shrink-failed', 'class=%s' % type(error).__name__,
                         topic=message['topic'], message=message['id'], attachment=row['id'])
+        with suppress(OSError):
+            failed.touch(mode=0o600)
         return str(original)
     finally:
         if temporary and os.path.exists(temporary):

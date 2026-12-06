@@ -220,7 +220,7 @@ class CodexFixture(unittest.IsolatedAsyncioTestCase):
         status[alias]['resets_available'] = credits
         with self.store.db:
             self.store.put('codex_account_status', status)
-            return control_api.call(self.store, 'account.codex_reset', {'alias': alias}, source='telegram', topic=TOPIC)
+            return self.store.service_request('account.codex_reset', {'alias': alias, '_topic': TOPIC})
 
     def home(self, name, signed_in=True):
         """An added account home, signed in unless told otherwise."""
@@ -760,7 +760,7 @@ class CodexActiveAccountTests(CodexFixture):
                 self.assertEqual(self.store.get('codex_active_account'), chosen)
         self.assertEqual(self.store.accept(update(101, '/accounts')), 'control')
         text = self.store.db.execute('SELECT text FROM outbox ORDER BY id DESC LIMIT 1').fetchone()[0]
-        self.assertRegex(text, r'🟢 b@example\.com: 90%, week resets in \d+[dh] \d+[hm] · active')
+        self.assertRegex(text, r'🟢 b@example\.com: 90% \(\d+[dh] \d+[hm]\) · active')
         finished, result = await self.run_worker()
         self.assertTrue(result['success'], result.get('error'))
         self.assertEqual((finished['account_alias'], result['text']), ('b', 'done on second'))
@@ -1107,9 +1107,7 @@ class CodexResetTests(CodexFixture):
         self.behave({'codex-home': {'used': 99, 'reset_credits': 1}})
         (self.bin / 'slow').touch()
         with self.codex_path():
-            queued = control_api.call(self.store, 'account.codex_reset', {'alias': 'codex'},
-                                      topic=TOPIC, source='telegram')
-            self.assertEqual(queued.state, 'queued')
+            self.store.service_request('account.codex_reset', {'alias': 'codex', '_topic': TOPIC})
             service = Service(self.store, object(), ProviderRunner(self.store.directory), self.root)
             task = asyncio.create_task(service.controls_once())
             await asyncio.sleep(.1)
@@ -1214,7 +1212,7 @@ class CodexResetTests(CodexFixture):
         self.register({'codex': (self.default, 20, 24), 'codex-second': (second, 99, 48)})
         self.behave({'codex-home': {'used': 20}, 'second': {'used': 99, 'reset_credits': 1}})
         with self.codex_path():
-            self.assertTrue(self.spend('codex-second', 1).ok)
+            self.spend('codex-second', 1)
             queued, = self.store.service_requests_pending()
             self.assertEqual((queued['op'], json.loads(queued['params'])),
                              ('account.codex_reset', {'alias': 'codex-second', '_topic': TOPIC}))
@@ -1238,7 +1236,7 @@ class CodexResetTests(CodexFixture):
         self.register({'codex': (self.default, 99, 24)})
         self.behave({'codex-home': {'used': 99, 'reset_credits': 2}})
         with self.codex_path():
-            self.assertTrue(self.spend('codex', 2).ok)
+            self.spend('codex', 2)
             queued, = self.store.service_requests_pending()
             self.assertEqual((queued['op'], json.loads(queued['params'])),
                              ('account.codex_reset', {'alias': 'codex', '_topic': TOPIC}))
@@ -1265,7 +1263,7 @@ class CodexResetTests(CodexFixture):
         self.register({'codex': (self.default, 99, 24)})
         self.behave({'codex-home': {'used': 98, 'reset_credits': 2}})
         with self.codex_path():
-            self.assertTrue(self.spend('codex', 2).ok)
+            self.spend('codex', 2)
             from coordinator.service import Service
             service = Service(self.store, object(), ProviderRunner(self.store.directory), self.root)
             self.assertTrue(await service.controls_once())
@@ -1389,12 +1387,12 @@ class CodexStatusTests(CodexFixture):
         self.assertEqual(self.store.get('codex_accounts', {}), {})
         self.assertTrue((self.default / 'auth.json').is_file())
 
-    async def test_limit_notice_points_to_the_reset_button(self):
+    async def test_limit_notice_points_to_account_redeem(self):
         self.register({'codex': (self.default, 80, 24)})
         CodexBroker(self.store).notify_limit('codex', rejected=True)
         self.assertEqual(len(self.notices()), 1)
-        self.assertIn('tap Reset in /accounts', self.notices()[0])
-        self.assertNotIn('/accounts codex reset', self.notices()[0])
+        self.assertIn('To use a banked reset, ask the coordinator to call account.redeem.', self.notices()[0])
+        self.assertNotIn('tap Reset', self.notices()[0])
 
     async def test_the_usage_check_reads_login_windows_credits_and_resets_without_a_model_turn(self):
         reset = int(time.time()) + 3 * 86400
@@ -1734,14 +1732,14 @@ class CodexAccountViewTests(CodexFixture):
             control_ui.view(self.store, TOPIC, 'accounts:0')
         row = self.store.db.execute('SELECT * FROM outbox ORDER BY id DESC LIMIT 1').fetchone()
         labels = [button['text'] for line in json.loads(row['reply_markup'])['inline_keyboard'] for button in line]
-        self.assertRegex(row['text'], r'\*\*ChatGPT\*\* · auto-switch off \(usage left\)\n🟢 owner@example\.com: 60%, week resets in \d+[dh] \d+[hm] · active · 2 resets banked')
+        self.assertRegex(row['text'], r'\*\*ChatGPT\*\* · auto-switch off \(left, resets in\)\n🟢 owner@example\.com: 60% \(\d+[dh] \d+[hm]\) · active · 2 resets banked')
         self.assertNotIn('Turn on ChatGPT auto-switch', labels)
         self.assertIn('🟢 codex-second@example.com: 3%', row['text'])
         self.assertEqual(labels[:2], ['Remove owner (ChatGPT)', 'Remove codex-second (ChatGPT)'])
         self.assertIn('Add ChatGPT', labels)
         self.assertIn('Add Claude', labels)
         text, _ = self.view('/accounts')
-        self.assertRegex(text, r'auto-switch off \(usage left\)\n🟢 owner@example\.com: 60%, week resets in \d+[dh] \d+[hm] · active')
+        self.assertRegex(text, r'auto-switch off \(left, resets in\)\n🟢 owner@example\.com: 60% \(\d+[dh] \d+[hm]\) · active')
         self.assertIn('🟢 codex-second@example.com: 3%', text)
         card = control_api.call(self.store, 'account.show', {'alias': 'codex'}).text
         self.assertIn('Type: ChatGPT Pro', card)
@@ -1779,7 +1777,7 @@ class CodexAccountViewTests(CodexFixture):
         with self.store.db:
             self.assertTrue(control_api.call(self.store, 'account.use', {'alias': 'codex-second'}).ok)
         reply, _ = self.view('/accounts')
-        self.assertRegex(reply, r'🟢 codex-second@example\.com: 80%, week resets in \d+[dh] \d+[hm] · active')
+        self.assertRegex(reply, r'🟢 codex-second@example\.com: 80% \(\d+[dh] \d+[hm]\) · active')
         self.assertEqual(self.store.get('codex_active_account'), 'codex-second')
         with self.store.db:
             self.assertTrue(control_api.call(self.store, 'accounts.codex_auto', {'enabled': True}).ok)
@@ -1789,7 +1787,7 @@ class CodexAccountViewTests(CodexFixture):
         with self.store.db:
             self.assertTrue(control_api.call(self.store, 'accounts.codex_auto', {'enabled': False}).ok)
         reply, _ = self.view('/accounts')
-        self.assertRegex(reply, r'auto-switch off \(usage left\)\n🟢 codex-second@example\.com: 80%, week resets in \d+[dh] \d+[hm] · active')
+        self.assertRegex(reply, r'auto-switch off \(left, resets in\)\n🟢 codex-second@example\.com: 80% \(\d+[dh] \d+[hm]\) · active')
         with self.store.db:
             settings = control_api.call(self.store, 'settings.get', {})
         self.assertEqual((settings.data['codex_auto_switch'], settings.data['codex_active_account']),

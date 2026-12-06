@@ -20,8 +20,8 @@ from .native_protocol import RunControl, steer_wire
 from .providers import RunResult
 from .usage_notice import clear_unknown_limit_notice, queue_limit_notice
 from .opencode_runtime import OpenCodeBroker
+from . import antigravity_accounts
 
-antigravity_accounts = extension.optional('antigravity_accounts')
 usage_events = extension.optional('usage_events')
 from .adapters import CAPS
 from .control_api import BRIEF_LIMIT, WORKER_PROVIDERS, Refused
@@ -273,8 +273,7 @@ class WorkerPool:
         self.codex_accounts = codex_accounts or CodexBroker(store)
         self.brokers = {'claude': self.accounts, 'codex': self.codex_accounts,
                         'opencode': OpenCodeBroker(store)}
-        if antigravity_accounts is not None:
-            self.brokers['antigravity'] = antigravity_accounts.AntigravityBroker(store)
+        self.brokers['antigravity'] = antigravity_accounts.AntigravityBroker(store)
         if hasattr(runner, 'opencode_store'):
             runner.opencode_store = store
             if store.get('opencode_binary'):
@@ -604,7 +603,7 @@ class WorkerPool:
                 opencode_alias = opencode_accounts.active(self.store)
             models = {'claude': self.store.get('worker_model', 'opus'),
                       'codex': self.store.get('codex_model') or 'gpt-6.2-sol',
-                      'antigravity': antigravity_accounts.DEFAULT_MODEL if antigravity_accounts else None,
+                      'antigravity': antigravity_accounts.DEFAULT_MODEL,
                       'opencode': opencode_accounts.accounts(self.store).get(opencode_alias, {}).get('model')}
             model = worker['model'] or models[worker['provider']]
             if worker['provider'] == 'antigravity' and worker['model'] is None and worker['session'] and not worker['fresh']:
@@ -709,6 +708,8 @@ class WorkerPool:
                         if not result.managed:
                             self.accounts.record_rate_limit(worker.get('account_alias'),
                                                             result.rate_limit_info, True)
+                        else:
+                            self.accounts.hold_refusal(worker.get('account_alias'))
             else:
                 waited = previous_result.get('status') == 'waiting_for_quota'
                 continuation = (RESTART_CONTINUATION if previous_result.get('restart_resume')

@@ -26,14 +26,12 @@ from . import host_os
 from . import opencode_runtime
 from .acp_protocol import AcpProtocol
 from .adapters import CAPS, PSTACK_ACCOUNTS
+from . import antigravity_accounts, antigravity_runtime
 
 
 ADAPTERS = opencode_runtime.ADAPTERS.copy()
-antigravity_accounts = extension.optional('antigravity_accounts')
-antigravity_runtime = extension.optional('antigravity_runtime')
 usage_events = extension.optional('usage_events')
-if antigravity_runtime is not None:
-    ADAPTERS['antigravity'] = antigravity_runtime.adapter
+ADAPTERS['antigravity'] = antigravity_runtime.adapter
 LOCK_RETRY_SECONDS = 30
 
 
@@ -604,9 +602,8 @@ class ProviderRunner:
                         receipt = await control.steer('torii-goal-' + str(session_id), initial_steer)
                     except Exception:
                         receipt = 'failed'
-                    if receipt != 'received':
-                        problem('worker', 'goal-' + receipt, None)
                     if receipt not in ('received', 'queued'):
+                        problem('worker', 'goal-' + receipt, None)
                         protocol.end_input()
 
             async def write_input():

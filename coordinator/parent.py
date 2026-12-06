@@ -45,8 +45,8 @@ def ready(store, accounts, codex, key, provider, runner=None, model=None):
             return opencode_runtime.parent_ready(store)
         except AccountsUnavailable:
             return None
-    from .extension import optional
-    return optional('antigravity_parent').account(store, key, effective_agent(store, key, 'antigravity')['model'])
+    from .antigravity_parent import account
+    return account(store, key, effective_agent(store, key, 'antigravity')['model'])
 
 
 def route(store, accounts, codex, key='coordinator', runner=None, model=None):
@@ -79,9 +79,8 @@ def unavailable(store, accounts, codex, key='coordinator'):
         from . import opencode_accounts
         return AccountsUnavailable(None, provider='opencode', alias=opencode_accounts.active(store))
     if preference == 'antigravity':
-        from .extension import optional
-        antigravity_parent = optional('antigravity_parent')
-        return antigravity_parent.unavailable(store, key)
+        from .antigravity_parent import unavailable
+        return unavailable(store, key)
     if preference == 'codex':
         reset = codex.account_state(alias, parent=True).get('until')
         return AccountsUnavailable(reset, provider=preference, alias=alias)
@@ -98,8 +97,7 @@ async def retry_paused(store, pause_key):
     notice = store.get(pause_key + '_notice') or {}
     provider = (notice.get('key') or [None])[0]
     if provider == 'antigravity':
-        from .extension import optional
-        antigravity_accounts = optional('antigravity_accounts')
+        from . import antigravity_accounts
         alias = (store.get(pause_key.removesuffix('_selection') + '_antigravity') or {}).get('account')
         for name in [alias] if alias else antigravity_accounts.accounts(store):
             await antigravity_accounts.refresh_usage(store, name)
@@ -174,8 +172,7 @@ def settle_previous(store, key, provider, native, accounts, codex):
         recorded = lambda rows: CoordinatorSession.transcript_receipts(
             path, rows, store.message_batch_ids(rows)) if path else set()
     elif provider == 'antigravity':
-        from .extension import optional
-        journal_receipts = optional('antigravity_parent').journal_receipts
+        from .antigravity_parent import journal_receipts
         host = (store.get(key + '_antigravity') or {}).get('host')
         path = store.directory / 'hosts' / host / 'writes.jsonl' if host else None
         recorded = lambda rows: journal_receipts(path, rows) if path else set()
@@ -222,7 +219,7 @@ def switch_reason(store, previous, provider, accounts, codex, key='coordinator')
 
 async def start(store, runner, cwd, model, instructions, **kwargs):
     from . import opencode_accounts
-    from .extension import optional
+    from .antigravity_parent import AntigravityParentSession
     from .opencode_parent import OpenCodeParentSession
     accounts, codex = AccountBroker(store), CodexBroker(store)
     from .providers import ProviderRunner
@@ -230,22 +227,18 @@ async def start(store, runner, cwd, model, instructions, **kwargs):
     key = session_key(store, cwd, kwargs.get('topic'))
     host = store.get(key + '_host') or {}
     factories = {'claude': CoordinatorSession.start, 'codex': CodexCoordinatorSession.start,
-                 'opencode': OpenCodeParentSession.start}
-    if optional('antigravity_runtime') is not None:
-        from .extension import optional
-        AntigravityParentSession = optional('antigravity_parent').AntigravityParentSession
-        factories['antigravity'] = AntigravityParentSession.start
+                 'opencode': OpenCodeParentSession.start, 'antigravity': AntigravityParentSession.start}
     if not topic_enabled(store, key):
         if not host:
             return None
         factory = factories[host.get('provider', 'claude')]
         return await factory(store, runner, cwd, model, instructions, **kwargs)
     previous = host.get('provider', store.get(key + '_provider', 'claude'))
-    original = {suffix: store.get(key + suffix) for suffix in ('_session', '_fresh', '_switch')}
+    original_session = store.get(key + '_session')
     provider, alias = await choose_parent(store, accounts, codex, key, binary_runner, model)
 
     async def launch(provider, alias):
-        switched = provider != previous and (original['_session'] or store.get(key + '_provider'))
+        switched = provider != previous and (original_session or store.get(key + '_provider'))
         saved_opencode = store.get(key + '_opencode') or {}
         if (provider == previous == 'opencode' and saved_opencode.get('account')
                 and saved_opencode['account'] != opencode_accounts.active(store) and not store.get(key + '_host')):
@@ -255,19 +248,24 @@ async def start(store, runner, cwd, model, instructions, **kwargs):
                 and saved_antigravity['account'] != alias and not store.get(key + '_host')):
             switched = True
         notice = store.get(key + '_switch')
-        if switched:
-            settle_previous(store, key, previous, original['_session'], accounts, codex)
-            notice = {'from': previous, 'to': provider,
-                      'reason': switch_reason(store, previous, provider, accounts, codex, key)}
+        before = {suffix: store.get(key + suffix) for suffix in ('_session', '_fresh', '_switch', '_opencode', '_antigravity')}
+        try:
+            if switched:
+                notice = {'from': previous, 'to': provider,
+                          'reason': switch_reason(store, previous, provider, accounts, codex, key)}
+                with store.db:
+                    for suffix in ('_session', '_fresh', '_opencode', '_antigravity'):
+                        store.put(key + suffix, None)
+                    store.put(key + '_switch', notice)
+            selected_model = effective_agent(store, key, provider, model)['model']
+            session = await factories[provider](store, runner, cwd, selected_model, instructions, **kwargs)
+        except BaseException:
             with store.db:
-                store.put(key + '_session', None)
-                store.put(key + '_fresh', None)
-                store.put(key + '_switch', notice)
-                store.put(key + '_opencode', None)
-                store.put(key + '_antigravity', None)
-        factory = factories[provider]
-        selected_model = effective_agent(store, key, provider, model)['model']
-        session = await factory(store, runner, cwd, selected_model, instructions, **kwargs)
+                for suffix, value in before.items():
+                    store.put(key + suffix, value)
+            raise
+        if switched:
+            settle_previous(store, key, previous, original_session, accounts, codex)
         if session is None:
             return None
         session.switched = bool(notice and notice['to'] == provider)
@@ -295,9 +293,6 @@ async def start(store, runner, cwd, model, instructions, **kwargs):
             raise
         problems.record(store, 'parent', 'start-failed', 'provider=%s alias=%s fallback=%s %s' % (
             provider, alias, target[0] if target else 'none', internal_detail(error)), topic=kwargs.get('topic'))
-        with store.db:
-            for suffix, value in original.items():
-                store.put(key + suffix, value)
         if target is None:
             raise unavailable(store, accounts, codex, key) from error
         left = store.get(key + '_host')

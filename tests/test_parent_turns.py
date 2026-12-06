@@ -282,3 +282,78 @@ class ParentTurnTests(unittest.IsolatedAsyncioTestCase):
 
         await recover(True)
         await recover(False)
+
+
+HANG = FAKE.replace("    if text=='slow':", """    if 'HANG' in text:
+        with (Path(profile)/'projects'/'test'/(sid+'.jsonl')).open('a') as log:
+            log.write(json.dumps({'type':'user','uuid':event['uuid']})+'\\n')
+        (root/'hang.pid').write_text(str(os.getpid()))
+        emit({'type':'assistant','message':{'role':'assistant','content':[{'type':'text','text':'working'}]}})
+        while True:
+            time.sleep(1)
+    if text=='slow':""")
+
+
+class ParentCrashTests(unittest.IsolatedAsyncioTestCase):
+    """An owner message whose Claude parent dies mid-turn is named to the next parent or sent again."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        isolate_shared_mcp_home(self, self.root)
+        self.addCleanup(stop_test_hosts, self.root)
+        binary = self.root / 'claude'
+        binary.write_text(HANG)
+        binary.chmod(0o700)
+        self.store = Store(self.root / 'state')
+        now = time.time()
+        (self.root / 'profile').mkdir()
+        with self.store.db:
+            self.store.put('owner', 7)
+            self.store.put('group', 100)
+            self.store.put('coordinator_home_topic', 'home')
+            self.store.put('accounts', {'primary': {'config_dir': str(self.root / 'profile'), 'enabled': True}})
+            self.store.put('account_status', {'primary': {
+                'identity': {'email': 'primary@example.com', 'logged_in': True}, 'observed_at': now,
+                'usage': {'five_hour': {'utilization': 10},
+                          'seven_day': {'utilization': 10, 'resets_at': now + 3600}}}})
+            self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES(?,?,?,?,?,1)',
+                                  ('home', 100, 1, 'Home', str(self.root)))
+        self.service = Service(self.store, None, ProviderRunner(self.store.directory, {'claude': str(binary)}), self.root)
+
+    async def asyncTearDown(self):
+        for task in self.service.feed_tasks.values():
+            task.cancel()
+        await asyncio.gather(*self.service.feed_tasks.values(), return_exceptions=True)
+        for session in self.service.sessions.values():
+            if not session.closed:
+                await session.stop()
+        self.store.close()
+
+    async def test_owner_message_survives_a_parent_that_dies_mid_turn(self):
+        import os
+        import signal
+        from coordinator import invariants
+        session = await self.service.start_session('home')
+        owner = self.store.message_save('home', 'owner', 'HANG deploy', telegram_message=501)
+        await self.service.feed_once()
+        await until(lambda: (self.root / 'hang.pid').exists() and owner['id'] in session._turn_rows)
+        await asyncio.gather(*self.service.feed_tasks.values())
+        os.kill(int((self.root / 'hang.pid').read_text()), signal.SIGKILL)
+        await asyncio.wait_for(session.wait_closed(), 30)
+        await self.service.feed_once()
+        relaunched = self.service.sessions.get('home')
+        self.assertIsNot(relaunched, session)
+        await asyncio.gather(*self.service.feed_tasks.values())
+        await self.service.feed_once()
+        await asyncio.gather(*self.service.feed_tasks.values())
+        await until(relaunched.idle)
+        row = self.store.db.execute('SELECT delivered,turn_started FROM messages WHERE id=?', (owner['id'],)).fetchone()
+        callbacks = [text for (text,) in self.store.db.execute("SELECT text FROM messages WHERE kind='callback'")]
+        self.assertTrue(row['delivered'] == 'pending' or any('message=%d' % owner['id'] in text for text in callbacks),
+                        (dict(row), callbacks))
+        self.assertIsNone(row['turn_started'])
+        with patch.object(invariants, 'notice') as notice:
+            invariants.check_pending(self.store, time.time() + 3600)
+        self.assertNotIn('parent-orphan', [call.args[1] for call in notice.call_args_list])

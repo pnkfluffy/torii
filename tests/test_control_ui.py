@@ -2,8 +2,7 @@ import json
 import time
 from unittest.mock import patch
 
-from coordinator import control_api
-from coordinator.extension import optional
+from coordinator import control_api, routing
 from coordinator.formatting import markdown_to_html
 from coordinator.health import _plain
 from coordinator.store import Store
@@ -15,12 +14,6 @@ TOPIC = '-10042:4'
 
 
 class ControlUITests(OnboardingFixture):
-    def setUp(self):
-        super().setUp()
-        hidden = patch('coordinator.control_ui.optional', lambda name: None if name == 'routing' else optional(name))
-        hidden.start()
-        self.addCleanup(hidden.stop)
-
     def test_accounts_buttons_only_add_or_remove_and_picks_show_as_words(self):
         self.account('personal', 'personal@example.com')
         self.account('work', 'work@example.com')
@@ -53,7 +46,7 @@ class ControlUITests(OnboardingFixture):
         with self.store.db:
             self.assertTrue(control_api.call(self.store, 'accounts.claude_auto', {}).ok)
         self.show('accounts:0')
-        self.assertIn('(left: week · Fable)\nAutomatic\n', self.latest()['text'])
+        self.assertIn('(week · Fable, resets in)\nAutomatic\n', self.latest()['text'])
 
     def test_short_names_tell_shared_email_names_apart(self):
         from coordinator.control_ui import _short_names
@@ -99,8 +92,8 @@ class ControlUITests(OnboardingFixture):
             self.send(2, '/accounts')
             text = self.latest()['text']
             claude, codex = _subscription(self.store).split('\n')[1], _codex(self.store).split('\n')[1]
-        self.assertEqual(claude, '🟢 personal@example.com: 36% · 59%, week resets in 3d 16h')
-        self.assertEqual(codex, '🟢 dave@example.com: 0%, week resets in 1d 1h · 23k credits')
+        self.assertEqual(claude, '🟢 personal@example.com: 36% (3d 16h) · 59%')
+        self.assertEqual(codex, '🟢 dave@example.com: 0% (1d 1h) · 23k credits')
         self.assertIn('\n' + claude + '\n', text)
         self.assertIn('\n' + codex, text)
 
@@ -115,11 +108,13 @@ class ControlUITests(OnboardingFixture):
             broker.record_rate_limit('free', {'primary': {'usedPercent': 0, 'windowDurationMins': 43200,
                                                           'resetsAt': now + 30 * 86400 - 60}})
             self.send(2, '/accounts')
-            row = '🟢 free@example.com: 100%, month resets in 29d 23h'
+            row = '🟢 free@example.com: 100% (29d 23h)'
             self.assertIn(row, self.latest()['text'])
             self.assertIn(row, _codex(self.store))
             self.assertRegex(_codex_card(self.store, 'free'), r'Monthly: .*100% · resets in 29d 23h')
             self.assertIn('monthly 0% used', broker.headroom('free'))
+        with patch('time.time', return_value=now + 30 * 86400):
+            self.assertIn('\n🟡 free@example.com: 100%, stale since ', _codex(self.store))
 
     def test_fable_only_limit_keeps_account_available(self):
         now = time.time()
@@ -128,7 +123,7 @@ class ControlUITests(OnboardingFixture):
             'seven_day_fable': {'utilization': 99, 'resets_at': now + 3600}})
         self.send(2, '/accounts')
         text = self.latest()['text']
-        self.assertIn('🟢 personal@example.com: 9% · 1%, week resets in 1h 59m, Fable paused, back in 0h 59m', text)
+        self.assertIn('🟢 personal@example.com: 9% (1h 59m) · 1%, Fable paused, back in 0h 59m', text)
         self.assertNotIn('· next', text)
         self.assertNotIn('No Claude account can take work now.', text)
 
@@ -176,7 +171,7 @@ class ControlUITests(OnboardingFixture):
         self.assertIsNone(self.store.get('claude_account_pick'))
         self.assertIsNone(self.store.get('claude_pick_refresh'))
         self.assertIn('fixture@c.example', self.latest()['text'])
-        self.assertIn('(left: week · Fable)\nAutomatic\n', self.latest()['text'])
+        self.assertIn('(week · Fable, resets in)\nAutomatic\n', self.latest()['text'])
         self.assertNotIn('Automatic', self.labels())
 
     def test_account_buttons_page_and_long_account_labels_fit(self):
@@ -192,6 +187,9 @@ class ControlUITests(OnboardingFixture):
         second = [action['view'] for action in self.store.get('control_ui:' + TOPIC)['actions']
                   if action.get('view', '').startswith('remove:')]
         self.assertEqual(second, ['remove:a%02d' % number for number in range(12, 20)])
+
+    def route_line(self):
+        return routing.order_line(routing.Brokers(self.store))
 
     def latest(self):
         row = dict(self.store.db.execute('SELECT * FROM outbox ORDER BY id DESC LIMIT 1').fetchone())
@@ -382,7 +380,7 @@ class ControlUITests(OnboardingFixture):
         self.click(3, 'Models ›')
         self.assertEqual(self.latest()['text'], '\n'.join([
             '**Models**', 'Worker model: opus', 'Codex model: Codex CLI default',
-            'Coordinator model: service default', 'Codex: on',
+            'Coordinator model: service default', 'Codex: on', *routing.table_lines(self.store),
             'Worker and Codex changes apply to future dispatches. The coordinator change applies at its next launch.']))
         self.assertEqual(self.labels(), ['Worker model', 'Codex model', 'Coordinator model', 'Usage policy', 'Back'])
         self.assertEqual(self.action('Back'), {'view': 'accounts:0'})
@@ -740,16 +738,17 @@ class ControlUITests(OnboardingFixture):
         self.assertEqual(self.latest()['text'], '\n'.join([
             '**Accounts** · Claude switches at 99% used; Codex switches at 99% used with auto-switch',
             '',
-            '**Claude** (left: week · Fable)',
+            '**Claude** (week · Fable, resets in)',
             'Automatic',
             '🟢 personal@example.com: 40% · 88% · next',
             '🔴 team@example.com: 31% · 70%, back in 2h 10m · reserve 10%',
             '⚪ work@example.com: signed out',
             '',
-            '**ChatGPT** · auto-switch on (usage left)',
+            '**ChatGPT** · auto-switch on (left, resets in)',
             '🟢 chatgpt-personal@example.com: 55% · active · 2 resets banked, first expires in 12d · ? credits',
             '⚪ chatgpt-team: signed out',
             '',
+            self.route_line(),
             'Sign-in open: ChatGPT, waiting for the device code.']))
         self.assertEqual(self.labels(), ['Remove personal (Claude)', 'Remove team (Claude)', 'Sign in work (Claude)',
                                          'Remove chatgpt-personal (ChatGPT)', 'Sign in chatgpt-team (ChatGPT)',
@@ -772,7 +771,7 @@ class ControlUITests(OnboardingFixture):
         with self.store.db:
             self.store.put('codex_active_account', 'dave')
         self.show('accounts:0')
-        self.assertIn('**ChatGPT** · auto-switch off (usage left)', self.latest()['text'])
+        self.assertIn('**ChatGPT** · auto-switch off (left, resets in)', self.latest()['text'])
         self.assertIn('🟢 dave@example.com: 55% · active', self.latest()['text'])
         self.assertEqual(self.labels(), ['Remove dave (ChatGPT)', 'Remove frank (ChatGPT)', 'Add Claude', 'Add ChatGPT',
                                          'Turn reset priming on', 'Models ›'])
@@ -786,7 +785,7 @@ class ControlUITests(OnboardingFixture):
     def test_accounts_empty_state(self):
         self.send(2, '/accounts')
         self.assertEqual(self.latest()['text'], '**Accounts**\nNo accounts yet. Add one to start work. '
-                                                'Project setup works before sign-in.')
+                                                'Project setup works before sign-in.\n\n' + self.route_line())
         self.assertEqual(self.labels(), ['Add Claude', 'Add ChatGPT', 'Models ›'])
         self.assertEqual(self.action('Add ChatGPT'),
                          {'op': 'account.add', 'params': {'provider': 'codex'}, 'page': 'accounts:0'})
@@ -799,7 +798,7 @@ class ControlUITests(OnboardingFixture):
         text = self.latest()['text']
         self.assertIn('⚫ spare@example.com: off', text)
         self.assertIn('🔴 work@example.com: ? · ?, back in 1h 0m', text)
-        self.assertTrue(text.endswith('\n\nNo Claude account can take work now.'))
+        self.assertTrue(text.endswith('\n\n' + self.route_line() + '\nNo Claude account can take work now.'))
         self.assertEqual(self.labels()[:2], ['Turn on spare (Claude)', 'Remove work (Claude)'])
 
     def test_shared_claude_login_is_tagged(self):
@@ -835,7 +834,8 @@ class ControlUITests(OnboardingFixture):
         self.show('accounts:0')
         text = self.latest()['text']
         self.assertLessEqual(len(text), 4000)
-        last = text.split('\n')[-1]
+        self.assertEqual(text.split('\n')[-2:], ['', self.route_line()])
+        last = text.split('\n')[-3]
         self.assertRegex(last, r'\A…and \d+ more\.\Z')
         shown = sum(1 for line in text.split('\n') if line.startswith('🟢'))
         self.assertEqual(int(last.split()[1]), 60 - shown)
@@ -887,26 +887,20 @@ class ControlUITests(OnboardingFixture):
         self.assertFalse(self.show('reset:dave'))
 
     def test_typed_commands_with_arguments_render_the_top_card_with_a_hint(self):
-        from coordinator.control_ui import NO_ARGUMENTS, control_report
+        from coordinator.control_ui import NO_ARGUMENTS
         self.account('work')
-        with self.store.db:
-            control_report(self.store, TOPIC, 'ignored', '/accounts', ['show', 'work'], 2)
+        self.send(2, '/accounts show work')
         self.assertTrue(self.latest()['text'].startswith(
             NO_ARGUMENTS + '\n\n**Accounts** · Claude switches at 99% used; Codex switches at 99% used with auto-switch'))
-        with self.store.db:
-            control_report(self.store, TOPIC, 'ignored', '/secrets', ['rotate', 'DEPLOY_KEY'], 3)
+        self.send(3, '/secrets rotate DEPLOY_KEY')
         self.assertTrue(self.latest()['text'].startswith(NO_ARGUMENTS + '\n\n**Secrets**'))
-        with self.store.db:
-            control_report(self.store, TOPIC, 'New projects will be created under /x', '/projects', ['root', '/x'], 4)
+        self.send(4, '/projects root /x')
         self.assertTrue(self.latest()['text'].startswith(NO_ARGUMENTS + '\n\n**Projects** in '))
         self.assertEqual(self.labels(), ['New project', 'Projects folder', 'Link this topic'])
-        with self.store.db:
-            control_report(self.store, TOPIC, 'ignored', '/help', ['me'], 5)
+        self.send(5, '/help me')
         self.assertTrue(self.latest()['text'].startswith(NO_ARGUMENTS + '\n\nTorii runs'))
-        with self.store.db:
-            control_report(self.store, TOPIC, 'ignored', '/health', ['now'], 6)
+        self.send(6, '/health now')
         self.assertTrue(self.latest()['text'].startswith(NO_ARGUMENTS + '\n\n'))
-        self.assertNotIn('ignored', self.latest()['text'])
         self.assertEqual(self.labels(), ['Accounts'])
 
     def test_help_always_shows_both_balance_sections_without_blockquotes(self):

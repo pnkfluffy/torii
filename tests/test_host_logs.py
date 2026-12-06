@@ -338,7 +338,7 @@ if '--append-system-prompt' in sys.argv:""")
         self.assertEqual([item['event']['message']['content'].endswith('resume finish')
                           for item in inputs if 'session' in item], [False, True])
         with self.store.db:
-            closed = await control_api.call_async(self.store, 'tasks.update', {'task': job['number'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []}, topic='home')
+            closed = control_api.call(self.store, 'tasks.update', {'task': job['number'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []}, topic='home')
         self.assertTrue(closed.ok, closed.text)
         self.assertTrue(await self.observed(lambda: not directory.exists() and not resumed.exists()),
                         'Closed job kept worker stderr folders')
@@ -1925,8 +1925,8 @@ os.waitpid(child,0)
             self.assertTrue(all(json.loads((folder / 'logs-deleted.json').read_text()) is True for folder in directories))
             self.assertTrue(all(size == 4 for _, size in calls))
             with self.store.db:
-                closed = await control_api.call_async(self.store, 'tasks.update', {'task': job['number'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []},
-                                          source='cli', topic='home')
+                closed = control_api.call(self.store, 'tasks.update', {'task': job['number'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []},
+                              source='cli', topic='home')
             self.assertTrue(closed.ok, closed.text)
             with self.store.db:
                 self.store.db.execute('UPDATE worker_temp_state SET pending=0')

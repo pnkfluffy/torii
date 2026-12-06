@@ -10,7 +10,6 @@ import time
 import unicodedata
 
 from .control_api import Refused, Result
-from .extension import optional
 
 
 SETTINGS = {
@@ -109,9 +108,8 @@ def op_swap(store, ctx, key, value, until, reason, message, topic=None):
     from .topics import _asking
     _asking(store, ctx, message)
     _scope(store, ctx, topic)
-    routing = optional('routing')
-    route_kinds = routing.KINDS if routing is not None else {}
-    if key not in SETTINGS and key.removeprefix('routes.') not in route_kinds:
+    from . import routing
+    if key not in SETTINGS and key.removeprefix('routes.') not in routing.KINDS:
         raise Refused('Unknown loadout key.')
     if len(value) > 80 or not value.strip() or any(unicodedata.category(char) in ('Cc', 'Cf', 'Zl', 'Zp') for char in value):
         raise Refused('Value must be 1 to 80 characters on one line.')

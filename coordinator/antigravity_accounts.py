@@ -34,8 +34,8 @@ USAGE_STALE = 2 * USAGE_REFRESH
 RECHECK_SECONDS = 900
 EMPTY = 0.005
 DEFAULT_MODEL = 'gemini-4-neon-high'
-GEMINI_WINDOWS = {'5h': '5-hour', 'weekly': 'week'}
-HEADING = '**Antigravity** (left: ' + ' · '.join(GEMINI_WINDOWS.values()) + ')'
+GEMINI_WINDOWS = {'5h': '5h', 'weekly': 'week'}
+HEADING = '**Antigravity** (left, resets in)'
 _CONFIG_ENTRY = re.compile(r'GIT_CONFIG_(?:KEY|VALUE)_([0-9]+)\Z')
 _MODEL_LINE = re.compile(r'([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\t(.{1,200})\Z')
 _RESET_IN = re.compile(r'\bresets in\s+(?=\d)(?:(\d{1,6})h)?(?:(\d{1,6})m)?(?:(\d{1,6})s)?\b', re.IGNORECASE)
@@ -312,10 +312,6 @@ async def monitor(store):
         await asyncio.sleep(5)
 
 
-def _window(bucket):
-    return {'5h': '5 h', 'weekly': 'week'}.get(bucket['window'], bucket['window'])
-
-
 def _state(store, broker, alias):
     status = (store.get('antigravity_account_status', {}) or {}).get(alias) or {}
     usage = status.get('usage') or {}
@@ -338,19 +334,20 @@ def gemini_bucket(usage, window):
 def lines(store):
     """(alias, mark, line) per account, active first. Show the active marker only with several accounts."""
     from .controls import _until
-    from .health import _plain
+    from .health import _plain, reset_note
     broker = AntigravityBroker(store)
     shown = []
     for alias in sorted(broker.accounts(), key=lambda name: (name != broker.active(), broker.label(name).casefold())):
         mark, state, usage = _state(store, broker, alias)
-        buckets = [gemini_bucket(usage, window) for window in (('weekly',) if mark == '🔴' else GEMINI_WINDOWS)]
-        left = ' · '.join('%d%%' % round(bucket['remaining'] * 100) if bucket else '?' for bucket in buckets)
-        lowest = min((bucket for bucket in buckets if bucket), key=lambda bucket: bucket['remaining'], default=None)
+        parts = []
+        for window in ('weekly',) if mark == '🔴' else GEMINI_WINDOWS:
+            bucket = gemini_bucket(usage, window)
+            percent = '%d%%' % round(bucket['remaining'] * 100) if bucket else '?'
+            parts.append(f"{GEMINI_WINDOWS[window]} {percent}{reset_note(bucket['resets_at']) if bucket and mark != '🔴' else ''}")
+        left = ' · '.join(parts)
         if mark == '🔴':
             until = broker.limited_until(alias)
             state = 'back in ' + _until(until) if until else 'back later'
-        elif mark != '⚪' and lowest and lowest['resets_at'] and lowest['resets_at'] > time.time():
-            state += (', ' if state else '') + '%s resets in %s' % (GEMINI_WINDOWS[lowest['window']], _until(lowest['resets_at']))
         name = _plain(broker.label(alias))
         line = f'{mark} {name}: {state}' if mark == '⚪' else f'{mark} {name}: {left}' + (', ' + state if state else '')
         shown.append((alias, mark, line + (' · active' if alias == broker.active() and len(broker.accounts()) > 1 else '')))
@@ -377,7 +374,7 @@ def card(store, alias):
     for group in usage.get('groups') or []:
         for bucket in group['buckets']:
             lines.append('%s, %s: %d%% left; resets %s' % (
-                group['name'], _window(bucket), round(bucket['remaining'] * 100),
+                group['name'], GEMINI_WINDOWS.get(bucket['window'], bucket['window']), round(bucket['remaining'] * 100),
                 _timestamp(bucket['resets_at']) if bucket['resets_at'] else 'unknown'))
     if mark != '⚪' and not usage:
         lines.append('Usage has not been checked yet.')

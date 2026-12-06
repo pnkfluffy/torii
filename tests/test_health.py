@@ -146,7 +146,7 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
                    {'topic': '1:2', 'status': 'done', 'number': 3, 'title': 'Waiting'},
                    {'topic': '1:3', 'status': 'running', 'number': 8, 'title': 'Check *UI*'},
                    {'topic': '1:3', 'status': 'done', 'number': 7, 'title': 'Done'}]
-        text = format_health(topics, workers, ['CPU: 1.0 load / 8 cores'], '**Subscriptions left** (week · Fable)')
+        text = format_health(topics, workers, ['CPU: 1.0 load / 8 cores'], '**Subscriptions left** (week · Fable, resets in)')
         self.assertIn('**Agents running: 2**', text)
         self.assertIn('**Torii**: 1 running\n- Job 4: Build /health', text)
         self.assertIn('**Orbit**: 1 running\n- Job 8: Check \\*UI\\*', text)
@@ -221,7 +221,7 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
         row = self.store.db.execute('SELECT text,kind,reply_to FROM outbox ORDER BY id DESC LIMIT 1').fetchone()
         self.assertEqual((row['kind'], row['reply_to']), ('status', 42))
         self.assertIn('**Agents running: 1**\n**Torii**: 1 running · parent wound down\n- Job 1: Report status', row['text'])
-        self.assertIn('**Subscriptions left** (week · Fable)\n🟡 work: 19% · ?, stale since unknown', row['text'])
+        self.assertIn('**Subscriptions left** (week · Fable, resets in)\n🟡 work: 19% · ?, stale since unknown', row['text'])
         self.assertNotRegex(row['text'], r'/[A-Za-z]')
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM workers').fetchone()[0], 1)
 
@@ -290,7 +290,7 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
         self.assertNotRegex(text, r'\d{9,}', text)
         self.assertNotIn('None', text)
         lines = text.split('\n')
-        self.assertEqual(lines[0], '**Subscriptions left** (week · Fable)')
+        self.assertEqual(lines[0], '**Subscriptions left** (week · Fable, resets in)')
         self.assertEqual(len(lines), 5, text)
         self.assertRegex(text, r'\n🟡 old@example\.com: \? · \?, stale since 20\d\d-[^\n]*UTC\n', text)
         self.assertIn('\n🟡 reset@example.com: ? · ?, stale since unknown', text)
@@ -309,7 +309,7 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
                 'usage': {'seven_day': {'utilization': 59, 'resets_at': now + 7200},
                           'seven_day_fable': {'utilization': 100, 'resets_at': now + 7200}}}})
         text = _subscription(self.store)
-        self.assertIn('\n🟢 fable@example.com: 41% · 0%, week resets in 1h 59m, Fable paused', text)
+        self.assertIn('\n🟢 fable@example.com: 41% (1h 59m) · 0%, Fable paused', text)
 
     def test_subscription_lists_the_opus_account_first_when_others_are_only_fable_full(self):
         now = time.time()
@@ -405,7 +405,7 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
         with patch('coordinator.health._until', return_value='1h 0m'):
             subscription = _subscription(self.store)
         card = _account_card(self.store, 'work')
-        self.assertIn('🟢 work: 49% · 93%, week resets in 1h 0m', subscription)
+        self.assertIn('🟢 work: 49% (1h 0m) · 93%', subscription)
         self.assertNotIn(', ,', subscription)
         for text in (subscription, card):
             self.assertNotIn('5h', text)
@@ -423,7 +423,7 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
         with patch('coordinator.health.time.time', return_value=now), patch(
                 'coordinator.health._until', return_value='1d 1h'):
             text = _subscription(self.store)
-        self.assertIn('🟡 work: 19% · ?, stale since unknown, week resets in 1d 1h', text)
+        self.assertIn('🟡 work: 19% (1d 1h) · ?, stale since unknown', text)
 
         for reset in (None, now - 1):
             usage['seven_day'].pop('resets_at', None)
@@ -433,13 +433,13 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
                 self.store.put('account_status', {'work': {'identity': {'email': 'work', 'logged_in': True},
                                                            'usage': usage}})
             with patch('coordinator.health.time.time', return_value=now):
-                self.assertNotIn('week resets in', _subscription(self.store))
+                self.assertIn('🟡 work: 19% · ?, stale since unknown', _subscription(self.store))
 
         with self.store.db:
             self.store.put('account_blocks', {'work': {'until': now + 7200, 'reason': 'quota'}})
         with patch('coordinator.health.time.time', return_value=now):
             self.assertIn('🔴 work: 19% · ?, back in 2h 0m', _subscription(self.store))
-            self.assertNotIn('week resets in', _subscription(self.store))
+            self.assertNotIn('19% (', _subscription(self.store))
 
     def test_codex_block_shows_cached_weekly_left_active_account_and_banked_resets(self):
         self.assertIsNone(_codex(self.store))
@@ -464,17 +464,17 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
         with patch('coordinator.health.time.time', return_value=now):
             text = _codex(self.store)
         self.assertEqual(text.split('\n'), [
-            '**ChatGPT left**',
-            '🟢 orbit@example.com: 26%, week resets in 1d 17h · active · 3 resets banked · 0 credits',
+            '**ChatGPT left** (resets in)',
+            '🟢 orbit@example.com: 26% (1d 17h) · active · 3 resets banked · 0 credits',
             text.split('\n')[2],
             '🔴 full@example.com: 0%, back in 5h 0m · 2 resets banked · 0 credits',
             '⚫ off@example.com: off',
             '⚪ new@example.com: signed out'])
-        self.assertRegex(text, r'\n🟡 old@example\.com: 60%, stale since 20\d\d-[^\n]*UTC, week resets in 20h 0m · 0 credits\n')
+        self.assertRegex(text, r'\n🟡 old@example\.com: 60% \(20h 0m\), stale since 20\d\d-[^\n]*UTC · 0 credits\n')
         with patch('coordinator.health.system_pressure', return_value=['CPU: test']):
             shown = control_api.call(self.store, 'health.show').text
-        self.assertIn('**ChatGPT left**\n🟢 orbit@example.com: 26%', shown)
-        self.assertIn('\n🟢 orbit@example.com: 26%, week resets in 1d 17h · active', shown)
+        self.assertIn('**ChatGPT left** (resets in)\n🟢 orbit@example.com: 26%', shown)
+        self.assertIn('\n🟢 orbit@example.com: 26% (1d 17h) · active', shown)
 
     def test_health_keeps_original_host_owner_after_home_changes_and_clears(self):
         with self.store.db:

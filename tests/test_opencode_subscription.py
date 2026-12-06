@@ -192,11 +192,21 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await opencode_subscription.refresh_accounts(self.store))
             views = self.account_views()
         self.assertEqual(self.requests, [('/usage', 'Bearer offline-go-placeholder')])
-        section = '**OpenCode** (left: 5-hour · week · month)\n🟢 go: 90% · 80% · 70%, week resets in 4d 19h'
+        section = '**OpenCode** (left, resets in)\n🟢 go: 5h 90% (7d 0h) · week 80% (4d 19h) · month 70% (10d 0h)'
         for text in views:
             self.assertIn(section, text)
-            self.assertEqual(text.count(' resets in '), 1)
+            self.assertNotIn(' resets in ', text)
             self.assertNotIn('offline-go-placeholder', text)
+
+    async def test_rows_show_reset_times_only_for_future_resets(self):
+        now = int(time.time())
+        self.payload['usage']['rolling']['resetsAt'] = None
+        self.payload['usage']['weekly']['resetsAt'] = datetime.fromtimestamp(now - 60, timezone.utc).isoformat()
+        self.payload['usage']['monthly']['resetsAt'] = datetime.fromtimestamp(now + 7200, timezone.utc).isoformat()
+        with patch('time.time', return_value=now):
+            self.assertFalse(await opencode_subscription.refresh_accounts(self.store))
+            self.assertEqual(opencode_subscription.card(self.store),
+                             '**OpenCode** (left, resets in)\n🟢 go: 5h 90% · week 80% · month 70% (2h 0m)')
 
     async def test_limited_account_rows_show_when_the_account_can_resume(self):
         now = int(time.time())
@@ -206,7 +216,7 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             self.payload['usage']['monthly'].update(status='rate-limited', percent=100, resetsAt=reset)
             self.assertFalse(await opencode_subscription.refresh_accounts(self.store))
             for text in self.account_views():
-                self.assertIn('🔴 go: 90% · 80% · 0%, back in 2h 0m', text)
+                self.assertIn('🔴 go: 5h 90% · week 80% · month 0%, back in 2h 0m', text)
                 self.assertNotIn(' resets in ', text)
 
     def test_account_error_rows_keep_the_error_message(self):
@@ -528,7 +538,7 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([action for row in rows for label, action in row if label == 'OpenCode subscription'],
                          [{'view': 'account:go'}])
         card = control_ui._account_view(self.store, 'go')[0]
-        self.assertEqual(card, '**OpenCode** (left: 5-hour · week · month)\n⚪ go: usage unavailable\n'
+        self.assertEqual(card, '**OpenCode** (left, resets in)\n⚪ go: usage unavailable\n'
                                'Usage has not been checked yet.')
         self.assertIn(card, text)
         self.assertNotIn('go (OpenCode subscription)', text)
@@ -697,7 +707,7 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         block = self.store.get('opencode_account_blocks')['go']
         self.assertLessEqual(block['until'], time.time() + 32 * 86400)
         self.assertGreaterEqual(block['until'], before + 32 * 86400)
-        self.assertIn('🔴 go: 90% · 80% · 70%, back in ', control_ui._accounts_view(self.store, 0)[0])
+        self.assertIn('🔴 go: 5h 90% · week 80% · month 70%, back in ', control_ui._accounts_view(self.store, 0)[0])
         self.assertLessEqual(opencode_subscription.retry_at({'responseHeaders': {
             'retry-after': 'Fri, 01 Jan 9999 00:00:00 GMT'}}), time.time() + 32 * 86400)
         self.payload = self.usage_payload(limited=True)
@@ -706,7 +716,7 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         await opencode_subscription.refresh_accounts(self.store)
         for window in self.store.get('opencode_account_status')['go']['usage'].values():
             self.assertLessEqual(window['resets_at'], time.time() + 32 * 86400)
-        self.assertIn('🔴 go: 0% · 0% · 0%, back in ', control_ui._accounts_view(self.store, 0)[0])
+        self.assertIn('🔴 go: 5h 0% · week 0% · month 0%, back in ', control_ui._accounts_view(self.store, 0)[0])
 
     def test_tf7_oversized_key_is_rejected_at_setup(self):
         from coordinator.opencode_accounts import check_key

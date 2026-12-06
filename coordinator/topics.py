@@ -59,8 +59,7 @@ def queue(store, ctx, op, params):
             if problem:
                 raise Refused(problem)
         if params.get('provider') == 'antigravity':
-            from .extension import optional
-            pick_problem = optional('antigravity_parent').pick_problem
+            from .antigravity_parent import pick_problem
             problem = pick_problem(store)
             if problem:
                 raise Refused(problem)

@@ -97,6 +97,9 @@ class InvariantTests(unittest.TestCase):
                         elif code == 'finish':
                             store.db.execute("UPDATE tasks SET finish='live' WHERE id=?", (job['id'],))
                             store.db.execute("INSERT INTO task_stamps(task,stage,created,iteration) VALUES (?,'live',?,0)", (job['id'], recent))
+                        elif code == 'parent-orphan':
+                            row = store.message_save('1:2', 'owner', 'Deploy', telegram_message=1)
+                            store.db.execute("UPDATE messages SET delivered='received',turn_started=? WHERE id=?", (recent, row['id']))
                     existing = store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0]
                     with patch.object(invariants, 'CHECKS', (check,)):
                         invariants.check_pending(store, now)
@@ -105,6 +108,27 @@ class InvariantTests(unittest.TestCase):
                         self.assertEqual(store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], existing + 1)
                 finally:
                     store.close()
+
+    def test_parent_orphan_ignores_answered_finished_and_old_turns(self):
+        now = time.time()
+        started = now - 1801
+        answered, finished, old = (self.store.message_save('1:2', 'owner', text, telegram_message=index)
+                                   for index, text in enumerate(('Answered', 'Finished', 'Old'), 1))
+        with self.store.db:
+            self.store.db.execute("UPDATE messages SET delivered='received',turn_started=? WHERE id IN (?,?)",
+                                  (started, answered['id'], finished['id']))
+            self.store.db.execute("UPDATE messages SET delivered='received',turn_started=? WHERE id=?",
+                                  (invariants.recent(now) - 1, old['id']))
+            self.store.db.execute("INSERT INTO parent_reply_turns(host,turn,provider,topic,outbox_start,messages,checked) "
+                                  "VALUES ('h','1','claude','1:2',0,'[]',1)")
+            self.store.db.execute("INSERT INTO parent_reply_owners(message,host,turn) VALUES (?,'h','1')", (answered['id'],))
+        from coordinator.reactions import finish_turn
+        with self.store.db:
+            finish_turn(self.store, [finished['id']])
+        checks = tuple(check for check in invariants.CHECKS if check[0] == 'parent-orphan')
+        with patch.object(invariants, 'CHECKS', checks), patch.object(invariants, 'notice') as notice:
+            invariants.check_pending(self.store, now)
+        notice.assert_not_called()
 
     def test_failed_query_does_not_stop_other_checks(self):
         now = time.time()

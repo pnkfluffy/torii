@@ -173,7 +173,7 @@ class AntigravityUsageTests(AntigravityCase):
         self.assertEqual(antigravity_accounts.gemini_bucket({'groups': usage['groups'][:2]}, 'weekly')['remaining'], 0.5)
         self.assertIsNone(antigravity_accounts.gemini_bucket({'groups': usage['groups'][:1]}, 'weekly'))
 
-    async def test_summaries_show_both_gemini_windows_and_the_lower_windows_reset(self):
+    async def test_summaries_show_both_gemini_windows_with_their_resets(self):
         from coordinator import control_ui
         now = 1800000000
         usage = quota(Gemini_Models=0.61)
@@ -181,9 +181,9 @@ class AntigravityUsageTests(AntigravityCase):
         buckets[0]['reset_time'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now + 572400))
         buckets.append({'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': 0.07,
                         'reset_time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now + 6300))})
-        heading = '**Antigravity** (left: 5-hour · week)'
-        for five_hour, expected in ((0.07, '7% · 61%, 5-hour resets in 1h 45m'),
-                                    (0.8, '80% · 61%, week resets in 6d 15h')):
+        heading = '**Antigravity** (left, resets in)'
+        for five_hour, expected in ((0.07, '5h 7% (1h 45m) · week 61% (6d 15h)'),
+                                    (0.8, '5h 80% (1h 45m) · week 61% (6d 15h)')):
             with self.subTest(five_hour=five_hour), patch('time.time', return_value=now):
                 buckets[1]['remaining_fraction'] = five_hour
                 self.scenario(usage=usage)
@@ -192,33 +192,49 @@ class AntigravityUsageTests(AntigravityCase):
                 self.assertEqual(antigravity_accounts.health(self.store), summary)
                 self.assertIn(summary, control_ui._accounts_view(self.store, 0)[0])
 
+    def test_summaries_drop_reset_times_that_are_missing_or_past_and_keep_them_when_stale(self):
+        now = 1800000000
+
+        def show(five_hour_reset, weekly_reset, observed_at):
+            buckets = [{'window': '5h', 'remaining': 0.07, 'resets_at': five_hour_reset},
+                       {'window': 'weekly', 'remaining': 0.61, 'resets_at': weekly_reset}]
+            self.store.put('antigravity_account_status', {'one': {'logged_in': True, 'usage': {
+                'observed_at': observed_at, 'groups': [{'name': 'Gemini Models', 'buckets': buckets}]}}})
+            with patch('time.time', return_value=now):
+                return antigravity_accounts.health(self.store).splitlines()[1]
+
+        self.assertEqual(show(None, now - 1, now), '🟢 one: 5h 7% · week 61%')
+        self.assertEqual(show(now + 6300, None, now), '🟢 one: 5h 7% (1h 45m) · week 61%')
+        self.assertEqual(show(now + 6300, now + 572400, now - antigravity_accounts.USAGE_STALE - 1),
+                         '🟡 one: 5h 7% (1h 45m) · week 61% (6d 15h), usage is stale')
+
     async def test_active_marker_shows_only_with_several_accounts(self):
         from coordinator import control_ui
         self.scenario(usage_by_home={'one': quota(Gemini_Models=0.9), 'two': quota(Gemini_Models=0.8)})
         await antigravity_accounts.refresh_usage(self.store, 'one')
-        self.assertEqual(antigravity_accounts.health(self.store).splitlines()[1], '🟢 one: ? · 90%, week resets in 23h 59m')
+        self.assertEqual(antigravity_accounts.health(self.store).splitlines()[1], '🟢 one: 5h ? · week 90% (23h 59m)')
         self.assertNotIn('· active', control_ui._accounts_view(self.store, 0)[0])
         self.add('two')
         await antigravity_accounts.refresh_usage(self.store, 'two')
         self.assertEqual(antigravity_accounts.health(self.store).splitlines()[1:],
-                         ['🟢 one: ? · 90%, week resets in 23h 59m · active', '🟢 two: ? · 80%, week resets in 23h 59m'])
-        self.assertIn('🟢 one: ? · 90%, week resets in 23h 59m · active\n', control_ui._accounts_view(self.store, 0)[0])
+                         ['🟢 one: 5h ? · week 90% (23h 59m) · active', '🟢 two: 5h ? · week 80% (23h 59m)'])
+        self.assertIn('🟢 one: 5h ? · week 90% (23h 59m) · active\n', control_ui._accounts_view(self.store, 0)[0])
 
     async def test_cards_show_usage_and_reset_times(self):
         self.add('two')
         self.scenario(usage_by_home={'one': quota(Gemini_Models=0.93, Claude_and_GPT_models=0.0),
                                      'two': quota(Gemini_Models=0.0)})
         self.assertEqual(antigravity_accounts.health(self.store).splitlines()[1],
-                         '🟡 one: ? · ?, usage not read yet · active')
+                         '🟡 one: 5h ? · week ?, usage not read yet · active')
         for alias in ('one', 'two'):
             await antigravity_accounts.refresh_usage(self.store, alias)
         statuses = self.store.get('antigravity_account_status')
         statuses['one']['tier'] = 'Fixture Plan'
         self.store.put('antigravity_account_status', statuses)
         self.assertEqual(antigravity_accounts.health(self.store).splitlines(), [
-            '**Antigravity** (left: 5-hour · week)',
-            '🟢 one: ? · 93%, week resets in 23h 59m · active',
-            '🔴 two: 0%, back in 23h 59m'])
+            '**Antigravity** (left, resets in)',
+            '🟢 one: 5h ? · week 93% (23h 59m) · active',
+            '🔴 two: week 0%, back in 23h 59m'])
         card = antigravity_accounts.card(self.store, 'one').splitlines()
         self.assertEqual(card[:2], ['Antigravity one · active', 'Plan: Fixture Plan'])
         self.assertRegex(card[2], r'^Gemini Models, week: 93% left; resets \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC$')
@@ -226,9 +242,9 @@ class AntigravityUsageTests(AntigravityCase):
                          'At its usage limit; resets in 23h 59m.')
         listed = self.cli('accounts.list').text
         self.assertIn('Antigravity one · active', listed)
-        self.assertIn('**Antigravity** (left: 5-hour · week)', control_api.call(self.store, 'health.show', {}).text)
+        self.assertIn('**Antigravity** (left, resets in)', control_api.call(self.store, 'health.show', {}).text)
         from coordinator.controls import _help
-        self.assertIn('🔴 two: 0%, back in', _help(self.store))
+        self.assertIn('🔴 two: week 0%, back in', _help(self.store))
 
 
 class AntigravityQuotaWaitTests(AntigravityCase):

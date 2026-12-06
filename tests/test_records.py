@@ -268,15 +268,14 @@ class RecordTests(RecordCase):
         root = self.store.directory / 'records'
         self.assertEqual((root / json.loads((root / 'rules.json').read_text())['-1:2']).read_text(), content)
         self.assertEqual(self.skipped(), [])
-        records.check_drift(self.store.directory, [])
-        self.assertGreater(self.store.get('records_drift_checked', 0), 0)
+        self.assertEqual(records_documents.check(self.store)['count'], 0)
         chance = random.Random(8679)
         token = ''.join(chance.choice(string.ascii_letters + string.digits) for _ in range(40))
         for value in ('(API_TOKEN=' + token + ')', '(API_TOKEN=ABC).' + token, 'API_TOKEN=ABC.' + token,
                       'API_TOKEN=ABC:' + token):
             self.assertFalse(records_documents.safe_setting(value, lambda text: text, rules=True), value)
 
-    def test_rule_secret_names_are_backed_up_and_drift_check_passes(self):
+    def test_rule_secret_names_are_backed_up_and_check_passes(self):
         from coordinator.policy import chat_path
         chat = chat_path(self.store, '-1:2')
         chat.parent.mkdir(parents=True)
@@ -289,9 +288,6 @@ class RecordTests(RecordCase):
         mapping = json.loads((root / 'rules.json').read_text())
         self.assertEqual((root / mapping['-1:2']).read_text(), content)
         self.assertEqual(records_documents.check(self.store)['count'], 0)
-        records.check_drift(self.store.directory, [])
-        self.assertGreater(self.store.get('records_drift_checked', 0), 0)
-        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM problems WHERE area='records' AND code='drift-check-failed'").fetchone()[0], 0)
         self.assertFalse(records_documents.safe_setting('API_TOKEN=PERSONAL_' + provider + '_API_TOKEN', lambda value: value))
         self.assertFalse(records_documents.safe_setting(content, lambda value: value.replace('GITHUB_TOKEN', '[token]'), rules=True))
 
@@ -324,18 +320,16 @@ class RecordTests(RecordCase):
         records_documents.check(self.store)
         self.assertFalse((self.store.directory / 'records' / 'rules' / 'personal.md').exists())
 
-    def test_daily_drift_check_writes_a_missing_record_again_and_leaves_the_others(self):
+    def test_commit_pass_restores_a_deleted_record_and_rewrites_deleted_configuration(self):
         job = self.store.task_create('-1:2', 'First')
         self.store.task_update(job['id'], status='done', summary='Verified result')
-        lost = self.store.task_create('-1:2', 'Second')
-        self.store.task_update(lost['id'], status='done', summary='Second result')
-        filename, missing = records_journal.path(self.store.directory, job), records_journal.path(self.store.directory, lost)
-        filename.write_text(filename.read_text().replace('Verified result', 'Altered result'))
+        asyncio.run(records.commit_tick(self.store, {}))
+        missing, settings = records_journal.path(self.store.directory, job), self.store.directory / 'records' / 'settings.json'
         missing.unlink()
-        records.check_drift(self.store.directory, [])
-        self.assertIn('Altered result', filename.read_text())
-        self.assertEqual(records_format.read(missing)[1]['outcome'], 'Second result')
-        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM problems WHERE area='records' AND code='drift'").fetchone()[0], 1)
+        settings.unlink()
+        asyncio.run(records.commit_tick(self.store, {}))
+        self.assertEqual(records_format.read(missing)[1]['outcome'], 'Verified result')
+        self.assertTrue(settings.is_file())
         self.assertEqual(records_documents.check(self.store)['count'], 0)
 
     def test_record_redacts_before_writing_and_remains_consistent(self):
@@ -1746,20 +1740,20 @@ class HistoryTests(LedgerCase):
         job = self.store.task_create('-1:2', 'Ship', finish='merged')
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                    'params': {'name': 'tasks_update', 'arguments': {'task': job['id'], 'status': 'done'}}}
-        out = asyncio.run(mcp.dispatch_async(self.store, request, topic='-1:2'))
+        out = mcp.dispatch(self.store, request, topic='-1:2')
         self.assertIn('delivered=', json.dumps(out))
         request['params']['arguments'].update(delivered='Shipped.', decisions=[], open=[])
-        out = asyncio.run(mcp.dispatch_async(self.store, request, topic='-1:2'))
+        out = mcp.dispatch(self.store, request, topic='-1:2')
         self.assertIn('No PR: <reason>', json.dumps(out))
         for source in ('cli', 'mcp'):
             refused = control_api.call(self.store, 'tasks.update', {'task': job['id'], 'status': 'done'}, source=source, topic='-1:2')
             self.assertIn('delivered=', refused.text)
-            refused = asyncio.run(control_api.call_async(self.store, 'tasks.update', {'task': job['id'], 'status': 'done',
-                                                                                      'delivered': 'x'}, source=source, topic='-1:2'))
+            refused = control_api.call(self.store, 'tasks.update', {'task': job['id'], 'status': 'done', 'delivered': 'x'},
+                                       source=source, topic='-1:2')
             self.assertIn('decisions=', refused.text)
         self.assertEqual(self.store.task_get(job['id'])['status'], 'open')
         request['params']['arguments']['delivered'] = 'Shipped https://github.com/o/r/pull/4.'
-        asyncio.run(mcp.dispatch_async(self.store, request, topic='-1:2'))
+        mcp.dispatch(self.store, request, topic='-1:2')
         self.assertEqual(self.store.task_get(job['id'])['status'], 'done')
 
     def test_format_three_leaves_out_empty_fields_and_formats_one_and_two_still_read(self):

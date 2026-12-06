@@ -14,7 +14,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import asyncio
 import importlib
-import inspect
 import json
 import logging
 import math
@@ -28,7 +27,7 @@ from typing import Optional
 from .telegram import MIB, document_limit
 from .attachment_paths import attachment_paths
 from .adapters import CAPS
-from .extension import active, available, local_ops, optional
+from .extension import active, available, local_ops
 from .host_os import service_running
 
 logger = logging.getLogger(__name__)
@@ -165,9 +164,10 @@ OPS = (
     Op('worktree.create', WRITE, {'task': 'int', 'base': 'str?'},
        'Create or return a job worktree; base selects a remote branch.',
        handler='control_api.op_worktree_create'),
-    Op('workers.spawn', WRITE, {'task': 'int', 'provider': 'worker_provider', 'prompt': 'brief',
+    Op('workers.spawn', WRITE, {'task': 'int', 'provider': 'worker_provider?', 'kind': 'route_kind?', 'prompt': 'brief',
                                 'model': 'model?', 'goal': 'text?', 'effort': 'effort?', 'work': 'work?', 'message': 'int?'},
-       'Queue a job worker. work=dev writes code. work=research is the default. '
+       'Queue a job worker. Pass kind (default general) so Torii picks provider and model. For Claude or Codex '
+       'overrides, cite a same-chat owner request with message=N. work=dev writes code. work=research is the default. '
        'An exact repeat returns the active worker.',
        handler='control_api.op_workers_spawn'),
     Op('workers.steer', WRITE, {'worker': 'int', 'prompt': 'brief'}, 'Steer a worker.',
@@ -363,18 +363,6 @@ OPS += local_ops()
 if not available('update_freeze'):
     OPS = tuple(op for op in OPS if op.id != 'service.update_freeze')
 
-if not available('antigravity_runtime'):
-    OPS = tuple(op for op in OPS if op.id != 'delegation.antigravity' and not op.id.startswith('antigravity.'))
-if available('routing'):
-    OPS = tuple(replace(op, params={'task': 'int', 'provider': 'worker_provider?', 'kind': 'route_kind?',
-                                    **{name: kind for name, kind in op.params.items() if name not in ('task', 'provider')}},
-                        description=op.description.replace(
-                            'Queue a job worker. ', 'Queue a job worker. Pass kind (default general) so Torii picks '
-                            'provider and model. For Claude or Codex overrides, cite a same-chat owner request with message=N. '))
-                if op.id == 'workers.spawn' else op for op in OPS)
-else:
-    OPS = tuple(op for op in OPS if not op.id.startswith('routing.'))
-
 if not available('tree_maker'):
     OPS = tuple(op for op in OPS if op.id != 'cleanup.cow_worktrees')
 
@@ -387,15 +375,15 @@ TEXT_LIMIT = 16000
 BRIEF_LIMIT = 50000
 LIMITS = {'text': TEXT_LIMIT, 'brief': BRIEF_LIMIT}
 def route_kinds():
-    routing = optional('routing')
-    return dict(routing.KINDS) if routing is not None else {}
+    from .routing import KINDS
+    return dict(KINDS)
 
 
 def route_kinds_text():
     return ' '.join('%s: %s' % item for item in route_kinds().items())
 
 
-WORKER_PROVIDERS = ('claude', 'codex', 'opencode') + (('antigravity',) if available('antigravity_runtime') else ())
+WORKER_PROVIDERS = ('claude', 'codex', 'opencode', 'antigravity')
 
 TYPES = ('str', 'text', 'brief', 'int', 'number', 'bool', 'path', 'image', 'topic', 'alias', 'model', 'provider', 'parent_provider', 'account_provider', 'worker_provider', 'route_kind', 'effort', 'work', 'project', 'status', 'stage',
          'buttons', 'secret_name', 'secret_names', 'close_folder', 'finish', 'job_status', 'wait_kind', 'wait_next', 'model_group', 'tag_list',
@@ -521,13 +509,13 @@ def _coerce(store, kind, value):
     if kind == 'model':
         return (value, None) if _MODEL.fullmatch(value) else (None, 'a model id')
     if kind == 'parent_provider':
-        if value == 'antigravity' and available('antigravity_runtime'):
+        if value == 'antigravity':
             return value, None
         return (value, None) if value in ('claude', 'codex', 'opencode') else (None, 'claude, codex or opencode')
     if kind == 'provider':
         return (value, None) if value in ('claude', 'codex') else (None, 'claude or codex')
     if kind == 'account_provider':
-        if value == 'antigravity' and available('antigravity_signin'):
+        if value == 'antigravity':
             return value, None
         return (value, None) if value in ('claude', 'codex') else (None, 'claude or codex')
     if kind == 'route_kind':
@@ -606,9 +594,8 @@ def validate(store, op, params, ctx):
         if 'model' in clean and account and clean['model'] != account.get('model'):
             return None, 'The OpenCode model comes from the account that opencode.use selects: %s.' % account.get('model')
     if op.id in ('model.parent', 'topic.create') and clean.get('provider') == 'antigravity' and 'model' in clean:
-        from .extension import optional
-        accounts = optional('antigravity_accounts')
-        refusal = accounts and accounts.model_refusal(store, clean['model'])
+        from .antigravity_accounts import model_refusal
+        refusal = model_refusal(store, clean['model'])
         if refusal:
             return None, refusal
     if op.id in ('model.parent', 'topic.create') and clean.get('provider') in ('claude', 'codex') and 'model' in clean:
@@ -633,12 +620,6 @@ def call(store, op, params=None, topic=None, source='cli', message=None, from_na
     return _call(store, op, params, topic, source, message, from_name, source_worker=source_worker, caller=caller)
 
 
-async def call_async(store, op, params=None, topic=None, source='cli', message=None, from_name=None, caller=None):
-    """Run one owner operation and await its handler when the handler is asynchronous."""
-    result = _call(store, op, params, topic, source, message, from_name, caller=caller)
-    return await result if inspect.isawaitable(result) else result
-
-
 def _call(store, op, params, topic, source, message, from_name, source_worker=None, caller=None):
     ctx = Context(source, resolve_topic(store, topic), message, from_name if source == 'cli' else None,
                   source_worker if source == 'cli' else None, caller if source == 'mcp' else None)
@@ -658,6 +639,9 @@ def _call(store, op, params, topic, source, message, from_name, source_worker=No
     clean, problem = validate(store, found, params, ctx)
     if problem:
         return _record(ctx, op_id, Result(False, problem, state='refused'))
+    if ctx.caller is not None and found.kind == WRITE and _foreign(store, op_id, clean, ctx.caller):
+        return _record(ctx, op_id, Result(False, 'That job, wait or worker belongs to another chat. Use IDs from this '
+                                          'chat. Create the job in your own chat from your event message.', state='refused'))
     if op_id == 'events.post' and source == 'mcp':
         origin = store.topic(ctx.topic) if ctx.topic else None
         if not origin or not origin['enabled'] or origin['chat'] != store.chat():
@@ -673,11 +657,9 @@ def _call(store, op, params, topic, source, message, from_name, source_worker=No
                 raise Refused('Choose a linked channel in the current Telegram group.')
         except Refused as refusal:
             return _record(ctx, op_id, Result(False, str(refusal), state='refused'))
-    if found.transport == SERVICE or (source == 'telegram' and op_id == 'account.codex_reset'):
+    if found.transport == SERVICE:
         try:
-            queued = dict(clean, _topic=ctx.topic) if op_id == 'account.codex_reset' else clean
-            if ctx.from_name is not None:
-                queued = dict(queued, _from=ctx.from_name)
+            queued = clean if ctx.from_name is None else dict(clean, _from=ctx.from_name)
             result = _service_call(store, op_id, queued, ctx)
         except Refused as refusal:
             result = Result(False, str(refusal), state='refused')
@@ -694,22 +676,8 @@ def _call(store, op, params, topic, source, message, from_name, source_worker=No
         return _record(ctx, op_id,
                        Result(False, found.id + ' could not finish.',
                               {'error': type(error).__name__}, state='failed'))
-    if inspect.isawaitable(outcome):
-        return _await_result(store, outcome, ctx, found)
     result = outcome if isinstance(outcome, Result) else Result(True, str(outcome))
     return _record(ctx, op_id, result)
-
-
-async def _await_result(store, outcome, ctx, op):
-    try:
-        result = await outcome
-    except Refused as refusal:
-        result = Result(False, str(refusal), state='refused')
-    except Exception as error:
-        from . import problems
-        problems.record(store, 'control', 'handler-failed', op.id + ': ' + type(error).__name__, level=logging.ERROR, every=3600)
-        result = Result(False, op.id + ' could not finish.', {'error': type(error).__name__}, state='failed')
-    return _record(ctx, op.id, result if isinstance(result, Result) else Result(True, str(result)))
 
 
 def _record(ctx, op_id, result):
@@ -719,14 +687,24 @@ def _record(ctx, op_id, result):
     return result
 
 
+OWNED = {'task': 'tasks', 'wait': 'waits', 'worker': 'workers'}
+
+
+def _foreign(store, op_id, clean, caller):
+    """Whether a job, wait or worker that an MCP write names belongs to a chat other than the caller.
+    telegram.send resolves task inside its topic argument, so its task is not a global ID."""
+    for name, table in OWNED.items():
+        if name in clean and not (op_id == 'telegram.send' and name == 'task'):
+            row = store.db.execute('SELECT topic FROM ' + table + ' WHERE id=?', (clean[name],)).fetchone()
+            if row and row['topic'] != caller:
+                return True
+    return False
+
+
 def _service_call(store, op, params, ctx=None):
     if op in ('topic.create', 'topic.close'):
         from .topics import queue
         return queue(store, ctx or Context(), op, params)
-    if op == 'account.codex_reset':
-        request = store.service_request(op, params)
-        return Result(True, 'Banked reset queued. Torii will send the result here.',
-                      {'request': request}, state='queued')
     if op.startswith('workers.'):
         worker = store.db.execute('SELECT id,provider,status,topic,task,session,fresh,host,iteration FROM workers WHERE id=?',
                                   (params['worker'],)).fetchone()
@@ -1277,16 +1255,12 @@ def op_workers_spawn(store, ctx, task, provider=None, prompt=None, model=None, g
     row = store.task_get(task)
     if not row:
         raise Refused('Unknown job.')
-    if ctx.source == 'mcp' and (ctx.caller or ctx.topic) not in (None, row['topic']):
-        raise Refused('This job belongs to another chat. Create the job in your own chat from your event message.')
-    routing = optional('routing')
+    from . import routing
     origin = store.db.execute('SELECT topic,kind FROM messages WHERE id=?', (message,)).fetchone() if message is not None else None
-    if routing is not None and ctx.source == 'mcp' and (provider in ('claude', 'codex') or provider is None and model is not None):
+    if ctx.source == 'mcp' and (provider in ('claude', 'codex') or provider is None and model is not None):
         if not (ctx.caller or ctx.topic) or not origin or origin['kind'] != 'owner' or origin['topic'] != row['topic']:
             raise Refused('Pass kind and let Torii pick, or cite the owner request from this chat with message=N.')
     if kind is not None or provider is None:
-        if routing is None:
-            raise Refused('Name a provider.')
         if provider is None:
             if model is not None:
                 raise Refused('Give model only with provider.')

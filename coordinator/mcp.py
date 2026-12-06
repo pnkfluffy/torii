@@ -112,15 +112,6 @@ def tools_hash(store=None):
 
 
 def dispatch(store, request, topic=None):
-    return _dispatch(store, request, topic, control_api.call)
-
-
-async def dispatch_async(store, request, topic=None):
-    result = _dispatch(store, request, topic, control_api.call_async)
-    return await result if inspect.isawaitable(result) else result
-
-
-def _dispatch(store, request, topic, caller):
     method = request.get('method')
     params = request.get('params') or {}
     if method == 'initialize':
@@ -140,28 +131,11 @@ def _dispatch(store, request, topic, caller):
             arguments = dict(arguments)
             arguments.setdefault('status', 'open')
         with store.db:
-            result = caller(store, op.id, arguments, source='mcp',
+            result = control_api.call(store, op.id, arguments, source='mcp',
                                       topic=topic if op.id in ('keep.save', 'keep.drop', 'topic.create', 'topic.close', 'model.parent', 'policy.chat', 'open.list', 'open.dismiss', 'loadout.swap', 'loadout.show', 'loadout.unswap', 'events.post') else None,
                             caller=topic)
-        if inspect.isawaitable(result):
-            return _await_tool_result(result, store, op, topic)
         return _tool_result(control_api.settle_telegram_upload(store, result), store, op, topic)
     raise ValueError('Unknown method: ' + str(method))
-
-
-async def _await_tool_result(pending, store, op, topic):
-    try:
-        result = await pending
-        if store.db.in_transaction:
-            if result.ok:
-                store.db.commit()
-            else:
-                store.db.rollback()
-        return _tool_result(control_api.settle_telegram_upload(store, result), store, op, topic)
-    except BaseException:
-        if store.db.in_transaction:
-            store.db.rollback()
-        raise
 
 
 def _tool_result(result, store, op, topic):
@@ -246,11 +220,7 @@ def serve(store, code, source=None, target=None, topic=None):
                     options['timeout'] = 120
                 response = current_code_response(store, project_root, line, request['id'], **options)
             else:
-                if request.get('method') == 'tools/call' and (request.get('params') or {}).get('name') == 'tasks_update':
-                    result = asyncio.run(dispatch_async(store, request, topic=topic) if topic else
-                                         dispatch_async(store, request))
-                else:
-                    result = dispatch(store, request, topic=topic) if topic else dispatch(store, request)
+                result = dispatch(store, request, topic=topic) if topic else dispatch(store, request)
                 response = {'jsonrpc': '2.0', 'id': request['id'], 'result': result}
         except BaseException as error:
             response = {'jsonrpc': '2.0', 'id': request.get('id') if isinstance(request, dict) else None,

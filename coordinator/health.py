@@ -93,6 +93,11 @@ def _future(value):
     return type(value) in (int, float) and value > time.time()
 
 
+def reset_note(reset):
+    """The parenthesized time left until a future reset, or nothing."""
+    return f' ({_until(reset)})' if _future(reset) else ''
+
+
 def _banked(snapshot):
     banked = snapshot.get('resets_available')
     if type(banked) is not int or banked <= 0:
@@ -120,9 +125,8 @@ def claude_line(store, router, alias):
     shown = state.get('until') if mark == '🔴' and _future(state.get('until')) else None
     if mark != '🔴':
         weekly = _mapping(usage.get('seven_day')).get('resets_at')
-        if _future(weekly):
-            shown = weekly
-            parts.append('week resets in ' + _until(weekly))
+        shown = weekly if _future(weekly) else None
+        windows[0] += reset_note(weekly)
         fable = router.account_state(alias, 'fable')
         if fable['state'] == 'limited':
             parts.append('Fable paused, ' + _back(fable.get('until')))
@@ -132,7 +136,7 @@ def claude_line(store, router, alias):
 
 def codex_line(broker, alias, active, count):
     """One ChatGPT account line for /health and /accounts: (mark, reset used for ordering, text)."""
-    from .codex_accounts import credit_line, window_name
+    from .codex_accounts import credit_line
     label = _plain(broker.label(alias))
     state = broker.account_state(alias)
     mark, words = account_mark(broker.authenticated(alias), broker.signed_in(alias), state)
@@ -141,14 +145,10 @@ def codex_line(broker, alias, active, count):
     snapshot = broker.snapshot(alias)
     window = _mapping(_mapping(snapshot.get('usage')).get('seven_day'))
     remaining, _ = _window_left(window)
-    parts = [words]
-    shown = state.get('until') if mark == '🔴' and _future(state.get('until')) else None
-    if mark != '🔴' and _future(window.get('resets_at')):
-        shown = window['resets_at']
-        parts.append(f"{window_name('seven_day', window, reset=True)} resets in {_until(shown)}")
-    state_text = ', '.join(filter(None, parts))
+    shown = state.get('until') if mark == '🔴' else window.get('resets_at')
+    shown = shown if _future(shown) else None
     return mark, shown, (f'{mark} {label}: ' + (f'{remaining:g}%' if remaining is not None else '?')
-                         + (', ' + state_text if state_text else '')
+                         + (reset_note(shown) if mark != '🔴' else '') + (', ' + words if words else '')
                          + (' · active' if alias == active and count > 1 else '')
                          + _banked(snapshot) + ' · ' + credit_line(snapshot))
 
@@ -165,7 +165,7 @@ def _subscription(store):
         mark, shown, line = claude_line(store, router, alias)
         entries.append((_account_order(mark, alias, usable, shown), line))
     entries = [line for _, line in sorted(entries, key=lambda entry: entry[0])]
-    return '\n'.join(['**Subscriptions left** (week · Fable)'] + (entries or ['No accounts']))
+    return '\n'.join(['**Subscriptions left** (week · Fable, resets in)'] + (entries or ['No accounts']))
 
 
 def _codex(store):
@@ -184,7 +184,7 @@ def _codex(store):
         mark, shown, line = codex_line(broker, alias, active, len(aliases))
         entries.append((_account_order(mark, alias, usable, shown), line))
     entries = [line for _, line in sorted(entries, key=lambda entry: entry[0])]
-    return '\n'.join(['**ChatGPT left**'] + entries) if entries else None
+    return '\n'.join(['**ChatGPT left** (resets in)'] + entries) if entries else None
 
 
 def format_health(topics, workers, pressure, subscription, parents=None, extension_line=None, codex=None, activity=None,
@@ -260,7 +260,7 @@ def op_health_show(store, ctx):
     home = store.get('coordinator_session_topic') or store.get('coordinator_home_topic')
     if home is None:
         home = next((topic['id'] for topic in topics if topic['enabled'] and store.get('coordinator_session')), None)
-    antigravity = extension.optional('antigravity_accounts')
+    from . import antigravity_accounts
     parents = {}
     for topic in topics:
         key = 'coordinator' if topic['id'] == home else 'coordinator:' + topic['id']
@@ -269,7 +269,7 @@ def op_health_show(store, ctx):
             provider = host.get('provider', 'claude')
             fallback = {'codex': 'ChatGPT', 'opencode': 'OpenCode', 'antigravity': 'Antigravity'}.get(provider, 'Claude')
             model = host.get('model')
-            label = antigravity.model_label(model) if provider == 'antigravity' and antigravity else None
+            label = antigravity_accounts.model_label(model) if provider == 'antigravity' else None
             parents[topic['id']] = 'live (%s)' % (label or _parent_model_label(model, fallback))
         elif store.get('coordinator_account_retry_at'):
             parents[topic['id']] = 'paused until ' + _timestamp(store.get('coordinator_account_retry_at'))
@@ -277,5 +277,5 @@ def op_health_show(store, ctx):
             parents[topic['id']] = 'wound down'
     return format_health(topics, workers, system_pressure(store.directory), _subscription(store), parents,
                          extension.active().health(store), _codex(store), activity,
-                         antigravity.health(store) if antigravity else None, opencode_subscription.card(store),
+                         antigravity_accounts.health(store), opencode_subscription.card(store),
                          updates.notice(store))

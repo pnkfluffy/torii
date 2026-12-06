@@ -140,8 +140,10 @@ class PublicSnapshotTests(unittest.TestCase):
         (self.repo / 'run.sh').write_text('#!/bin/sh\ntrue\n')
         (self.repo / 'run.sh').chmod(0o755)
         (self.repo / 'internal.txt').write_text('harmless-private-marker\n')
+        (self.repo / 'scripts/public_snapshot.py').write_text((snapshot.ROOT / 'scripts/public_snapshot.py').read_text())
         self.manifest = {'keep': {'README.md': 'User guide.', 'run.sh': 'Launcher.'},
-                         'omit': {'internal.txt': 'Private notes.', snapshot.MANIFEST: 'Fixture manifest.'}}
+                         'omit': {'internal.txt': 'Private notes.', snapshot.MANIFEST: 'Fixture manifest.',
+                                  'scripts/public_snapshot.py': 'Fixture builder.'}}
         self.commit = self.save()
 
     def save(self):
@@ -213,6 +215,49 @@ class PublicSnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'tree does not match'):
                 snapshot.build(self.repo, revision, self.root / 'invalid', self.denylist,
                                'Public Author', 'public@example.invalid', public_repo=str(bare))
+
+    def start_patch(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def publish_after_source_rewrite(self, rewrite):
+        """Publish a child snapshot built with rewrite from a source whose public_content upper-cases README.md."""
+        (self.repo / 'VERSION').write_text('version\n')
+        self.manifest['keep']['VERSION'] = 'Source version.'
+        self.commit = self.save()
+        self.start_patch(patch.object(snapshot, 'scan'))
+        first = self.build()
+        self.start_patch(patch.object(snapshot, 'PUBLIC_ROOT', first['snapshot_commit']))
+        bare = self.root / 'public.git'
+        snapshot.git(self.root, 'clone', '--bare', str(self.output), str(bare), env=self.env)
+        builder = self.repo / 'scripts/public_snapshot.py'
+        builder.write_text(builder.read_text().replace(
+            'def public_content(name, data):\n',
+            "def public_content(name, data):\n    if name == 'README.md':\n        return data.upper()\n", 1))
+        revision = self.save()
+        with patch.object(snapshot, 'public_content', rewrite):
+            second = snapshot.build(self.repo, revision, self.root / 'second', self.denylist,
+                                    'Public Author', 'public@example.invalid', public_repo=str(bare))
+        snapshot.git(self.root / 'second', 'push', str(bare), 'HEAD:refs/heads/main', env=self.env)
+        builder.write_text((snapshot.ROOT / 'scripts/public_snapshot.py').read_text())
+        (self.repo / 'README.md').write_text('later public source\n')
+        later = self.save()
+        return second, lambda: snapshot.build(self.repo, later, self.root / 'third', self.denylist,
+                                              'Public Author', 'public@example.invalid', public_repo=str(bare))
+
+    def test_parent_is_checked_with_the_public_content_of_its_own_source(self):
+        current = snapshot.public_content
+        second, publish = self.publish_after_source_rewrite(
+            lambda name, data: data.upper() if name == 'README.md' else current(name, data))
+        self.assertEqual(snapshot.git(self.root / 'second', 'show', 'HEAD:README.md'), b'PUBLIC SOURCE\n')
+        third = publish()
+        self.assertEqual(third['parent'], second['snapshot_commit'])
+        self.assertEqual(snapshot.git(self.root / 'third', 'show', 'HEAD:README.md'), b'later public source\n')
+
+    def test_parent_that_differs_from_its_own_source_rewrite_is_rejected(self):
+        _, publish = self.publish_after_source_rewrite(snapshot.public_content)
+        with self.assertRaisesRegex(snapshot.PublicHistoryError, 'tree does not match'):
+            publish()
 
     def test_untrusted_public_history_is_rejected(self):
         bare = self.root / 'untrusted.git'

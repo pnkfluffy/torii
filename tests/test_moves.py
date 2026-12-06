@@ -6,15 +6,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from coordinator import moves, worker_storage
-from coordinator.extension import optional
+from collections import defaultdict
+
+from coordinator import antigravity_accounts as antigravity, moves, worker_storage
 from coordinator.opencode_runtime import OpenCodeBroker
 from coordinator.providers import RunResult
 from coordinator.store import Store
 
 
-def without_table(name):
-    return None if name == 'routing' else optional(name)
+def without_table(store, topic):
+    return defaultdict(list)
 
 
 class MoveRuleTests(unittest.TestCase):
@@ -39,7 +40,7 @@ class MoveRuleTests(unittest.TestCase):
         opencode.block = lambda alias, worker_id=None: self.blocks
         self.pool.brokers = {
             'claude': self.broker('claude'), 'codex': self.broker('codex'), 'opencode': opencode}
-        hidden = patch('coordinator.moves.optional', without_table)
+        hidden = patch('coordinator.routing.routes', without_table)
         hidden.start()
         self.addCleanup(hidden.stop)
 
@@ -213,12 +214,10 @@ class CapacityTests(unittest.TestCase):
                     patch.object(OpenCodeBroker, 'block', return_value={'reason': reason} if reason else {}), \
                     patch.object(OpenCodeBroker, 'select', return_value=selected):
                 self.assertIs(opencode.capacity('test'), expected)
-        antigravity = optional('antigravity_accounts')
-        if antigravity is not None:
-            broker = antigravity.AntigravityBroker(self.store)
-            for selected, expected in (('a', True), (None, False)):
-                with patch.object(antigravity.AntigravityBroker, 'select', return_value=selected):
-                    self.assertIs(broker.capacity(antigravity.DEFAULT_MODEL), expected)
+        broker = antigravity.AntigravityBroker(self.store)
+        for selected, expected in (('a', True), (None, False)):
+            with patch.object(antigravity.AntigravityBroker, 'select', return_value=selected):
+                self.assertIs(broker.capacity(antigravity.DEFAULT_MODEL), expected)
 
 
     def test_each_broker_answers_ready_and_reset_for_a_waiting_worker(self):
@@ -247,16 +246,14 @@ class CapacityTests(unittest.TestCase):
         with patch.object(OpenCodeBroker, 'earliest_reset', return_value=now + 90) as reset:
             self.assertEqual(opencode.reset(worker), now + 90)
         reset.assert_called_once_with('one', 7)
-        antigravity = optional('antigravity_accounts')
-        if antigravity is not None:
-            broker = antigravity.AntigravityBroker(self.store)
-            for row, pinned in ((worker, 'one'), (dict(worker, fresh=1), None), (dict(worker, session=None), None)):
-                with patch.object(antigravity.AntigravityBroker, 'select', return_value=None) as select, \
-                        patch.object(antigravity.AntigravityBroker, 'earliest_reset', return_value=now) as until:
-                    self.assertFalse(asyncio.run(broker.ready(row)))
-                    self.assertEqual(broker.reset(row), now)
-                select.assert_called_once_with(pinned, model='claude-opus-5-5')
-                until.assert_called_once_with(pinned)
+        broker = antigravity.AntigravityBroker(self.store)
+        for row, pinned in ((worker, 'one'), (dict(worker, fresh=1), None), (dict(worker, session=None), None)):
+            with patch.object(antigravity.AntigravityBroker, 'select', return_value=None) as select, \
+                    patch.object(antigravity.AntigravityBroker, 'earliest_reset', return_value=now) as until:
+                self.assertFalse(asyncio.run(broker.ready(row)))
+                self.assertEqual(broker.reset(row), now)
+            select.assert_called_once_with(pinned, model='claude-opus-5-5')
+            until.assert_called_once_with(pinned)
 
 
 class RunningWorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -301,7 +298,7 @@ class RunningWorkerTests(unittest.IsolatedAsyncioTestCase):
                 return RunResult(session or 'thread-1', success=True, text='Done')
 
         self.service = Service(self.store, None, Runner(), self.root)
-        for target in (patch('coordinator.moves.optional', without_table),
+        for target in (patch('coordinator.routing.routes', without_table),
                        patch('coordinator.moves.capacity', lambda pool, entry: entry['provider'] not in self.out)):
             target.start()
             self.addCleanup(target.stop)

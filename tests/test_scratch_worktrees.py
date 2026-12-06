@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 import shutil
 import subprocess
@@ -218,6 +219,20 @@ class ScratchWorktreeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(worker_storage, '_processes_gone', return_value=True):
             await storage.cleanup(worker)
         self.assertFalse(target.exists())
+
+
+class ProcessPathTests(unittest.TestCase):
+    @unittest.skipUnless(Path('/proc/self/cwd').exists(), 'requires /proc')
+    def test_linux_process_paths_use_proc_without_lsof(self):
+        with tempfile.TemporaryDirectory(prefix='process-paths-') as folder, \
+                subprocess.Popen(['/bin/sleep', '60'], cwd=folder) as process, \
+                patch.object(scratch_worktrees.workspaces, '_command',
+                             new=AsyncMock(side_effect=FileNotFoundError('lsof'))):
+            try:
+                self.assertIn(Path(folder).resolve(), asyncio.run(scratch_worktrees._process_paths()))
+            finally:
+                process.terminate()
+
 
 if __name__ == '__main__':
     unittest.main()

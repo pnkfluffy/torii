@@ -10,7 +10,6 @@ import json
 import time
 
 from .adapters import CAPS, LABELS
-from .extension import optional
 
 
 EQUIVALENT = {
@@ -71,8 +70,8 @@ def chain(store, work):
     """
     own = {'provider': work['provider'], 'model': work['model'], 'effort': None}
     kind = work.get('kind') or 'general'
-    routing = optional('routing')
-    entries = list(routing.routes(store, work.get('topic'))[kind]) if routing is not None else []
+    from .routing import routes
+    entries = list(routes(store, work.get('topic'))[kind])
     if not work.get('routed_from'):
         entries = [own] + [entry for entry in entries if not same(entry, own)]
     elif not entries:

@@ -48,6 +48,13 @@ def git(repo, *args, env=None):
     return result.stdout
 
 
+def public_content_at(repo, revision):
+    """Return the public_content rewrite that the source revision itself shipped."""
+    namespace = {'__name__': 'public_snapshot_at_' + revision, '__file__': __file__}
+    exec(compile(git(repo, 'show', revision + ':scripts/public_snapshot.py'), 'public_snapshot.py', 'exec'), namespace)
+    return namespace.get('public_content', lambda name, data: data)
+
+
 def entries(repo, revision):
     tree = {}
     for record in git(repo, 'ls-tree', '-rz', '--full-tree', revision).split(b'\0'):
@@ -136,6 +143,7 @@ def validate_parent(repo, output, parent):
             raise PublicHistoryError('Public snapshot source version is missing or ambiguous.') from None
         source_tree = entries(repo, revision)
         manifest = manifest_at(repo, revision, source_tree)
+        rewrite = public_content_at(repo, revision)
         actual = entries(output, current)
         if set(actual) != set(manifest['keep']):
             raise PublicHistoryError('Public snapshot files do not match their source export.')
@@ -149,7 +157,7 @@ def validate_parent(repo, output, parent):
                 data = (json.dumps({'keep': manifest['keep'], 'omit': {}}, indent=2) + '\n').encode()
             else:
                 data = git(repo, 'cat-file', 'blob', oid)
-            data = public_content(name, data)
+            data = rewrite(name, data)
             expected = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
             if actual[name] != (mode, 'blob', expected):
                 raise PublicHistoryError('Public snapshot tree does not match its source export.')

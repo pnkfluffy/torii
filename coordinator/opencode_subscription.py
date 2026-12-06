@@ -15,7 +15,7 @@ from . import tls
 
 
 USAGE_URL = 'https://opencode.ai/zen/go/v1/usage'
-WINDOWS = {'rolling': '5-hour', 'weekly': 'week', 'monthly': 'month'}
+WINDOWS = {'rolling': '5h', 'weekly': 'week', 'monthly': 'month'}
 RECHECK_SECONDS = 300
 CREDIT_DELAYS = (RECHECK_SECONDS, 900, 3600, 21600)
 CREDIT_PROBE_INTERVAL = 60
@@ -406,8 +406,8 @@ def limit_info(data, message=''):
 
 
 def _account_line(store, alias):
-    from .controls import _window_left, resets
-    from .health import _future, _plain, account_mark
+    from .controls import _window_left
+    from .health import _future, _plain, account_mark, reset_note
 
     snapshot = (store.get('opencode_account_status', {}) or {}).get(alias, {})
     usage = snapshot.get('usage', {})
@@ -426,19 +426,16 @@ def _account_line(store, alias):
         if not snapshot:
             detail = 'Usage has not been checked yet.'
         return prefix + (words if signed_out else 'usage unavailable') + ('\n' + detail if detail else '')
-    if mark == '🟢':
-        times = [(label, usage.get(name, {}).get('resets_at')) for name, label in WINDOWS.items()]
-        soonest = min(((label, reset) for label, reset in times if _future(reset)),
-                      key=lambda window: window[1], default=None)
-        if soonest:
-            label, reset = soonest
-            words = f'{label} {resets(reset)}'
-    remaining = [_window_left(usage.get(name, {}))[0] for name in WINDOWS]
-    line = prefix + ' · '.join(f'{left:g}%' if left is not None else '?' for left in remaining)
+    parts = []
+    for name, label in WINDOWS.items():
+        left = _window_left(usage.get(name, {}))[0]
+        note = reset_note(usage.get(name, {}).get('resets_at')) if mark != '🔴' and left is not None else ''
+        parts.append(f'{label} ' + (f'{left:g}%' if left is not None else '?') + note)
+    line = prefix + ' · '.join(parts)
     return line + (', ' + words if words else '') + ('\n' + detail if detail else '')
 
 
 def card(store, alias=None):
     aliases = accounts(store) if alias is None else (alias,)
-    heading = '**OpenCode** (left: ' + ' · '.join(WINDOWS.values()) + ')'
+    heading = '**OpenCode** (left, resets in)'
     return '\n'.join([heading] + [_account_line(store, name) for name in aliases]) if aliases else None

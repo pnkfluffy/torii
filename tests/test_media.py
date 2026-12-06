@@ -245,6 +245,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]['path'], original)
         self.assertEqual(rows[0]['agent_path'], original)
         self.assertEqual(len(self.problems()), 1)
+        self.assertTrue(Path(original).with_name('.' + Path(original).stem + '-agent.failed').is_file())
         self.assertNotIn('private-image-conversion-detail', json.dumps(self.problems()) + '\n'.join(logs.output))
 
     async def test_image_at_telegram_download_limit_uses_original_without_resize_tool(self):
@@ -282,7 +283,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                                                        (number,)).fetchone()[0])
                 self.assertIn('Owner-provided images for this message:\n' + str(original), self.session.sent[-1][1])
                 self.assertEqual(original.read_bytes(), data)
-                self.assertEqual(list(original.parent.iterdir()), [original])
+                self.assertEqual(sorted(path.name for path in original.parent.iterdir()),
+                                 ['.' + original.stem + '-agent.failed', original.name])
                 self.assertEqual(self.problems()[-1][:3], ('attachment', 'image-shrink-failed', 'class=RuntimeError'))
         self.assertEqual(len(self.problems()), 4)
         self.assertEqual(self.reports(), [])

@@ -159,33 +159,7 @@ def pass_message(groups, current, previous, files):
     return subject + '\n\n' + '\n'.join(commit_message(group, current(group)) for group in groups)
 
 
-def check_drift(directory, values, config_values=None):
-    from .scrub import Scrubber
-    from .store import Store
-    store = Store(Path(directory), existing=True)
-    try:
-        now = time.time()
-        if now - (store.get('records_drift_checked', 0) or 0) < 86400:
-            return
-        known = Scrubber.of((value, '[token]') for value in values)
-        config_known = Scrubber.of((value, '[token]') for value in (config_values if config_values is not None else values))
-        try:
-            result = records_documents.check(store, known, config_known)
-        except (OSError, ValueError, sqlite3.Error) as error:
-            problems.record(store, 'records', 'drift-check-failed', type(error).__name__, every=3600)
-            return
-        if result['count']:
-            problems.record(store, 'records', 'drift', '%d differences' % result['count'], every=86400)
-            records_documents.write_closes(store, known=known)
-            records_documents.write_config(store, config_known)
-            records_documents.write_chats(store)
-        with store.transaction():
-            store.put('records_drift_checked', now)
-    finally:
-        store.close()
-
-
-def sync(directory, remote=None, install=None, push=False, known=(), known_seen=False, drift=False, config_known=None):
+def sync(directory, remote=None, install=None, push=False, known=(), known_seen=False):
     """Commit changed records in place in one commit (one per CHUNK groups), and push to install/<name> when asked.
 
     A staged job that matches a scan pattern, gitleaks or a known token value stays uncommitted.
@@ -431,8 +405,6 @@ def sync(directory, remote=None, install=None, push=False, known=(), known_seen=
         with records_journal.write_lock(directory):
             if not result.get('recovered'):
                 result['restored'] = restore_missing()
-        if drift and (directory / 'state.sqlite').is_file():
-            check_drift(directory, known, config_known)
         leave_tree()
         docs = records_documents.documents()
         changed, _ = git('ls-files', '-z', '--others', '--modified', '--', *TRACKED, *(docs.TRACKED if docs else ()))
@@ -556,11 +528,10 @@ def sync(directory, remote=None, install=None, push=False, known=(), known_seen=
         return result
 
 
-async def sync_async(directory, remote=None, install=None, push=False, known=(), known_seen=False, drift=False,
-                     config_known=None):
+async def sync_async(directory, remote=None, install=None, push=False, known=(), known_seen=False):
     process = await asyncio.create_subprocess_exec(sys.executable, '-m', 'coordinator.records',
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-    payload = json.dumps([str(directory), remote, install, push, list(known), known_seen, drift, config_known]).encode()
+    payload = json.dumps([str(directory), remote, install, push, list(known), known_seen]).encode()
     try:
         output, _ = await process.communicate(payload)
     except BaseException:
@@ -604,17 +575,12 @@ async def commit_tick(store, state):
             from .scrub import Scrubber
             scrubber = Scrubber.of((value, '[token]') for value in config_known)
             try:
-                files = records_documents.config_files(store, scrubber)
-                fingerprint = hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-                if store.get('records_config_projection') != fingerprint:
-                    records_documents.write_config(store, scrubber)
-                    with store.db:
-                        store.put('records_config_projection', fingerprint)
+                records_documents.write_config(store, scrubber)
             except (OSError, ValueError, UnicodeError) as error:
                 problems.record(store, 'records', 'config-failed', type(error).__name__, every=3600)
         digest = hashlib.sha256('\0'.join(sorted(known)).encode()).hexdigest()
         result = await sync_async(store.directory, remote, install, push and not vault_failed, known,
-                                  state.get('known_seen') == digest, not vault_failed, config_known if not vault_failed else None)
+                                  state.get('known_seen') == digest)
         if push and vault_failed and result.get('ahead'):
             result['push_error'] = 'vault_unavailable'
     except Exception as error:
@@ -643,7 +609,7 @@ async def commit_tick(store, state):
         if result.get('known_scanned'):
             state['known_seen'] = digest
     for path in result.get('blocked', []):
-        problems.record(store, 'records', 'commit-blocked', path, every=3600)
+        problems.record(store, 'records', 'commit-blocked', path, every=3600, scope=path)
     for path in result.get('restored', []):
         problems.record(store, 'records', 'record-restored', path, every=3600)
     if result.get('recovered'):

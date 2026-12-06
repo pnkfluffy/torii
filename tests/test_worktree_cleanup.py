@@ -143,35 +143,6 @@ class WorktreeCleanupTests(unittest.TestCase):
                         'Path(' + repr(str(marker)) + ').write_text("finished")\n')
         hook.chmod(0o700)
 
-    def test_salvage_keeps_index_edits_and_detects_later_source_edits(self):
-        from coordinator.worktree_salvage import preserve_worktree, verify_preserved_worktree
-        task = self.job()
-        target = self.target(task)
-        (target / 'README.md').write_text('staged change\n')
-        self.git('add', 'README.md', cwd=target)
-        (target / 'README.md').write_text('base\n')
-        manifest = asyncio.run(preserve_worktree(target, self.root / 'saved-source'))
-        self.assertIn(b'staged change', (manifest.parent / '0' / 'staged.patch').read_bytes())
-        self.assertIn(b'staged change', (manifest.parent / '0' / 'unstaged.patch').read_bytes())
-        self.assertTrue(asyncio.run(verify_preserved_worktree(target, manifest)))
-        (target / 'README.md').write_text('different staged change\n')
-        self.git('add', 'README.md', cwd=target)
-        (target / 'README.md').write_text('base\n')
-        with self.assertRaisesRegex(ValueError, 'changed after preserving'):
-            asyncio.run(verify_preserved_worktree(target, manifest))
-        (target / 'README.md').write_text('late change\n')
-        with self.assertRaisesRegex(ValueError, 'changed after preserving'):
-            asyncio.run(verify_preserved_worktree(target, manifest))
-
-    def test_failed_salvage_leaves_no_partial_destination(self):
-        from coordinator.worktree_salvage import preserve_worktree
-        task, _ = self.submodule_job()
-        saved = self.root / 'saved-source'
-        with patch('coordinator.worktree_salvage._snapshot', AsyncMock(side_effect=ValueError('failed snapshot'))):
-            with self.assertRaisesRegex(ValueError, 'failed snapshot'):
-                asyncio.run(preserve_worktree(self.target(task), saved))
-        self.assertEqual(list(saved.glob('salvage-*')), [])
-
     def test_f2_reopen_preserves_old_admin_and_submodule_repository_in_trash(self):
         task, sub_tip = self.submodule_job(closed=False)
         target = self.target(task)

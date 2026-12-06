@@ -33,15 +33,14 @@ from .account_status import _native, _terminate, identity_label
 from .accounts import AccountBroker, account_label, account_picks, authenticated
 from .claude_settings import PSTACK, PSTACK_SOURCE, PSTACK_VERSION, pstack_versions
 from .control_api import Refused, Result
-from .extension import optional
+from . import antigravity_accounts, antigravity_signin
 
 
 KEY = 'account_signin'
 RETRY_KEY = 'account_signin_retry'
 _ACCOUNT_SETTINGS = {'claude': ('accounts', 'account_status', 'account_blocks'),
-                     'codex': ('codex_accounts', 'codex_account_status', 'codex_account_blocks')}
-if optional('antigravity_signin') is not None:
-    _ACCOUNT_SETTINGS['antigravity'] = ('antigravity_accounts', 'antigravity_account_status', 'antigravity_account_blocks')
+                     'codex': ('codex_accounts', 'codex_account_status', 'codex_account_blocks'),
+                     'antigravity': ('antigravity_accounts', 'antigravity_account_status', 'antigravity_account_blocks')}
 RETRY_DATA = 'signin:retry'
 CODEX_RETRY_DATA = 'signin:retry:codex'
 CANCEL_SIGNIN_DATA = 'signin:cancel:'
@@ -146,7 +145,7 @@ def registered_provider(store, alias):
 
 def account_authenticated(store, alias, provider):
     if provider == 'antigravity':
-        return optional('antigravity_accounts').AntigravityBroker(store).signed_in(alias)
+        return antigravity_accounts.AntigravityBroker(store).signed_in(alias)
     if provider == 'codex':
         return codex_accounts.CodexBroker(store).authenticated(alias)
     return authenticated(store, alias, (store.get('accounts', {}) or {}).get(alias))
@@ -154,7 +153,7 @@ def account_authenticated(store, alias, provider):
 
 def signin_label(store, alias, provider):
     if provider == 'antigravity':
-        return optional('antigravity_accounts').AntigravityBroker(store).label(alias)
+        return antigravity_accounts.AntigravityBroker(store).label(alias)
     return (codex_accounts.CodexBroker(store).label(alias) if provider == 'codex'
             else account_label(store, alias))
 
@@ -185,7 +184,7 @@ def op_account_add(store, ctx, topic=None, provider=None, alias=None):
     if alias:
         provider = registered_provider(store, alias)
     if provider == 'antigravity':
-        return optional('antigravity_signin').op_add(store, ctx, topic, alias, taken_aliases(store))
+        return antigravity_signin.op_add(store, ctx, topic, alias, taken_aliases(store))
     if alias:
         if account_authenticated(store, alias, provider):
             raise Refused('%s is already signed in.' % signin_label(store, alias, provider))
@@ -245,7 +244,7 @@ def login_command(store, args):
         return '%s is on %s. Send /login PROVIDER %s.' % (_plain(email), ' and '.join(named), _plain(email))
     if len(found) > 1:
         return '%s matches more than one %s account. Use its Sign in button in /accounts.' % (_plain(email), named[0])
-    return 'account.add', {'alias': found[0][1]}, 'menu'
+    return 'account.add', {'alias': found[0][1]}
 
 
 def op_account_remove(store, ctx, alias):
@@ -259,7 +258,7 @@ def op_account_remove(store, ctx, alias):
     profiles = dict(store.get(key, {}) or {})
     profile = profiles.pop(alias)
     if provider == 'antigravity':
-        home = optional('antigravity_accounts').accounts_root() / alias
+        home = antigravity_accounts.accounts_root() / alias
         if home.is_dir() and not home.is_symlink():
             try:
                 host_os.move_to_trash(home)
@@ -309,7 +308,7 @@ def intercept_topic_code(store, topic, message):
     """Delete code-like values before routing, and hand only this sign-in's own plain text code to Claude."""
     record = pending(store)
     if record and record.get('provider') == 'antigravity':
-        return optional('antigravity_signin').intercept(store, topic, message)
+        return antigravity_signin.intercept(store, topic, message)
     text = message.get('text') or message.get('caption')
     state = (record or {}).get('state')
     if not record or state not in ('code', 'checking') or not isinstance(text, str):
@@ -492,11 +491,10 @@ class SignIns:
     def remove_folder(self, record):
         directory = Path(record['config_dir'])
         if record.get('provider') == 'antigravity':
-            antigravity = optional('antigravity_accounts')
-            if record.get('target') or record.get('alias') in antigravity.accounts(self.store):
+            if record.get('target') or record.get('alias') in antigravity_accounts.accounts(self.store):
                 return True
             try:
-                if directory.parent != antigravity.accounts_root() or directory.is_symlink():
+                if directory.parent != antigravity_accounts.accounts_root() or directory.is_symlink():
                     return True
                 host_os.move_to_trash(directory)
             except FileNotFoundError:
@@ -582,7 +580,7 @@ class SignIns:
 
     async def drive(self, record):
         if record.get('provider') == 'antigravity':
-            await optional('antigravity_signin').drive(self, record)
+            await antigravity_signin.drive(self, record)
             return
         if record.get('provider') == 'codex':
             await self.drive_codex(record)

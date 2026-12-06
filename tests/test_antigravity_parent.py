@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, patch
 
 from coordinator import antigravity_accounts, antigravity_parent, antigravity_runtime, control_api, parent, parent_replies, parent_state
 from coordinator.accounts import AccountBroker
-from coordinator.extension import available
 from coordinator.service import Service
 from coordinator.session import AccountsUnavailable, message_uuid
 from tests.fake_agy import MODELS
@@ -79,7 +78,6 @@ class SelectionTests(ParentCase):
     def test_a_chat_with_no_pick_does_not_reach_antigravity_by_default(self):
         self.assertEqual(parent_state.providers(self.store, 'coordinator:chat'), ['claude', 'codex'])
 
-    @unittest.skipUnless(available('routing'), 'route lists name Antigravity')
     def test_a_chat_reaches_antigravity_only_through_the_general_list_and_dev_chats_skip_it(self):
         key = 'coordinator:chat'
         self.store.put('routes', {'general': ['codex', 'antigravity/gemini-4-neon-high']})

@@ -540,6 +540,13 @@ class AccountBroker:
             self.hold(alias, until, 'quota' if rejected else 'threshold',
                       window_name if limit_type else None)
 
+    def hold_refusal(self, alias):
+        """Hold a managed launch's refusal for REJECTION_HOLD_SECONDS. A managed launch records no
+        five-hour hold. A recorded all-model hold stays; a Fable-only hold does not block other models."""
+        held = self.blocks().get(alias)
+        if not held or held.get('window') == 'seven_day_fable':
+            self.hold(alias, time.time() + self.REJECTION_HOLD_SECONDS, 'quota')
+
     def hold(self, alias, until, reason, window=None):
         self.blocks()
         blocks = dict(self.store.get('account_blocks', {}))
@@ -624,6 +631,8 @@ class AccountBroker:
                 if not last.managed:
                     self.record_rate_limit(alias, last.rate_limit_info,
                                            last.quota_limited and not last.success)
+                elif last.quota_limited and not last.success:
+                    self.hold_refusal(alias)
             if (last.success or not last.quota_limited or (stopped and stopped())
                     or str((last.rate_limit_info or {}).get('rateLimitType', '')).startswith('five_hour')):
                 return last

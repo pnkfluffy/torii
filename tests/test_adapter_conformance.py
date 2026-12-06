@@ -21,7 +21,6 @@ from coordinator import native_ids, workers
 from coordinator.accounts import AccountBroker
 from coordinator.adapters import CAPS, LABELS, Caps
 from coordinator.control_api import WORKER_PROVIDERS
-from coordinator.extension import optional
 from coordinator.host import HostClient
 from coordinator.native_protocol import RunControl
 from coordinator.providers import ProviderRunner
@@ -159,9 +158,7 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual((claude.capacity('claude-opus-5-5'), claude.capacity('claude-fable-5-2')), (True, False))
         self.assertEqual((asyncio.run(claude.ready(worker(model='claude-opus-5-5'))),
                           asyncio.run(claude.ready(worker(model='claude-fable-5-2')))), (True, False))
-        antigravity = optional('antigravity_accounts')
-        if 'antigravity' not in self.brokers or antigravity is None:
-            return
+        from coordinator import antigravity_accounts as antigravity
         (self.root / 'agy').mkdir()
         with self.store.db:
             self.store.put('antigravity_accounts', {'a': {'home': str(self.root / 'agy')}})

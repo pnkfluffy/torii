@@ -245,7 +245,7 @@ class AntigravitySignInTests(AntigravityCase):
         from coordinator import control_ui
         self.register()
         text, rows = control_ui._accounts_view(self.store, 0)
-        self.assertIn('**Antigravity** (left: 5-hour · week)\n', text)
+        self.assertIn('**Antigravity** (left, resets in)\n', text)
         self.assertIn(' one: ', text)
         labels = [label for row in rows for label, _ in row]
         self.assertIn('Remove one (Antigravity)', labels)

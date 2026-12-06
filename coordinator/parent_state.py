@@ -12,6 +12,7 @@ from . import problems
 from .accounts import AccountBroker
 from .host import HostClient
 from .policy import COORDINATOR_MODEL, PARENT_EFFORT
+from .reactions import finish_turn
 
 
 logger = logging.getLogger(__name__)
@@ -59,8 +60,7 @@ def effective_agent(store, key='coordinator', provider=None, model=None):
                         else ('codex_model', 'gpt-6.2-sol'))
     selected_model = matched.get('model') or model or store.get(setting) or default
     if provider == 'antigravity':
-        from .extension import optional
-        DEFAULT_MODEL = optional('antigravity_accounts').DEFAULT_MODEL
+        from .antigravity_accounts import DEFAULT_MODEL
         selected_model = matched.get('model') or DEFAULT_MODEL
     effort = matched.get('effort') or store.get(provider + '_parent_effort') or PARENT_EFFORT
     if provider in ('claude', 'codex'):
@@ -110,8 +110,8 @@ def provider_out(store, key, provider, accounts=None, model=None):
         return (accounts or AccountBroker(store)).select(
             model=effective_agent(store, key, 'claude', model)['model']) is None
     if provider == 'antigravity':
-        from .extension import optional
-        return optional('antigravity_parent').out(store, key)
+        from .antigravity_parent import out
+        return out(store, key)
     if provider == 'opencode':
         from . import opencode_runtime
         from .session import AccountsUnavailable
@@ -135,14 +135,12 @@ def providers(store, key):
     """
     from . import moves
     from .claude_settings import plugin_switches
-    from .extension import optional
     own = effective_agent(store, key)['selection'].get('provider') or 'claude'
     topic = key_topic(store, key)
     order = [own]
     for entry in moves.chain(store, {'provider': own, 'model': None, 'topic': topic}):
         name = entry['provider']
-        if name not in order and not (name == 'antigravity' and (
-                optional('antigravity_parent') is None or any(plugin_switches(store, topic).values()))):
+        if name not in order and not (name == 'antigravity' and any(plugin_switches(store, topic).values())):
             order.append(name)
     return order
 
@@ -251,6 +249,10 @@ def settle(store, key, rows, recorded):
             recovery[str(callback['id'])] = sorted({row for item in ids for row in recovery.get(str(item), [item])})
         store.put(key + '_lost_turns', recovery or None)
         store.requeue_messages(rows - set(shown))
+        finish_turn(store, rows)
+        turn = set(store.get(key + '_turn') or [])
+        if turn & rows:
+            store.put(key + '_turn', sorted(turn - rows))
         store.put(key + '_lost', None)
 
 
@@ -317,6 +319,11 @@ async def launch(session, spec, fingerprint, private=None):
     if agent['picked']:
         host.update(picked=True, effort=agent['effort'])
     with session.store.db:
+        turn = session.store.get(session.key + '_turn') or []
+        unfinished = {row[0] for row in session.store.db.execute(
+            "SELECT id FROM messages WHERE delivered='received' AND id IN (%s)" % ','.join('?' * len(turn)), turn)}
+        if unfinished:
+            session.store.put(session.key + '_lost', sorted(set(session.store.get(session.key + '_lost') or []) | unfinished))
         session.store.put(session.key + '_host', host)
         session.store.put(session.key + '_selection_revision', agent['revision'])
         session.store.put(session.key + '_host_seq', 0)

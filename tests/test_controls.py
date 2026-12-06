@@ -538,8 +538,8 @@ class ControlTests(unittest.TestCase):
                 }}, 'work': {'identity': {'email': 'work@example.com', 'logged_in': True}}})
         with patch('coordinator.controls.time.time', return_value=now):
             text = self.command('/accounts')
-        self.assertIn('primary@example.com: 87.5% · 54%', text)
-        self.assertIn('(left: week · Fable)', text)
+        self.assertIn('primary@example.com: 87.5% (1d 0h) · 54%', text)
+        self.assertIn('(week · Fable, resets in)', text)
         self.assertIn('work@example.com: ? · ?', text)
         self.assertEqual(text.count('primary@example.com'), 1)
         self.assertEqual(text.count('work@example.com'), 1)
@@ -671,8 +671,7 @@ class ControlTests(unittest.TestCase):
                     render.reset_mock()
                     self.assertTrue(handle_control(self.store, '1:2', 42, text))
                     command, *args = text.split()
-                    op = {'/accounts': 'accounts.list', '/projects': 'projects.list',
-                          '/secrets': 'secret.list', '/health': 'health.show'}.get(command)
+                    op = {'/projects': 'projects.list', '/health': 'health.show'}.get(command)
                     if op:
                         self.assertEqual([entry.args[1] for entry in call.call_args_list], [op])
                         self.assertEqual(call.call_args.args[2], {})
@@ -712,7 +711,7 @@ class ControlTests(unittest.TestCase):
         rendered = markdown_to_html(text)
         self.assertEqual([line for line in rendered.splitlines() if line.startswith('<b>')],
                          ['<b>Accounts</b>', '<b>Projects</b>', '<b>Work</b>', '<b>Service</b>',
-                          '<b>Subscriptions left</b> (week · Fable)', '<b>ChatGPT left</b>'])
+                          '<b>Subscriptions left</b> (week · Fable, resets in)', '<b>ChatGPT left</b>'])
         self.assertEqual(re.findall(r'<(/?)([a-z]+)(?: [^>]*)?>', rendered),
                          [('', 'b'), ('/', 'b'), ('', 'b'), ('/', 'b'),
                           ('', 'b'), ('/', 'b'), ('', 'b'), ('/', 'b'),

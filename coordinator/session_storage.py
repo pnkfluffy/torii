@@ -13,7 +13,7 @@ import stat
 import subprocess
 import time
 
-from . import extension, host_os, sweeps
+from . import host_os, sweeps
 
 from . import accounts, codex_accounts, native_ids, problems
 
@@ -69,8 +69,8 @@ def home_for(provider, env, session_home=None):
         home = env.get('HOME')
         if session_home:
             return session_home
-        runtime = extension.optional('antigravity_runtime')
-        return str(runtime.account_sessions(home)) if runtime and home else None
+        from .antigravity_runtime import account_sessions
+        return str(account_sessions(home)) if home else None
     data = env.get('XDG_DATA_HOME') if provider == 'opencode' else None
     return str(Path(data).parent) if data and Path(data).name == 'data' else None
 
@@ -374,9 +374,8 @@ def backfill_records(store):
 
 
 def antigravity_worker_roots(worker):
-    runtime = extension.optional('antigravity_runtime')
     alias = worker['account_alias']
-    if runtime is None or not isinstance(alias, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', alias):
+    if not isinstance(alias, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', alias):
         return []
     base = Path.home() / '.local/share/agy'
     try:
@@ -387,7 +386,8 @@ def antigravity_worker_roots(worker):
                        and entry.is_dir(follow_symlinks=False)]
     except FileNotFoundError:
         folders = []
-    return [runtime.account_sessions(base / 'accounts' / alias), *folders]
+    from .antigravity_runtime import account_sessions
+    return [account_sessions(base / 'accounts' / alias), *folders]
 
 
 class SessionStorage:

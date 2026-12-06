@@ -663,7 +663,7 @@ class SplitMessageTests(unittest.TestCase):
             self.assertEqual(len(parts), 2, lengths)
             self.assertTrue(all(0 < length <= 4096 for length in lengths), lengths)
             self.assertTrue(all(len(part.splitlines()) > 1 for part in parts))
-            expected = text + '\n\n**Subscriptions left** (week · Fable)\nNo accounts' + '\n\n**ChatGPT left**\nNo accounts'
+            expected = text + '\n\n**Subscriptions left** (week · Fable, resets in)\nNo accounts' + '\n\n**ChatGPT left**\nNo accounts'
             self.assertEqual('\n'.join(parts), telegram_text(expected))
             self.assertEqual({row['reply_to'] for row in rows}, {42})
 

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from coordinator import control_api, extension, mcp, native_ids
+from coordinator import control_api, mcp, native_ids
 from coordinator.accounts import AccountBroker
 from coordinator.providers import ProviderRunner, RunResult
 from coordinator.service import Service
@@ -79,13 +79,11 @@ class WorkerDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"project": ' + json.dumps(str(worktree)), options['instructions'])
 
     def test_worker_schema_lists_supported_providers_and_parent_kind_is_separate(self):
-        self.assertEqual(control_api.find('workers.spawn').params['provider'],
-                         'worker_provider?' if extension.available('routing') else 'worker_provider')
+        self.assertEqual(control_api.find('workers.spawn').params['provider'], 'worker_provider?')
         self.assertEqual(control_api.find('topic.bind').params['provider'], 'provider?')
         self.assertEqual(control_api.find('model.parent').params['provider'], 'parent_provider?')
         schema = mcp.input_schema(control_api.find('workers.spawn'))
-        self.assertEqual(schema['properties']['provider']['enum'], ['claude', 'codex', 'opencode']
-                         + (['antigravity'] if extension.available('antigravity_runtime') else []))
+        self.assertEqual(schema['properties']['provider']['enum'], ['claude', 'codex', 'opencode', 'antigravity'])
         provider = 'opencode'
         self.assertEqual(control_api._coerce(self.store, 'worker_provider', provider), (provider, None))
         for op in ('topic.bind', 'model.parent'):

@@ -10,8 +10,7 @@ from pathlib import Path
 import re
 import time
 
-from . import sweeps, workspaces
-from .external_worktrees import Policy, _latest_write, _process_paths, _safe_target, _within
+from . import host_os, sweeps, workspaces
 
 
 REGENERABLE = frozenset(('node_modules', '.next', 'dist', 'build', '.turbo', '.vite', '.venv', 'venv', 'target',
@@ -19,6 +18,54 @@ REGENERABLE = frozenset(('node_modules', '.next', 'dist', 'build', '.turbo', '.v
 TIMEOUT = 30
 STALE = 48 * 60 * 60
 MAINS = ('refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master')
+PROTECTED_NAMES = frozenset(('main', 'master', 'develop', 'development', 'production', 'release'))
+
+
+def _within(path, root):
+    return path == root or root in path.parents
+
+
+def _safe_target(target, scratch, state_dir):
+    if target == scratch or not _within(target, scratch):
+        return 'outside approved scratch roots'
+    if target.resolve() != target or not target.is_dir():
+        return 'missing or linked worktree'
+    state = Path(state_dir).resolve()
+    if _within(target, state / 'worktrees') or _within(target, state / 'cow-worktrees'):
+        return 'managed job worktree'
+    if _within(state, target):
+        return 'worktree contains coordinator state'
+    for protected in (Path.home() / '.codex', Path.home() / '.claude', Path.home() / '.codex-accounts'):
+        if _within(target, protected):
+            return 'protected native history'
+    if PROTECTED_NAMES.intersection(target.parts):
+        return 'protected name'
+    return None
+
+
+async def _process_paths():
+    return await host_os.worktree_process_paths(workspaces._command)
+
+
+async def _latest_write(target, git_dir):
+    latest = 0
+    for root in (target, git_dir):
+        pending = [root]
+        while pending:
+            folder = pending.pop()
+            latest = max(latest, folder.lstat().st_mtime)
+            with os.scandir(folder) as entries:
+                for index, entry in enumerate(entries):
+                    info = entry.stat(follow_symlinks=False)
+                    latest = max(latest, info.st_mtime)
+                    if root == git_dir and entry.name.endswith('.lock'):
+                        raise ValueError('Git lock is present')
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    if index % 256 == 0:
+                        await asyncio.sleep(0)
+            await asyncio.sleep(0)
+    return latest
 
 
 def _worktrees(scratch):
@@ -94,7 +141,7 @@ def _referenced(store, task_id, target):
 
 
 async def _retire(store, task_id, scratch, target):
-    reason = _safe_target(target, Policy((str(scratch),)), store.directory)
+    reason = _safe_target(target, scratch, store.directory)
     if reason:
         return reason
     if workspaces.on_volume(store.directory, target) or target.stat().st_dev != scratch.stat().st_dev:

@@ -61,10 +61,8 @@ _HELP = '''Torii runs Claude and ChatGPT agents on your projects. Send a normal 
 
 def _help(store):
     from .health import _codex, _subscription
-    from .extension import optional
-    antigravity = optional('antigravity_accounts')
-    sections = [_HELP, _subscription(store), _codex(store) or '**ChatGPT left**\nNo accounts',
-                antigravity.health(store) if antigravity else None]
+    from .antigravity_accounts import health
+    sections = [_HELP, _subscription(store), _codex(store) or '**ChatGPT left**\nNo accounts', health(store)]
     return '\n\n'.join(filter(None, sections))
 
 
@@ -428,12 +426,10 @@ def _accounts(store):
     aliases = [alias for alias in ordered if _safe(alias, _ALIAS, '')]
     codex, codex_active = CodexBroker(store).listed()
     codex = [alias for alias in codex if _safe(alias, _ALIAS, '')]
-    from .extension import optional
-    antigravity = optional('antigravity_accounts')
+    from .antigravity_accounts import cards
     sections = [codex_heading(store) + '\n\n' + '\n\n'.join(_codex_card(store, alias, alias == codex_active)
                                                    for alias in codex)] if codex else []
-    if antigravity:
-        sections.extend(antigravity.cards(store))
+    sections.extend(cards(store))
     opencode = opencode_subscription.card(store)
     if opencode:
         sections.append(opencode)
@@ -546,8 +542,7 @@ def op_records_sync(store, ctx, enabled, remote=None, install=None):
 def op_settings_get(store, ctx):
     from .onboarding import configured_root
     from .opencode_accounts import owner_settings
-    from .extension import optional
-    antigravity = optional('antigravity_accounts')
+    from . import antigravity_accounts
     root = configured_root(store)
     data = dict(cow_worktrees=store.get('cow_worktrees', False) is True,
                 records_sync=store.get('records_sync', False) is True,
@@ -566,7 +561,7 @@ def op_settings_get(store, ctx):
                 parent_selection=store.get('parent_selection'),
                 projects_root=str(root) if root else None,
                 account_switch_threshold=switch_threshold(store),
-                **owner_settings(store), **(antigravity.owner_settings(store) if antigravity else {}))
+                **owner_settings(store), **antigravity_accounts.owner_settings(store))
     return Result(True, '\n'.join('%s: %s' % (key, value) for key, value in sorted(data.items())), data)
 
 
@@ -738,11 +733,12 @@ def op_model_parent(store, ctx, provider=None, model=None, topic=None, effort=No
     if provider == 'opencode' and topic is None and opencode_pick_problem(store):
         raise Refused(opencode_pick_problem(store))
     if provider == 'antigravity' and topic is None:
-        from .extension import optional
-        problem = optional('antigravity_parent').pick_problem(store)
+        from .antigravity_accounts import DEFAULT_MODEL
+        from .antigravity_parent import pick_problem
+        problem = pick_problem(store)
         if problem:
             raise Refused(problem)
-        model = model or optional('antigravity_accounts').DEFAULT_MODEL
+        model = model or DEFAULT_MODEL
     if topic is not None:
         from . import topics
         row = store.topic(topic)
@@ -763,8 +759,7 @@ def op_model_parent(store, ctx, provider=None, model=None, topic=None, effort=No
             opencode_text = 'Chat %s agent: %s.' % (topic, label)
             model, effort = None, None
         if provider == 'antigravity':
-            from .extension import optional
-            pick_problem = optional('antigravity_parent').pick_problem
+            from .antigravity_parent import pick_problem
             problem = pick_problem(store)
             if problem:
                 raise Refused(problem)
@@ -1096,40 +1091,38 @@ def op_accounts_codex_auto_redeem(store, ctx, accounts=None):
 
 
 def _grammar(store, topic_id, command, args, text):
-    """Return (op, params, render), a finished reply, or None for the usage text.
+    """Return (op, params), a finished reply, or None for the usage text.
 
     Guards stay exactly where they were: a command that does not match its guard
     still gets the usage reply, never a refusal from an operation.
     """
     remainder = text.split(maxsplit=1)[1] if args else ''
     if command == '/status' and not args:
-        return 'settings.show', {}, 'menu'
+        return 'settings.show', {}
     if command == '/keep':
         if not args:
-            return 'keep.destination', {}, 'menu'
+            return 'keep.destination', {}
         if len(args) >= 2 and args[0] == 'to':
-            return 'keep.destination', {'to': text.split(maxsplit=2)[2]}, 'menu'
+            return 'keep.destination', {'to': text.split(maxsplit=2)[2]}
         return None
     if command in ('/setup', '/start'):
         parts = remainder.split(maxsplit=1)
         action = parts[0].lower() if parts else ''
         value = parts[1].strip() if len(parts) > 1 else ''
         if action == 'new' and value:
-            return 'topic.setup_new', {'name': value}, 'menu'
+            return 'topic.setup_new', {'name': value}
         if action == 'use' and value:
-            return 'topic.setup_use', {'project': value}, 'menu'
+            return 'topic.setup_use', {'project': value}
         if action == 'cancel':
-            return 'topic.setup_cancel', {}, 'menu'
+            return 'topic.setup_cancel', {}
         from .onboarding import setup_command
         return setup_command(store, topic_id, remainder)
     if command == '/projects':
-        return 'projects.list', {}, 'menu'
+        return 'projects.list', {}
     if command == '/help':
         return _help(store)
     if command == '/health':
-        return 'health.show', {}, 'menu'
-    if command == '/accounts':
-        return 'accounts.list', {}, 'menu'
+        return 'health.show', {}
     if command == '/login':
         from .signin import login_command
         return login_command(store, args)
@@ -1138,11 +1131,9 @@ def _grammar(store, topic_id, command, args, text):
         store.put('project_setup:' + topic_id, {'stage': 'project_new'})
         return _create(store, topic_id, ' '.join(args[1:]))
     if command == '/project' and len(args) >= 2 and args[0] == 'folder':
-        return 'topic.folder', {'project': text.split(maxsplit=2)[2]}, 'menu'
-    if command == '/secrets':
-        return 'secret.list', {}, 'menu'
+        return 'topic.folder', {'project': text.split(maxsplit=2)[2]}
     if command == '/service' and len(args) >= 2 and args[0] == 'restart':
-        return 'service.restart', {'reason': text.split(maxsplit=2)[2]}, 'menu'
+        return 'service.restart', {'reason': text.split(maxsplit=2)[2]}
     return None
 
 
@@ -1170,9 +1161,8 @@ def handle_control(store, topic_id: str, message_id: int, text: str) -> bool:
         store.service_request('tldr', {'topic': topic_id, 'message': message_id})
         return True
     matched = _grammar(store, topic_id, command, args, text)
-    render = 'menu'
     if isinstance(matched, tuple):
-        op, params, render = matched
+        op, params = matched
         reply = control_api.call(store, op, params, topic=topic_id, source='telegram',
                                  message=message_id).text
     else:

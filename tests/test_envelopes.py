@@ -1366,7 +1366,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         return result
 
     async def update(self, **params):
-        result = await control_api.call_async(self.store, 'tasks.update', params, topic=TOPIC, source='mcp')
+        result = control_api.call(self.store, 'tasks.update', params, topic=TOPIC, source='mcp')
         self.assertTrue(result.ok, result.text)
         return result
 

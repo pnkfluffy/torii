@@ -335,22 +335,6 @@ class McpFreshCodeTests(unittest.TestCase):
 
 
 class McpTests(unittest.TestCase):
-    def test_async_failed_tool_rolls_back_and_releases_write_lock(self):
-        with tempfile.TemporaryDirectory() as directory:
-            store = Store(Path(directory) / 'state')
-            self.addCleanup(store.close)
-            async def failed(*args, **kwargs):
-                store.put('mcp_uncommitted_test', True)
-                return control_api.Result(False, 'failed', state='failed')
-            request = {'method': 'tools/call', 'params': {'name': 'tasks_update', 'arguments': {'task': 1}}}
-            with patch.object(control_api, 'call_async', side_effect=failed):
-                reply = asyncio.run(mcp.dispatch_async(store, request))
-            self.assertTrue(reply['isError'])
-            self.assertFalse(store.db.in_transaction)
-            self.assertIsNone(store.get('mcp_uncommitted_test'))
-            with sqlite3.connect(str(store.directory / 'state.sqlite'), timeout=0) as other:
-                other.execute('BEGIN IMMEDIATE')
-
     def test_ready_file_written_only_when_asked(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory) / 'state')
@@ -391,7 +375,7 @@ class McpTests(unittest.TestCase):
                           StringIO())
             self.assertFalse(ready.exists())
 
-    def test_stdio_server_uses_async_control_calls(self):
+    def test_stdio_server_closes_a_job_without_workspace_commands(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory) / 'state')
             self.addCleanup(store.close)
@@ -403,14 +387,13 @@ class McpTests(unittest.TestCase):
                 'name': 'tasks_update', 'arguments': {'task': task['id'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': [],
                     'pr': 'https://github.com/example/project/pull/12'}}}
             target = StringIO()
-            with patch.object(control_api, 'call', side_effect=AssertionError('sync control call')), \
-                    patch.object(control_api, 'call_async', wraps=control_api.call_async) as caller, \
+            with patch.object(control_api, 'call', wraps=control_api.call) as caller, \
                     patch('coordinator.workspaces._command') as command:
                 mcp.serve(store, None, StringIO(json.dumps(request) + '\n'), target)
             response = json.loads(target.getvalue())
             self.assertFalse(response['result']['isError'], response)
             self.assertEqual(store.task_get(task['id'])['status'], 'done')
-            caller.assert_awaited_once()
+            caller.assert_called_once()
             command.assert_not_called()
 
     def test_stdio_server_preserves_worktree_lookup(self):
@@ -760,8 +743,7 @@ class OpenCodePickTests(unittest.TestCase):
         self.assertEqual(mcp.input_schema(control_api.BY_ID['topic.bind'])['properties']['provider']['enum'], ['claude', 'codex'])
         self.assertEqual(mcp.input_schema(control_api.BY_ID['effort.parent'])['properties']['provider']['enum'], ['claude', 'codex'])
         self.assertEqual(tools['workers_spawn']['inputSchema']['properties']['provider']['enum'],
-                         ['claude', 'codex', 'opencode']
-                         + (['antigravity'] if extension.available('antigravity_runtime') else []))
+                         ['claude', 'codex', 'opencode', 'antigravity'])
         self.assertNotIn('topic_bind', tools)
 
     def test_topic_create_opencode_writes_pick_and_rules(self):
@@ -939,16 +921,14 @@ class ToolSetTests(unittest.TestCase):
         found = [tuple(row) for row in self.store.db.execute('SELECT area,code,detail,topic FROM problems ORDER BY id')]
         return calls, found
 
-    def tool(self, name, arguments, run=mcp.dispatch):
+    def tool(self, name, arguments):
         request = {'method': 'tools/call', 'params': {'name': name, 'arguments': arguments}}
-        reply = run(self.store, request, topic='1:2')
-        return asyncio.run(reply) if asyncio.iscoroutine(reply) else reply
+        return mcp.dispatch(self.store, request, topic='1:2')
 
     def test_refused_mcp_writes_are_kept_in_cli_calls_and_problems_without_arguments(self):
         refused = self.tool('tasks_create', {'title': 'Plan PRIVATE-PROMPT-BODY'})
         self.assertTrue(refused['isError'])
-        spawned = self.tool('workers_spawn', {'task': 999, 'kind': 'design', 'prompt': 'PRIVATE-PROMPT-BODY'},
-                            mcp.dispatch_async)
+        spawned = self.tool('workers_spawn', {'task': 999, 'kind': 'design', 'prompt': 'PRIVATE-PROMPT-BODY'})
         self.assertTrue(spawned['isError'])
         calls, found = self.audit()
         self.assertEqual(calls, [('tasks.create', 'refused', 'mcp', '1:2'), ('workers.spawn', 'refused', 'mcp', '1:2')])
@@ -958,17 +938,6 @@ class ToolSetTests(unittest.TestCase):
         self.assertIn(refused['content'][0]['text'].split('\n')[0], found[0][2])
         self.assertTrue(found[1][2].startswith('op=workers.spawn '))
         self.assertNotIn('PRIVATE', ''.join(detail for _, _, detail, _ in found))
-
-    def test_async_refusal_audit_survives_the_rollback(self):
-        async def refused(*args, **kwargs):
-            self.store.put('mcp_uncommitted_test', True)
-            return control_api.Result(False, 'Unknown job.', state='refused')
-        with patch.object(control_api, 'call_async', side_effect=refused):
-            reply = self.tool('tasks_update', {'task': 1}, mcp.dispatch_async)
-        self.assertTrue(reply['isError'])
-        self.assertIsNone(self.store.get('mcp_uncommitted_test'))
-        self.assertEqual(self.audit(), ([('tasks.update', 'refused', 'mcp', '1:2')],
-                                        [('mcp', 'write-refused', 'op=tasks.update Unknown job.', '1:2')]))
 
     def test_successful_writes_are_kept_and_reads_are_not(self):
         asked = self.store.message_save('1:2', 'owner', 'Plan it')['id']
@@ -1010,3 +979,97 @@ class McpLaunchTests(unittest.TestCase):
                     self.assertFalse(marker.exists(), 'the worktree coordinator package ran')
                     self.assertEqual(completed.returncode, 0, completed.stderr)
                     self.assertTrue(json.loads(completed.stdout.splitlines()[0])['result']['tools'])
+
+
+
+class CrossChatWriteTests(unittest.TestCase):
+    """Every MCP write that names a job, wait or worker acts only in the calling chat. The home chat has no exception."""
+    HOME, CALLER, OWNER = '-100:1', '-100:2', '-100:3'
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.project = self.root / 'project'
+        self.project.mkdir()
+        subprocess.run(['git', 'init', '-q', '-b', 'main', str(self.project)], check=True)
+        subprocess.run(['git', '-C', str(self.project), '-c', 'user.name=t', '-c', 'user.email=t@example.test',
+                        'commit', '-q', '--allow-empty', '-m', 'init'], check=True)
+        self.store = Store(self.root / 'state')
+        self.addCleanup(self.store.close)
+        with self.store.db:
+            self.store.put('owner', 7)
+            self.store.put('group', -100)
+            self.store.put('bot_username', 'torii_test_bot')
+            self.store.put('accounts', {'team': {'config_dir': str(self.root / 'claude'), 'enabled': True}})
+            self.store.put('account_status', {'team': {'identity': {'email': 't@example.test', 'logged_in': True}}})
+            self.store.put('coordinator_home_topic', self.HOME)
+            for thread, topic in enumerate((self.HOME, self.CALLER, self.OWNER), 1):
+                self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                                      (topic, -100, thread, 'Chat %d' % thread, str(self.project)))
+        origin = self.store.message_save(self.OWNER, 'owner', 'Owner job', telegram_message=11)
+        job = self.store.task_create(self.OWNER, 'Owner job', origin=origin['id'])
+        second = self.store.task_create(self.OWNER, 'Second job', origin=origin['id'])
+        wait = self.store.task_wait(self.OWNER, 'time', 'Reminder', task=job['id'], at='2030-01-01T09:00:00+09:00')
+        spare = self.store.task_wait(self.OWNER, 'time', 'Spare', task=second['id'], at='2030-01-01T09:00:00+09:00')
+        now = time.time()
+        with self.store.db:
+            worker = self.store.db.execute('''INSERT INTO workers(task,topic,provider,prompt,cwd,workspace,model,effort,
+                work,created,updated,iteration,status) VALUES (?,?,'claude','p',?,?,'opus','medium','research',?,?,0,'running')''',
+                                           (second['id'], self.OWNER, str(self.project), str(self.project), now, now)).lastrowid
+        proof = self.root / 'proof.txt'
+        proof.write_text('proof\n')
+        self.ids = {'task': job['id'], 'to': second['id'], 'wait': wait['id'], 'spare': spare['id'], 'worker': worker,
+                    'message': origin['id'], 'proof': str(proof)}
+
+    def arguments(self, topic):
+        ids = self.ids
+        return {
+            'keep_save': {'task': ids['task'], 'path': ids['proof'], 'reason': 'Proof'},
+            'telegram_send': {'topic': topic, 'task': ids['task'], 'text': 'Status'},
+            'tasks_update': {'task': ids['task'], 'title': 'Renamed'},
+            'tasks_note': {'task': ids['task'], 'text': 'A note'},
+            'tasks_link': {'task': ids['task'], 'kind': 'related', 'to': ids['to']},
+            'tasks_wait': {'task': ids['task'], 'kind': 'time', 'ask': 'Later', 'at': '2030-01-02T09:00:00+09:00'},
+            'pending_fire': {'wait': ids['wait'], 'message': ids['message']},
+            'pending_cancel': {'wait': ids['spare'], 'reason': 'Not needed'},
+            'worktree_create': {'task': ids['task']},
+            'workers_spawn': {'task': ids['task'], 'provider': 'claude', 'prompt': 'Go', 'message': ids['message']},
+            'workers_steer': {'worker': ids['worker'], 'prompt': 'Also this'},
+            'workers_stop': {'worker': ids['worker']},
+            'workers_goal': {'worker': ids['worker'], 'condition': 'Tests pass'},
+            'secret_ask': {'topic': topic, 'task': ids['task'], 'name': 'API_TOKEN', 'reason': 'Deploy',
+                           'consumer': 'worker'},
+        }
+
+    def snapshot(self):
+        tables = [row[0] for row in self.store.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('cli_calls','problems') ORDER BY name")]
+        return {table: [tuple(row) for row in self.store.db.execute('SELECT * FROM "%s"' % table)] for table in tables}
+
+    def call(self, name, topic, arguments):
+        reply = mcp.dispatch(self.store, {'method': 'tools/call', 'params': {'name': name, 'arguments': arguments}},
+                             topic=topic)
+        return bool(reply.get('isError')), reply['content'][0]['text']
+
+    def test_the_cases_cover_every_write_tool_that_names_a_job_wait_or_worker(self):
+        named = {name for name, op in mcp.TOOLS.items()
+                 if op.kind == control_api.WRITE and {'task', 'wait', 'worker'} & set(op.params)}
+        self.assertEqual(named, set(self.arguments(self.OWNER)))
+
+    def test_another_chat_and_the_home_chat_cannot_touch_a_job_wait_or_worker(self):
+        for caller in (self.CALLER, self.HOME):
+            for name, arguments in self.arguments(caller).items():
+                with self.subTest(tool=name, caller=caller):
+                    before = self.snapshot()
+                    failed, text = self.call(name, caller, arguments)
+                    self.assertTrue(failed, text)
+                    self.assertEqual(self.snapshot(), before)
+
+    def test_the_owning_chat_can_use_each_tool(self):
+        for name, arguments in self.arguments(self.OWNER).items():
+            with self.subTest(tool=name):
+                before = self.snapshot()
+                failed, text = self.call(name, self.OWNER, arguments)
+                self.assertFalse(failed, text)
+                self.assertNotEqual(self.snapshot(), before)
