@@ -270,8 +270,10 @@ class GuardTests(unittest.TestCase):
                      M + '/.local/state/telegram-agent-coordinator/envelope/vault.enc'):
             with self.subTest(path=path):
                 self.assertIsNotNone(guard.decide({'tool_name': 'Read', 'tool_input': {'file_path': path}}))
+        path = O + '/.codex-accounts/.torii-ab12cd34/auth.json'
+        self.assertIsNotNone(guard.decide({'tool_name': 'Read', 'tool_input': {'file_path': path}}))
         for path in (O + '/.local/share/build-runner/sample_backend.py', O + '/.config/example-service/settings.json',
-                     O + '/.config/build-ci/health/config.json'):
+                     O + '/.config/build-ci/health/config.json', O + '/.codex-accounts/.torii-ab12cd34/skills/a/SKILL.md'):
             with self.subTest(path=path):
                 self.assertIsNone(guard.decide({'tool_name': 'Read', 'tool_input': {'file_path': path}}))
 

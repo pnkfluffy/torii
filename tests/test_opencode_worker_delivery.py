@@ -26,8 +26,11 @@ class WorkerDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def settle(self):
         await asyncio.wait_for(asyncio.gather(*self.service.worker_tasks.values()), 60)
 
-    async def at(self, when):
+    async def at(self, when, *, credit_probe=None):
         with patch('coordinator.opencode_runtime.time.time', return_value=when):
+            if credit_probe is not None:
+                with patch.object(opencode_subscription, 'probe_credit', return_value=credit_probe):
+                    await opencode_subscription.probe_credit_due(self.store)
             await self.service.workers_once()
             await self.settle()
 
@@ -62,7 +65,7 @@ class WorkerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         parked = self.pool.get(wid)
         self.assertEqual((parked['status'], len(self.prompts())), ('waiting_for_quota', before))
         self.t.scenario(history_reply=True)
-        await self.at(self.block()['until'] + 1)
+        await self.at(self.block()['until'] + 1, credit_probe=True)
         done = self.pool.get(wid)
         result = json.loads(done['result'])
         self.assertEqual((done['status'], done['session']), ('done', parked['session']))
@@ -76,15 +79,15 @@ class WorkerDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_follow_up_survives_another_workers_account_pause(self):
         await self.steer_while_paused('worker')
 
-    async def hour_wait(self):
-        wid = await self.start(http_error=402)
+    async def hour_rate_wait(self):
+        wid = await self.start(http_error=429)
         for _ in range(4):
             await self.at(self.block()['until'] + 1)
         self.assertEqual(self.block()['until'] - self.block()['observed_at'], 3600)
         return wid
 
     async def test_stopped_workers_backoff_does_not_leak_to_a_later_worker(self):
-        wid = await self.hour_wait()
+        wid = await self.hour_rate_wait()
         block = self.block()
         self.store.service_request('workers.stop', {'worker': wid})
         await self.service.controls_once()
@@ -104,16 +107,18 @@ class WorkerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.pool.get(wid)['status'], 'waiting_for_quota')
         self.assertEqual(self.prompts(), [])
         await self.at(now + 3601)
+        self.assertEqual(self.prompts(), [])
+        await self.at(now + 3601, credit_probe=True)
         self.assertEqual(len(self.prompts()), 1)
         block = self.block()
         self.assertEqual(block['until'] - block['observed_at'], 300)
 
-    async def test_chat_retry_keeps_a_workers_own_backoff(self):
+    async def test_chat_retry_keeps_a_workers_own_rate_backoff(self):
         from coordinator import parent
-        wid = await self.start(http_error=402)
+        wid = await self.start(http_error=429)
         block = self.block()
         self.store.put('coordinator_account_notice', {
-            'key': ['opencode', 'one', block['until'], 'out_of_credit']})
+            'key': ['opencode', 'one', block['until'], 'rate_limited']})
         await parent.retry_paused(self.store, 'coordinator_account')
         self.assertEqual(opencode_runtime.parent_ready(self.store), 'one')
         before = len(self.prompts())
@@ -123,22 +128,20 @@ class WorkerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.prompts()), before)
         self.assertEqual(self.block()['until'], block['until'])
 
-    async def test_chat_keeps_its_own_five_minute_schedule(self):
-        await self.hour_wait()
-        block = self.block()
-        now = block['observed_at'] + 1
+    async def test_chat_and_worker_share_the_credit_probe_deadline(self):
+        wid = await self.start(http_error=402)
+        now = self.block()['until']
+        await self.at(now, credit_probe=False)
         with patch('coordinator.opencode_runtime.time.time', return_value=now):
             with self.assertRaises(AccountsUnavailable) as caught:
                 opencode_runtime.parent_ready(self.store)
             self.service.pause_parent('1:2', caught.exception)
-        self.assertEqual(caught.exception.reset_at - block['observed_at'], 300)
-        self.assertEqual(self.store.get('coordinator_account_retry_at') - now, 299)
-        self.assertIn('every five minutes', self.store.get('coordinator_account_notice')['text'])
-        with patch('coordinator.opencode_runtime.time.time', return_value=now + 300):
-            self.assertEqual(opencode_runtime.parent_ready(self.store), 'one')
+        self.assertEqual(caught.exception.reset_at, now + 900)
+        self.assertEqual(self.store.get('coordinator_account_retry_at'), now + 900)
+        self.assertEqual(self.pool.broker('opencode').reset(self.pool.get(wid)), now + 900)
 
     async def test_another_worker_does_not_inherit_an_active_workers_hour_backoff(self):
-        wid = await self.hour_wait()
+        wid = await self.hour_rate_wait()
         block = self.block()
         self.task = self.store.task_create('1:2', 'Concurrent job', worktree=str(self.t.cwd))
         with patch('coordinator.opencode_runtime.time.time', return_value=block['observed_at'] + 301):
@@ -150,19 +153,21 @@ class WorkerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fresh['until'] - fresh['observed_at'], 300)
         self.assertEqual(fresh['reason'], 'rate_limited')
 
-    async def test_chat_refusal_does_not_reset_a_workers_continuous_wait(self):
+    async def test_chat_refusal_does_not_reset_the_shared_credit_probe_deadline(self):
         wid = await self.start(http_error=402)
-        await self.at(self.block()['until'] + 1)
+        now = self.block()['until']
+        await self.at(now, credit_probe=False)
         block = self.block()
         before = len(self.prompts())
-        with patch('coordinator.opencode_runtime.time.time', return_value=block['observed_at'] + 1):
+        with patch('coordinator.opencode_runtime.time.time', return_value=now + 1):
             opencode_runtime.record_parent_block(self.store, 'one', 'out_of_credit')
-        await self.at(block['observed_at'] + 302)
+        self.assertEqual(self.block()['until'], now + 900)
+        await self.at(block['until'] - 1)
         self.assertEqual(len(self.prompts()), before)
-        await self.at(block['until'] + 1)
+        await self.at(block['until'], credit_probe=False)
         self.assertEqual(self.pool.get(wid)['status'], 'waiting_for_quota')
-        next_block = self.block()
-        self.assertEqual(next_block['until'] - next_block['observed_at'], 1200)
+        self.assertEqual(len(self.prompts()), before)
+        self.assertEqual(self.block()['until'], block['until'] + 3600)
 
     async def test_home_pause_notice_states_the_deadline_with_a_comma(self):
         await self.start(http_error=402)

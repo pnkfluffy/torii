@@ -29,18 +29,42 @@ from coordinator.store import Store
 from coordinator.workers import WorkerPool, host_directory
 from tests.support import _group_alive, read_jsonl, settle, until
 
-ALLOWED = {'goals': (None, 'native', 'steer'), 'steer': ('native', 'queued')}
+ALLOWED = {'goals': (None, 'native', 'steer'), 'steer': ('native', 'queued'), 'journal': ('file', 'db'),
+           'usage_source': ('result', 'token_updates', 'acp')}
 ROOT = Path(__file__).resolve().parents[1]
-BRANCH = re.compile(r"(==|!=|\bin\b|\bis\b) *\(?[^#]*'(%s)'|'(%s)' *(==|!=|if|else|in\b)|provider(_name)? *(==|!=|in|not in)"
-                    r"|\.get\('provider'\) *(==|!=|in)" % (('|'.join(CAPS),) * 2))
+PROVIDER_NAMES = '|'.join(map(re.escape, CAPS))
+PROVIDER = r"""(?:'(?:{0})'|"(?:{0})")""".format(PROVIDER_NAMES)
+BRANCH = re.compile(r"(?:==|!=|\bin\b|\bis\b) *\(?[^#]*" + PROVIDER
+                    + "|" + PROVIDER + r" *(?:==|!=|if|else|in\b)")
 NAMED = {
-    'close_saves.py': 1, 'codex_accounts.py': 2, 'control_api.py': 16, 'control_ui.py': 9, 'controls.py': 12,
-    'envelopes.py': 1, 'health.py': 3, 'host.py': 4, 'host_logs.py': 1, 'isolation.py': 1, 'lifecycle.py': 3,
-    'loadout.py': 1, 'media.py': 3, 'moves.py': 6, 'native_ids.py': 2, 'native_protocol.py': 4,
-    'opencode_accounts.py': 4, 'opencode_runtime.py': 2, 'opencode_subscription.py': 1, 'parent.py': 31,
-    'parent_state.py': 22, 'providers.py': 67, 'routing.py': 5, 'service.py': 18, 'session.py': 1,
-    'session_storage.py': 26, 'setup_flow.py': 2, 'signin.py': 26, 'store.py': 2, 'topics.py': 4, 'updates.py': 1,
-    'worker_hooks.py': 6, 'worker_storage.py': 1, 'workers.py': 40}
+    'control_api.py': 15,
+    'control_ui.py': 7,
+    'controls.py': 11,
+    'envelopes.py': 1,
+    'health.py': 3,
+    'host.py': 4,
+    'host_logs.py': 1,
+    'isolation.py': 1,
+    'loadout.py': 1,
+    'media.py': 3,
+    'moves.py': 4,
+    'native_ids.py': 2,
+    'native_protocol.py': 4,
+    'parent.py': 22,
+    'parent_state.py': 15,
+    'providers.py': 61,
+    'routing.py': 5,
+    'service.py': 16,
+    'session.py': 1,
+    'session_storage.py': 23,
+    'setup_flow.py': 2,
+    'signin.py': 22,
+    'store.py': 2,
+    'topics.py': 4,
+    'updates.py': 1,
+    'worker_storage.py': 1,
+    'workers.py': 36,
+}
 
 
 def worker(**values):
@@ -152,7 +176,7 @@ class ProviderNameTests(unittest.TestCase):
     def test_no_new_core_file_branches_on_a_provider_name(self):
         found = {}
         for path in sorted((ROOT / 'coordinator').rglob('*.py')):
-            if path.name == 'adapters.py':
+            if path.name == 'adapters.py' or path.stem.split('_', 1)[0] in CAPS:
                 continue
             count = sum(1 for line in path.read_text().splitlines() if BRANCH.search(line))
             if count:
@@ -365,7 +389,7 @@ class AntigravityBench(Bench):
 
     def __init__(self):
         from tests import test_antigravity_runtime
-        super().__init__(test_antigravity_runtime.AntigravityDefaultTests('setUp'))
+        super().__init__(test_antigravity_runtime.AntigravityLaunchTests('setUp'))
         self.cwd = self.case.cwd
         self.options = {'worker_id': self.case.worker, 'topic': '1:2', 'account_alias': 'one'}
         self.scenario = {}

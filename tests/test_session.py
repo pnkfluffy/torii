@@ -18,9 +18,10 @@ from coordinator.host import HostClient
 from coordinator.policy import chat_policy
 from coordinator.providers import ProviderRunner
 from coordinator.service import Service
-from coordinator.session import (LOST_TURN, RESTART_MESSAGE_CHARS, RESTART_MESSAGE_HEAD, RESTART_MESSAGES,
-                                 CoordinatorSession, message_tag, message_uuid, transcript_receipts)
+from coordinator.parent_state import LOST_TURN, RESTART_MESSAGE_CHARS, RESTART_MESSAGE_HEAD, RESTART_MESSAGES
+from coordinator.session import CoordinatorSession, message_tag, message_uuid, transcript_receipts
 from coordinator.store import Store
+from coordinator.worker_hooks import claude_hooks
 from tests.support import plain, read_jsonl, restart_work_rows, settle, stop_test_hosts, until
 
 
@@ -42,7 +43,7 @@ class McpConfigTests(unittest.TestCase):
             self.assertEqual(path, store.directory / 'coordinator-mcp.json')
             self.assertEqual(json.loads(path.read_text()), {'mcpServers': {'torii': {
                 'command': sys.executable,
-                'args': ['-m', 'coordinator', '--state-dir', str(store.directory), 'mcp'],
+                'args': [str(Path(__file__).resolve().parents[1] / 'scripts' / 'torii-cli.py'), '--state-dir', str(store.directory), 'mcp'],
                 'env': {'PYTHONPATH': str(Path(__file__).resolve().parents[1])}}}})
 
 
@@ -502,7 +503,8 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         settings = json.dumps({'ultracode': False,
             'autoMemoryDirectory': str((self.store.directory / 'chats' / 'home' / 'memory').resolve()),
             'claudeMdExcludes': [str(parent / name) for parent in Path.home().parents
-                                for name in ('CLAUDE.md', 'CLAUDE.local.md', '.claude/CLAUDE.md')]})
+                                for name in ('CLAUDE.md', 'CLAUDE.local.md', '.claude/CLAUDE.md')],
+            'disableAllHooks': False, 'hooks': claude_hooks(), 'enabledPlugins': {'pstack@pstack-claude': False}})
         return ['--print', '--verbose', '--output-format', 'stream-json', '--input-format', 'stream-json',
                 '--replay-user-messages', '--dangerously-skip-permissions', '--model', 'model',
                 '--effort', 'medium', '--settings', settings, '--resume' if resume else '--session-id',
@@ -552,6 +554,11 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         with patch('coordinator.session.write_shared_mcp_config', return_value=None):
             session = await self.finished_parent()
         self.assertEqual(self.launches()[0]['argv'], self.default_parent_argv(session))
+
+    async def test_claude_parent_launch_settings_carry_the_guard(self):
+        settings = json.loads(CoordinatorSession._launch_inputs(self.store, 'model', 'instructions', None, topic='home').settings)
+        self.assertIs(settings['disableAllHooks'], False)
+        self.assertEqual(settings['hooks'], claude_hooks())
 
     async def test_claude_parent_has_no_codex_skills_instructions(self):
         inputs = CoordinatorSession._launch_inputs(self.store, 'model', 'instructions', None, topic='home')
@@ -754,25 +761,26 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         first = await self.finished_parent()
         await self.assert_changed_input_relaunches(first, instructions='changed instructions')
 
-    def test_parent_settings_follow_plugin_chats(self):
-        def plugins(topic):
-            inputs = CoordinatorSession._launch_inputs(self.store, 'model', 'instructions', None, topic=topic)
-            return json.loads(inputs.settings).get('enabledPlugins')
-        self.assertIsNone(plugins('home'))
-        self.store.put('plugin_chats', {'pstack@pstack-claude': ['home'], 'other@market': ['elsewhere']})
-        self.assertEqual(plugins('home'), {'pstack@pstack-claude': True, 'other@market': False})
-        self.assertEqual(plugins('away'), {'pstack@pstack-claude': False, 'other@market': False})
+    def test_parent_enables_pstack_for_each_dev_agent_chat(self):
+        pstack = 'pstack@pstack-claude'
+        dev_chats = tuple(f'dev-{index}' for index in range(14))
+        for topic in dev_chats:
+            self.store.put('chat_tags:' + topic, ['dev_agent'])
+        for topic in (*dev_chats, 'old-opt-in'):
+            with self.subTest(topic=topic):
+                inputs = CoordinatorSession._launch_inputs(self.store, 'model', 'instructions', None, topic=topic)
+                self.assertEqual(json.loads(inputs.settings)['enabledPlugins'], {pstack: topic in dev_chats})
 
-    async def test_plugin_chats_change_relaunches_idle_parent_once(self):
+    async def test_dev_tag_change_relaunches_idle_parent_once(self):
         first = await self.finished_parent()
         def settings():
             argv = self.launches()[-1]['argv']
             return json.loads(argv[argv.index('--settings') + 1])
-        self.assertNotIn('enabledPlugins', settings())
-        self.store.put('plugin_chats', {'pstack@pstack-claude': ['elsewhere']})
+        self.assertEqual(settings()['enabledPlugins'], {'pstack@pstack-claude': False})
+        self.store.put('chat_tags:home', ['dev_agent'])
         await self.assert_changed_input_relaunches(first)
         await self.until(lambda: len(self.launches()) >= 2)
-        self.assertEqual(settings()['enabledPlugins'], {'pstack@pstack-claude': False})
+        self.assertEqual(settings()['enabledPlugins'], {'pstack@pstack-claude': True})
 
     async def test_parent_flags_change_launch_fingerprint(self):
         first = await self.finished_parent()
@@ -1223,7 +1231,8 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         memory_directory = (self.store.directory / 'chats' / 'home' / 'memory').resolve()
         self.assertEqual(settings, {'ultracode': False, 'autoMemoryDirectory': str(memory_directory),
             'claudeMdExcludes': [str(parent / name) for parent in Path.home().parents
-                                for name in ('CLAUDE.md', 'CLAUDE.local.md', '.claude/CLAUDE.md')]})
+                                for name in ('CLAUDE.md', 'CLAUDE.local.md', '.claude/CLAUDE.md')],
+            'disableAllHooks': False, 'hooks': claude_hooks(), 'enabledPlugins': {'pstack@pstack-claude': False}})
         self.assertTrue(memory_directory.is_dir())
 
     async def test_parent_memory_setting_resolves_an_existing_directory_symlink(self):
@@ -1354,7 +1363,7 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         self.assertEqual(args[index + 1:], [str(coordinator_path), str(shared_mcp_path)])
         coordinator_config = json.loads(coordinator_path.read_text())
         self.assertNotIn('alwaysLoad', coordinator_config['mcpServers']['torii'])
-        self.assertEqual(shared_mcp_path.parent, self.store.directory)
+        self.assertEqual(shared_mcp_path.parent, self.store.directory / 'shared-mcp')
         shared_mcp_config = json.loads(shared_mcp_path.read_text())
         self.assertEqual(shared_mcp_config, {'mcpServers': entries})
         self.assertNotIn('alwaysLoad', shared_mcp_config['mcpServers']['example-mcp'])
@@ -1714,7 +1723,8 @@ class RestartPromptTests(unittest.TestCase):
         self.addCleanup(store.db.close)
         with store.db:
             store.db.executemany('INSERT INTO topics(id,chat,thread,name,cwd) VALUES (?,?,?,?,?)',
-                                 [('channel-%d' % number, 1, number, 'Channel', temporary.name) for number in range(7)])
+                                 [('channel-%d' % number, 1, number, 'Channel ' + 'x' * 270, temporary.name)
+                                  for number in range(7)])
             store.db.executemany('''INSERT INTO tasks(id,topic,number,title,notes,updated,created)
                 VALUES (?,?,?,?,?,?,?)''', [(row['id'], row['topic'], row['number'], row['title'],
                                            row['notes'], row['updated'], 1) for row in tasks])
@@ -1729,6 +1739,9 @@ class RestartPromptTests(unittest.TestCase):
         self.assertEqual(lines[0], 'The service restarted. Open jobs:')
         self.assertTrue(lines[1].startswith('Worker 1000: Job 1000 '))
         self.assertTrue(lines[-1].startswith('Inspect current state before acting.'))
+        shown = sum(line.startswith('Uncertain message ') for line in lines)
+        self.assertGreater(shown, 0)
+        self.assertIn('%d uncertain messages not shown.' % (len(rows) - shown), lines)
 
     def test_short_uncertain_messages_are_shown_whole(self):
         rows = [{'id': 1, 'topic': 'home', 'kind': 'owner', 'text': 'check the build'}]

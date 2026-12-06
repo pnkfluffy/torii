@@ -16,7 +16,9 @@ from coordinator.codex_session import toml
 from coordinator.shared_mcp import codex_inherited, codex_launch
 
 
-@unittest.skipUnless(os.environ.get('TORII_CODEX_MCP_CONTRACT') == '1', 'opt-in Codex MCP contract')
+@unittest.skipUnless(os.environ.get('TORII_CODEX_MCP_CONTRACT') == '1',
+                     'opt-in Codex MCP contract: set TORII_CODEX_MCP_CONTRACT=1 on Darwin; '
+                     'Linux lacks a loopback-only sandbox-exec equivalent')
 class CodexMcpContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_header_reaches_the_selected_server_and_the_native_one_stays(self):
         received = []

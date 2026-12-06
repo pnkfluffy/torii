@@ -4,7 +4,6 @@ import asyncio
 from dataclasses import asdict
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import time
@@ -15,7 +14,7 @@ from .accounts import LIMIT_CONTINUATION
 from .claude_settings import plugin_switches
 from .codex_accounts import CODEX_SKILLS_POINTER, CodexBroker, limit_windows
 from .envelopes import SecretsPending, declared, load_for_worker, record_use
-from .failures import TaskFailure, failure_state, internal_detail
+from .failures import TRANSIENT, TaskFailure, failure_state, internal_detail
 from .host import CleanupFailed, HostClient, HostDied, SessionBusy, alive
 from .native_protocol import RunControl, steer_wire
 from .providers import RunResult
@@ -23,11 +22,14 @@ from .usage_notice import clear_unknown_limit_notice, queue_limit_notice
 from .opencode_runtime import OpenCodeBroker
 
 antigravity_accounts = extension.optional('antigravity_accounts')
-antigravity_runtime = extension.optional('antigravity_runtime')
 usage_events = extension.optional('usage_events')
 from .adapters import CAPS
 from .control_api import BRIEF_LIMIT, WORKER_PROVIDERS, Refused
 
+OVERLOAD_RETRY_SECONDS = 30
+STATUS_REFRESH = {'claude': 'account_status_refresh_requested', 'codex': 'codex_account_status_refresh_requested'}
+OVERLOAD_CONTINUATION = ('The prior turn stopped because the provider was overloaded. Continue the same saved job. '
+                         'Inspect prior progress before repeating any action with external effects.\n\n')
 RESTART_CONTINUATION = ('You were interrupted by a Torii restart and are being resumed. '
                         'Inspect your prior progress before continuing. Check actual state before repeating '
                         'actions with external effects, such as pushes, PR creation or sends.\n\n')
@@ -51,7 +53,7 @@ def remember_steer(store, worker, prompt, request):
         return
     steers.append({'request': request, 'text': prompt})
     if worker['task'] is not None:
-        from .records import add_refs, folder_refs
+        from .records_journal import add_refs, folder_refs
         add_refs(store, worker['task'], folder_refs(prompt))
     elided = bool(row and row['elided'])
     size = sum(len(STEER_SEPARATOR) + len(item['text']) for item in steers)
@@ -262,18 +264,6 @@ def reconcile_steers(store, worker_id):
                                'before the message showed in its transcript.' % (request_id, worker_id))
 
 
-def process_alive(pid):
-    if not pid:
-        return False
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
 class WorkerPool:
     def __init__(self, store, runner, accounts, vault=None, codex_accounts=None):
         self.store = store
@@ -356,10 +346,9 @@ class WorkerPool:
         return task is not None and moves.next_route(self, worker, task) is not None
 
     def check_recovery(self):
-        """Clear the credit notice and send each provider's back notice once its outage ends."""
+        """Clear the Codex credit notice when subscription capacity returns."""
         with self.store.db:
             self.codex_accounts.check_credit_recovery()
-            return moves.check_recovery(self)
 
     def codex_waiting(self, worker, until):
         broker = self.codex_accounts
@@ -454,7 +443,7 @@ class WorkerPool:
         env = spec.get('env') or {}
         return self.runner.extension.state(env) == 'detached'
 
-    async def run(self, worker, topic, prompt_suffix='', moved=False):
+    async def run(self, worker, topic, moved=False):
         """Run one launch of a worker. moved means this launch already moved it once, so it does not move again."""
         worker = self.get(worker['id'])
         if worker['provider'] not in self.brokers:
@@ -481,7 +470,7 @@ class WorkerPool:
                         WHERE id=? AND status IN ('queued','waiting_for_secret')""", (time.time(), worker['id']))
                 return self.get(worker['id'])
             workspace = json.loads(worker['workspace'] or '{}')
-            from .close_saves import scratch
+            from .workspaces import scratch
             scratch_worker = workspace.get('scratch') is True and worker['work'] == 'research'
             if not attaching and workspace.get('pending_worktree') is True:
                 from .workspaces import prepare_task_workspace
@@ -627,7 +616,7 @@ class WorkerPool:
                 if scratch_worker:
                     job['scratch'] = worker['cwd']
                     job['project'] = task['worktree'] or topic['cwd']
-                from .close_saves import scratch
+                from .workspaces import scratch
                 job['scratch'] = str(scratch(self.store, task['id'], create=True))
                 results = worker_storage.results_directory(self.store, task['id'], create=True)
                 if worker['provider'] != 'opencode':
@@ -637,20 +626,17 @@ class WorkerPool:
                 fixed, layered = rule_instructions(self.store, session_key(self.store, topic['cwd'], worker['topic']), 'worker')
                 instructions = (fixed + '\nCurrent usage policy:\n' + layered +
                                 '\nJob: ' + json.dumps(job) +
-                                '\nFile a follow-up with the CLI from Tools: followup.propose parent=' + str(worker['task']) +
-                                ' title=... why=...')
+                                '\nList follow-ups under Open in your final report; the coordinator records them at close.')
                 instructions += ('\nBefore you end, update ' + results + '/HANDOFF.md in at most 60 lines. '
                                  'Use these sections: goal, state now, done with proof paths, in flight, '
-                                 'next step, do not redo, open questions.'
-                                 '\nEnd your final reply with one line: RESULT: done, RESULT: blocked <why> '
+                                 'next step, do not redo, open questions.')
+                if worker['work'] == 'dev':
+                    instructions += ('\nInclude this line in your final reply: '
+                                     'pstack: <playbook> | principles: <names> | verify: <command>')
+                instructions += ('\nEnd your final reply with one line: RESULT: done, RESULT: blocked <why> '
                                  'or RESULT: partial <what is left>.')
                 if worker['provider'] == 'opencode':
                     instructions += '\nUse bash to update HANDOFF.md; external directory file tools are denied.'
-                if worker['provider'] == 'antigravity' and antigravity_runtime.sandboxed(self.store):
-                    instructions += ('\nYou run inside a write boundary. You can write the job worktree, the results '
-                                     'and scratch folders and $TMPDIR. /tmp and all other folders are read-only. '
-                                     'Git commit, fetch and push work; ignore git messages about packed-refs.lock '
-                                     'and the config lock.')
                 if worker['provider'] == 'antigravity':
                     instructions += '\nTorii copies images that you generate into ' + results + '/images when your turn ends.'
                 if worker.get('handoff'):
@@ -658,8 +644,6 @@ class WorkerPool:
                 if scratch_worker:
                     instructions += ('\nRead the project folder only. Do not write to it. '
                                      'The OS does not enforce read-only access.')
-                if self.store.db.execute('SELECT 1 FROM idle_trim_workers WHERE worker=?', (worker['id'],)).fetchone():
-                    instructions += '\nDependency or cache output was removed during idle trim. Reinstall dependencies per the repository instructions before tests or builds.'
             if not attaching:
                 instructions += '\nSave a final with the CLI from Tools: keep.save task=%s path=PATH reason=REASON.' % task['id']
             if not attaching:
@@ -680,7 +664,7 @@ class WorkerPool:
             options = dict(fresh=bool(worker['fresh']), model=model, effort=worker['effort'], instructions=instructions,
                            topic=worker['topic'],
                            worker_id=worker['id'], on_start=started, on_session=session_started, control=control,
-                           initial_steer=initial_steer,
+                           initial_steer=initial_steer, current_goal=lambda: (self.get(worker['id']) or {}).get('goal'),
                            host_id=host_id,
                            on_host=host_started,
                            on_account=account_selected,
@@ -703,7 +687,6 @@ class WorkerPool:
                         secret_names.update(json.loads(spec.read_text()).get('secret_names', []))
                 options.update(goal=worker['goal'], secret_names=sorted(secret_names),
                                stopped=lambda: worker['id'] in self.stopping,
-                               current_goal=lambda: self.get(worker['id'])['goal'],
                                reload_secrets=lambda: load_for_worker(self.store, self.vault, task)[0])
             if worker['provider'] in ('opencode', 'antigravity'):
                 options.update(account_alias=worker.get('account_alias'),
@@ -729,10 +712,10 @@ class WorkerPool:
             else:
                 waited = previous_result.get('status') == 'waiting_for_quota'
                 continuation = (RESTART_CONTINUATION if previous_result.get('restart_resume')
+                                else OVERLOAD_CONTINUATION if previous_result.get('overload_retry')
                                 else LIMIT_CONTINUATION if waited else '')
                 prompt = (continuation + continuation_brief(self.store, worker) if continuation and not worker['fresh']
                           else worker['prompt'])
-                prompt += prompt_suffix
                 if worker['provider'] in ('claude', 'codex'):
                     options['stopped'] = lambda: worker['id'] in self.stopping
                 result = await broker.run(self.runner.run, worker['provider'], prompt,
@@ -776,7 +759,7 @@ class WorkerPool:
                             await host.stop()
                         else:
                             try:
-                                await host.wait()
+                                await host.wait(stop_scope=True)
                             except HostDied:
                                 pass
                     except Exception as error:
@@ -795,7 +778,7 @@ class WorkerPool:
                 self.tasks.pop(worker['id'], None)
                 self.launching.discard(worker['id'])
                 self.stopping.discard(worker['id'])
-        if result is not None and usage_events is not None:
+        if result is not None and usage_events is not None and CAPS[worker['provider']].usage_source == 'acp':
             usage_events.record(self.store, worker, result, model)
         if isinstance(cleanup_error, CleanupFailed):
             return self.cleanup_failed(worker, cleanup_error)
@@ -814,13 +797,21 @@ class WorkerPool:
         out = (not result.success and result.failure_code != 'owner_stopped' and
                (result.quota_limited or result.failure_code == 'accounts_unavailable' or
                 worker['provider'] == 'claude' and result.failure_code == 'launch_moved'))
+        started = result.session_id if worker['provider'] in ('opencode', 'antigravity') else result.transcript_path
         if out and not moved and waits:
-            started = (result.session_id if worker['provider'] in ('opencode', 'antigravity')
-                       else result.transcript_path)
             limited = dict(worker, session=result.session_id, fresh=bool(worker['fresh']) and not started)
             entry = moves.next_route(self, limited, self.store.task_get(worker['task']), failed=True)
             if entry is not None and moves.move(self, limited, entry, asdict(result)):
-                return await self.run(self.get(worker['id']), topic, prompt_suffix, moved=True)
+                return await self.run(self.get(worker['id']), topic, moved=True)
+        if result.failure_code in TRANSIENT and not previous_result.get('overload_retry'):
+            payload = dict(asdict(result), status='waiting_for_quota', overload_retry=True,
+                           retry_after=time.time() + OVERLOAD_RETRY_SECONDS)
+            with self.store.db:
+                self.store.db.execute("UPDATE workers SET status='waiting_for_quota',pid=NULL,session=?,fresh=fresh AND ?,"
+                                      "result=?,updated=? WHERE id=? AND status='running'",
+                                      (result.session_id, not started, json.dumps(payload), time.time(), worker['id']))
+            logger.info('worker overloaded, one retry worker=%s', worker['id'])
+            return self.get(worker['id'])
         if waits and out:
             until = broker.reset(dict(worker, model=model, session=result.session_id, fresh=0))
             payload = asdict(result)
@@ -835,9 +826,7 @@ class WorkerPool:
                 changed = self.store.db.execute(
                     "UPDATE workers SET status='waiting_for_quota',pid=NULL,session=?,fresh=fresh AND ?,result=?,"
                     "updated=? WHERE id=? AND status='running'",
-                    (result.session_id, not (result.session_id if worker['provider'] in ('opencode', 'antigravity')
-                                             else result.transcript_path),
-                     json.dumps(payload), time.time(),
+                    (result.session_id, not started, json.dumps(payload), time.time(),
                      worker['id'])).rowcount
                 selected = (broker.select(worker.get('account_alias'), worker['id'])
                             if worker['provider'] == 'opencode' else broker.select(pinned, model=model) if worker['provider'] == 'antigravity'
@@ -880,6 +869,9 @@ class WorkerPool:
             result.failure_detail = result.text.strip().splitlines()[-1].strip()[:300]
         status = ('interrupted' if result.failure_code in ('interrupted', 'owner_stopped')
                   else 'done')
+        if result.failure_code == 'auth_failed' and worker['provider'] in STATUS_REFRESH:
+            with self.store.db:
+                self.store.put(STATUS_REFRESH[worker['provider']], time.time())
         self.store.worker_complete(worker['id'], asdict(result), status)
         reconcile_steers(self.store, worker['id'])
         self.storage.schedule(worker['id'])

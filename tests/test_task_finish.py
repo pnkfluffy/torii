@@ -47,7 +47,7 @@ class TaskFinishTests(unittest.TestCase):
         self.assertIsNone(home.data['finish'])
         task = self.job()
         self.assertIsNone(task['finish'])
-        self.assertTrue(self.call('tasks.update', task=task['id'], status='done', summary='Closed in test.').ok)
+        self.assertTrue(self.call('tasks.update', task=task['id'], status='done', delivered='Closed in test.', decisions='none', open='none').ok)
 
     def test_finish_can_change_while_open_and_is_validated(self):
         task = self.job('merged')
@@ -58,14 +58,14 @@ class TaskFinishTests(unittest.TestCase):
         result = self.call('tasks.update', task=task['id'], finish='unknown')
         self.assertFalse(result.ok, result.text)
         self.assertEqual(self.store.task_get(task['id'])['finish'], 'merged')
-        self.assertTrue(self.call('tasks.update', task=task['id'], status='dropped', summary='Closed in test.', note='Cancelled').ok)
+        self.assertTrue(self.call('tasks.update', task=task['id'], status='dropped', delivered='Closed in test.', decisions='none', open='none', note='Cancelled').ok)
         result = self.call('tasks.update', task=task['id'], finish='answered')
         self.assertFalse(result.ok, result.text)
         self.assertEqual(self.store.task_get(task['id'])['finish'], 'merged')
 
     def test_finish_can_change_in_the_call_that_closes_the_job(self):
         task = self.job('merged')
-        result = self.call('tasks.update', task=task['id'], finish='answered', status='done', summary='Closed in test.')
+        result = self.call('tasks.update', task=task['id'], finish='answered', status='done', delivered='Closed in test.', decisions='none', open='none')
         self.assertTrue(result.ok, result.text)
         self.assertEqual((result.data['finish'], result.data['status']), ('answered', 'done'))
 

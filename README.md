@@ -96,7 +96,8 @@ user. Setup uses `xdg-open` only when a display is present.
 
 Images and files can carry instructions in a caption. Telegram limits each
 bot download to 20 MB. The bot's private chat handles credentials and sign-in
-codes, not work requests. Owner settings and usage policy determine provider,
+codes, not work requests. You can also reply to an Envelope card in its topic
+with the value; Torii deletes your reply at once. Owner settings and usage policy determine provider,
 model, effort, delegation, review, and shipping choices.
 
 On the machine, list and inspect controls with:
@@ -111,6 +112,17 @@ python3 -m coordinator ctl call tasks.list
 `ctl call` accepts `key=value` arguments. Use `--topic` with a topic ID or a
 unique project name when needed. The CLI returns JSON. Exit codes 0, 1, 2,
 and 3 mean done or queued, handler failure, usage error, and refusal.
+
+A PR merge can close a job when the PR head is the job's branch or its
+coordinator recorded that PR as the job's own with `tasks.update pr=<url>`.
+Other jobs waiting on the PR resume when it merges. Confirm older PR links
+for jobs on ordinary branches if they should close on merge.
+
+A wait trigger wakes the coordinator. A worker start or an owner answer
+opens the next round. Use `open.list` to review follow-ups from closed jobs,
+`tasks.create item=N title=TITLE` to make a job, or
+`open.dismiss item=N why=REASON` to dismiss a follow-up.
+
 `pending.signal` is local CLI only, refused over MCP and from worker sources.
 Telegram sources are also refused. Any process with local CLI access can call
 it.
@@ -126,16 +138,6 @@ characters and appear quoted in prompts. Reasons appear only in
 `loadout.show`. Set worker effort with the local CLI `effort.worker` control.
 Codex service tier stays in the shared Codex configuration.
 
-Idle job trimming is off by default. To enable it after 24 hours, run
-`python3 -m coordinator ctl call cleanup.idle_trim enabled=true`. Add
-`hours=N` to choose another interval. Set `enabled=false` to turn it off.
-Jobs with armed waits are not trimmed.
-
-The sweep removes dependency and cache folders in job scratch, and ignored
-dependency, build and cache folders in work copies. Other scratch files, the
-job branch and results stay. A later worker receives a
-reminder to reinstall dependencies before tests or builds.
-
 Finished agent session cleanup is off by default. Use
 `python3 -m coordinator ctl call cleanup.sessions enabled=true` to move
 eligible native transcripts older than 14 days to the Trash once a day. Set
@@ -146,45 +148,24 @@ it belong to the finished work and the database can move as one file.
 OpenCode worker home cleanup runs independently. After its three-day grace
 period, it saves usage and moves eligible homes from cleared jobs to the Trash.
 
-When close-save is on, an open job with no queued, running or waiting worker
-for 48 hours is parked like a waiting job: Torii saves its work and proofs,
-then clears its worktree and scratch. Before the scratch clear, each Git tree in
-scratch gets a bundle of the commits and stashes no surviving ref holds and a patch of its
-changes and untracked files in `rounds/K/scratch-git/`, and the job notes name
-the folder. Commits that only a reflog holds are pinned under
-`refs/torii/scratch-reflog/` first. A `.git` file counts as a Git tree only when it points at a Git directory.
-If one tree cannot be saved, the whole scratch stays, the partial save is removed and the park is held
-with a cleanup problem that names the tree. A later save links the bundle of an earlier save of the same commits. A save that no
-round records moves to a `torii-trim-task-*` folder in the Trash only when each of its files is also in a save
-that stays: the same bytes, or a bundle of the same heads, left-out commits and object count. The job stays open, and the next worker
-rebuilds the worktree. A park whose save fails is retried after 1, 2, 4 hours
-and so on, at most a day apart; the hourly park check never parks a job again in the same round,
-whatever its copy state, and a paused rebuild keeps its hold. When a saved `branch.bundle` is
-gone, Torii rebuilds it from the commits the repository still holds or can
-fetch from its remotes and the project's other clone. A saved ref that moved
-stops the rebuild. If every source answers that the commits are gone, Torii
-records one `saved-work-lost` problem and stops retrying; if a source gives no
-answer, it records `saved-work-unverified` and keeps retrying. Copies of git-ignored files in `rounds/` are deleted 7
-days after a done or dropped job closes. A `rebuildable` close rule
-(`cleanup.close_rules rebuildable='[{"project": ..., "paths": [...],
-"manifest": ..., "prefix": ..., "ref": ..., "command": ...}]'`) skips
-ignored files whose sha256 matches the published manifest at `ref`, because
-`command` fetches them again. Files that differ are saved as usual.
+Every hour, the one cleanup rule deletes a job folder when its owner is gone and
+no recorded reference of another live job names it. `scratch/task-N` goes when
+the job has no queued or running worker and no armed wait, unless it holds a Git
+clone with commits that no remote has. Torii clears bulk data from `results/task-N`
+14 days after the job closes. Top-level regular `.md` files up to 1 MiB stay
+indefinitely. The extension is case-insensitive. A job work tree goes when its
+round ends or after 48 hours without a live worker. Torii first saves it as a
+commit on `refs/torii/saved/task-N/<round>/wip`,
+and the next worker's rebuilt tree gets that saved work back if the branch head
+matches. A tree saved on a branch other than the job branch is rebuilt on that
+branch while the branch still points at the saved head. If the head moves, a job
+note names the saved ref. Work trees that
+contain a nested Git repository stay. Git-ignored files are not saved. The rule
+pauses while an update is watched. `cleanup-report.json` lists what the last pass did.
 
-For an open job without a queued, running or waiting worker, the hourly sweep
-moves scratch entries untouched for 48 hours to a `torii-trim-task-*` folder
-in the Trash. It also trims scratch over 10 GiB and results over 2 GiB oldest
-first, starting with entries at least 12 hours old. Records, reports,
-`HANDOFF.md`, KEEP, `rounds/`, Git bundles, Git trees, referenced paths and files
-that a process has open stay. A note, a prompt, a script or a `.md` file in the
-job's results that names the job folder keeps every entry in it. The caps count
-only entries that the sweep can move. While a job has such a worker, Torii
-removes from its scratch only clean, merged Git worktrees. A path that the
-reference scan may not read is skipped and recorded as a
-`reference-scan-unreadable` cleanup problem.
-When free space on the state volume is below 10 percent, idle jobs park after
-2 hours and Torii records a `low-disk` cleanup problem. Torii deletes its
-`torii-trim-task-*` and `torii-orphan-*` Trash entries after one day in the Trash.
+When free space on the state volume is below 10 percent, Torii records a
+`low-disk` cleanup problem and deletes its `torii-trim-task-*` and
+`torii-orphan-*` Trash entries that are older than one day.
 
 When a worker of a job ends, Torii removes extra Git worktrees in that
 job's scratch only if each is clean, has no unknown ignored files, no lock, no
@@ -234,6 +215,28 @@ continuing an interrupted task. A provider receipt proves delivery to a session,
 not that the agent applied the instruction. A process exit does not prove a
 deployment worked; verify the target.
 
+On Linux with a systemd user session, each provider host runs in a transient
+scope. A worker scope is named `torii-w<worker id>-j<task id>-<8 hex>`; other
+hosts use `torii-host-<folder hash>-<8 hex>`. A worker host appends one JSON
+line to `<state>/usage/worker-cgroup.jsonl` every 10 minutes. It reads its scope's
+`cpu.stat` and `memory.peak`:
+
+```json
+{"ts":1795600000.123,"worker":7,"task":42,"topic":"home","provider":"codex","scope":"torii-w7-j42-0a1b2c3d","final":false,"cpu_usec":900,"user_usec":600,"system_usec":300,"memory_peak_bytes":4096}
+```
+
+`ts` is Unix seconds. Counters are cumulative for the scope. A normal host
+exit records `"final":true`. A host that receives SIGTERM records
+`"final":"terminated"` before it exits. If the journal lock is busy, the host
+saves the sample and the coordinator appends it in the background. When a
+host ends without a final sample, the coordinator appends `"final":"killed"`.
+That marker copies the last periodic counters for the same scope, or uses
+`null` when there is no sample. A missing counter is `null`.
+
+The journal rotates at 5 MiB. On append, Torii removes rotated files whose
+modification time is more than 30 days old. Hosts without a worker scope
+produce no usage samples.
+
 Torii reports Claude and Codex worker processes that survive the provider and
 are reaped at turn end. The worker result retains its success and text and
 reports process details. Existing failures are preserved.
@@ -243,12 +246,7 @@ when queued. Before it ends, it should update the file in at most 60 lines with
 its goal, current state, completed work and proof paths, work in flight, next
 step, work not to repeat, and open questions. `workers.get` and `tasks.get` show
 `no_handoff` when the file was missing or older than the worker start. Older
-workers without a recorded start have an unknown value. To measure the share of
-recorded worker ends with fresh handoffs, run:
-
-```sh
-python3 scripts/handoff-share.py /path/to/state.sqlite
-```
+workers without a recorded start have an unknown value.
 
 `coordinator/policy.py` is the source of coordinator instructions.
 `coordinator/control_api.py` defines operations and their access rules.
@@ -317,12 +315,19 @@ project folders and native sessions remain local.
 Use `/accounts` to see usage, add or remove accounts and set models. Ask the
 coordinator in text for an account pick or a banked reset. ChatGPT auto-switch
 (`accounts.codex_auto`) and Codex on or off (`delegation.codex`) are local
-controls. Use `ctl list` and `ctl describe` for local controls. The owner's rules live in rule files; see
+controls. Reset priming (`accounts.reset_prime`, off by default, also a button in
+`/accounts`) sends one short throwaway message on an idle Claude or ChatGPT account
+right after its weekly window resets, so its next weekly clock starts at once.
+Antigravity accounts are not primed, because `agy` saves every conversation.
+Use `ctl list` and `ctl describe` for local controls. The owner's rules live in rule files; see
 Rule files below.
 
 ## Job record recovery
 
-Torii keeps job records and journals in the state directory's `records/` folder.
+Torii keeps job records in the state directory's `records/` folder. Each close of a job writes one record,
+once: `chat-<hash>/0123.md` for the first round and `0123.1.md` for round 1. Facts that arrive after a close
+stay in the state database and `tasks.get` shows them. Open jobs have no record and are not in Git: their
+state is only in the state database on the host that runs Torii, with the local restart backups.
 The ledger also holds an allowlist of durable, non-secret settings, including chat tags, and plain copies
 of the personal, tag and chat rule files. It does not back up the vault, account credentials,
 worker sessions, or chat memory. A setting with a secret-shaped value is omitted.
@@ -335,10 +340,20 @@ To restore records and the saved configuration into a fresh state directory, run
 python3 -m coordinator --state-dir /path/to/new-state records restore --source /path/to/records
 ```
 
-A closed job's journal leaves the folder once it is committed; the record's `log:` names the commit that holds it,
+Torii commits the changed records in one commit when the service starts and then once each hour, and
+pushes when the remote is behind. A pass without a change makes no commit and no push. The commit body has
+one line for each job, so `git log --grep='job 123 '` finds a job.
+
+Each job's journal is in the state database, so `tasks.get` shows it for open and closed jobs alike.
+A job closed before the journal moved there keeps its record's `log:`, the commit that holds its journal,
 and `tasks.get` prints the `git show` command.
 
-The source can be a records folder or a clone. Restore brings back the saved
+Torii upgrades only a state database that a Torii from 2 December 2026 or later wrote. An older database
+stops the start with an error that names the missing parts and makes no change. Start Torii with a new
+state directory and restore it from the old `records/` folder with the command above.
+
+Restore reads the closed records only and skips the others. The source can be a records folder or a clone.
+Restore brings back the saved
 `records.sync` choice and remote. When the service starts, an enabled sync can
 push later commits to that remote. Pair the bot and reconnect accounts separately;
 the vault has no backup in the ledger.
@@ -392,10 +407,6 @@ included. For Claude, a selected server replaces a native server of the same
 name. Codex cannot replace a server it already has, so its own server keeps the
 name and Torii records a `codex-name-taken` problem.
 
-Torii 2.0 shared the `shared_mcp_servers` names in `local-overrides.json` with
-every chat. The first start after an upgrade gives each existing chat that
-selection once. Chats created later start with their tag defaults.
-
 Telegram updates are off by default. Ask the coordinator to turn them on
 (`service.updates enabled=true`) if wanted. `/update` shows a card before applying the displayed versions. The
 updater refuses tracked changes and non-fast-forward checkouts. It runs no tests.
@@ -437,10 +448,10 @@ no comments; docstrings and a first-line shebang are allowed. Preserve the
 owner, routing, recovery, and one-writer boundaries when changing behavior.
 Add meaningful regression coverage for changed behavior.
 
-Run the offline baseline with the service interpreter:
+Run the offline baseline:
 
 ```sh
-/usr/bin/python3 ./scripts/verify-local.py
+python3 scripts/verify-local.py
 ```
 
 Set `TORII_PYTHON` to the service interpreter if it differs. The verifier uses
@@ -448,6 +459,14 @@ fresh scratch state, fake Telegram transport, and fake providers. It runs the
 unittest suite, compilation, comment check, CLI checks, and `git diff --check`.
 Read its `result.json`; a proof directory alone is not a pass. Offline checks do
 not verify live Telegram, provider sign-in, or deployment.
+
+To check real transcription, use Apple silicon with macOS 26 or newer and
+`ffmpeg`. The check uses synthetic speech and downloads the pinned model to a
+temporary store. Select the check by its full name.
+
+```sh
+python3 -m unittest -v tests.test_media.MediaTests.check_real_transcription
+```
 
 Live Telegram checks need task-specific authorization and an isolated bot,
 topic, state directory, and native session. Confirm one poller owns the test

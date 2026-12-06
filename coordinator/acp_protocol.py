@@ -34,10 +34,6 @@ def journal_form(event):
     return {**event, 'params': {**params, 'mcpServers': redacted}}
 
 
-def tool_name(update):
-    return update.get('title')
-
-
 @dataclass(frozen=True)
 class AcpNativeSteer:
     """Build a native steer request and recognize its notification receipt.
@@ -79,6 +75,7 @@ class AcpAdapter:
     result also adds usage.
     continue_prompt(session_id) runs when a turn ends with nothing queued. It returns the
     text of one more prompt, or None to end the run. A run sends at most CONTINUATIONS of them.
+    classify_reply(text, result) can identify a provider failure in a standalone text reply.
     """
 
     argv: Callable[..., list]
@@ -97,6 +94,7 @@ class AcpAdapter:
     session_ready: Optional[Callable[['AcpProtocol', dict, Optional[str], dict], Awaitable[None]]] = None
     steer_prompt: bool = False
     continue_prompt: Optional[Callable[[str], Optional[str]]] = None
+    classify_reply: Optional[Callable[[str, dict], Optional[str]]] = None
 
 
 class AcpState(Enum):
@@ -164,6 +162,9 @@ class AcpProtocol:
         self._prompt_future = None
         self._started = asyncio.get_running_loop().create_future()
         self._message_open = False
+        self._reply_has_work = False
+        self._reply_used_tools = False
+        self._failed_reply = None
         self._stop_requested = False
         self._stop_task = None
         self._tasks = set()
@@ -228,6 +229,8 @@ class AcpProtocol:
                 if old is None:
                     if method == 'session/prompt':
                         self._message_open = False
+                        self._reply_has_work = False
+                        self._reply_used_tools = False
                         if self.persistent:
                             self.text = ''
                         if self.on_prompt is not None:
@@ -266,6 +269,8 @@ class AcpProtocol:
         if 'error' in event:
             error = event['error']
             raise AcpRequestError(method, error, self.adapter.classify_error(method, error))
+        if method == 'session/prompt' and self._failed_reply and self._failed_reply[0] == event['id']:
+            raise AcpRequestError(method, {}, self._failed_reply[1])
         return event['result']
 
     async def start(self, prompt, cwd, fresh, model, developer_instructions=None, thread_options=None):
@@ -476,7 +481,18 @@ class AcpProtocol:
                     self.session_id = session_id
             pending = self.requests.get(event['id'])
             prior = self.process.past_request(event['id']) if replay or self.persistent else None
-            if (pending is not None and pending[0] == 'session/prompt') or (prior and prior['method'] == 'session/prompt'):
+            prompt = (pending and pending[0] == 'session/prompt') or (prior and prior['method'] == 'session/prompt')
+            failure, used_tools = None, self._reply_used_tools
+            if prompt and (self.persistent or replay or pending[1] is self._prompt_future):
+                result = event.get('result') or {}
+                if (self.adapter.classify_reply is not None and self._message_open and not self._reply_has_work
+                        and result.get('stopReason') == 'end_turn'):
+                    failure = self.adapter.classify_reply(self.text, result)
+                    if failure and not self.persistent:
+                        self._failed_reply = (event['id'], failure)
+                self._reply_has_work = False
+                self._reply_used_tools = False
+            if prompt:
                 self._message_open = False
             if pending is not None and not pending[1].done():
                 method, future = pending
@@ -492,8 +508,8 @@ class AcpProtocol:
                 self._usage_update = None
                 messages = prior['params'].get('_meta', {}).get('toriiSteers', self._prompt_messages)
                 text, self.text = self.text, ''
-                return {'type': 'turn.completed', 'messages': list(messages), 'usage': usage,
-                        'text': text, 'turn_id': event['id']}
+                return {'type': 'turn.completed', 'messages': list(messages), 'usage': usage, 'text': text,
+                        'turn_id': event['id'], 'used_tools': used_tools, **({'failure': failure} if failure else {})}
             return None
         if 'method' in event and 'id' in event:
             answered = replay and any('method' not in old and old.get('id') == event['id']
@@ -515,6 +531,8 @@ class AcpProtocol:
         update = params.get('update') or {}
         kind = update.get('sessionUpdate')
         if kind in ('tool_call', 'tool_call_update', 'agent_thought_chunk', 'user_message_chunk'):
+            if kind != 'user_message_chunk' or self._message_open and self.text.strip():
+                self._reply_has_work = True
             self._message_open = False
         if kind == 'agent_message_chunk':
             content = update.get('content') or {}
@@ -523,12 +541,14 @@ class AcpProtocol:
                     self.text = ''
                 self._message_open = True
                 self.text += content['text']
-                if self.text_limit is not None:
+                if self.text_limit is not None and len(self.text) > self.text_limit:
+                    self._reply_has_work = True
                     self.text = self.text[-self.text_limit:]
                 return {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': self.text}}
         elif kind in ('tool_call', 'tool_call_update'):
+            self._reply_used_tools = True
             activity = {'type': 'activity'}
-            name = tool_name(update)
+            name = update.get('title')
             if isinstance(name, str) and name:
                 activity['name'] = name
             return activity

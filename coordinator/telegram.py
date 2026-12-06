@@ -1,6 +1,7 @@
 """Telegram transport. Errors never include credential-bearing URLs."""
 
 import asyncio
+from contextlib import contextmanager
 import http.client
 import json
 import logging
@@ -17,7 +18,9 @@ import urllib.request
 import uuid
 
 from . import extension
+from . import tls
 from .formatting import html_link_entities, html_to_text, markdown_to_html
+from .scrub import sanitize
 
 logger = logging.getLogger(__name__)
 
@@ -72,18 +75,43 @@ def _create_connection(address, timeout=REQUEST_SECONDS, source_address=None):
     raise OSError('no address available')
 
 
-class TelegramHTTPSConnection(http.client.HTTPSConnection):
+class TelegramConnection:
+    """Let the HTTP layer read an early response if the server closes the upload stream."""
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._create_connection = _create_connection
 
+    def request(self, method, url, body=None, headers=None, *, encode_chunked=False):
+        try:
+            super().request(method, url, body, headers or {}, encode_chunked=encode_chunked)
+        except (BrokenPipeError, ConnectionResetError):
+            if body is None or isinstance(body, bytes) or self.sock is None:
+                raise
+
+
+class TelegramHTTPConnection(TelegramConnection, http.client.HTTPConnection):
+    pass
+
+
+class TelegramHTTPSConnection(TelegramConnection, http.client.HTTPSConnection):
+    pass
+
+
+class TelegramHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(TelegramHTTPConnection, request)
+
 
 class TelegramHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self):
+        super().__init__(context=tls.client_context())
+
     def https_open(self, request):
         return self.do_open(TelegramHTTPSConnection, request, context=self._context)
 
 
-opener = urllib.request.build_opener(TelegramHTTPSHandler())
+opener = urllib.request.build_opener(TelegramHTTPHandler(), TelegramHTTPSHandler())
 
 
 def local_server(store):
@@ -120,6 +148,18 @@ def photo_path(path, size):
     return path.suffix.lower() in PHOTO_SUFFIXES and size <= MAX_PHOTO_BYTES
 
 
+def _multipart_chunks(source, size, prefix, suffix):
+    yield prefix
+    while size:
+        chunk = source.read(min(size, 64 * 1024))
+        if not chunk:
+            raise TelegramError('image-read-failed')
+        size -= len(chunk)
+        yield chunk
+    yield suffix
+
+
+@contextmanager
 def multipart_body(parameters, path, method, protected=None, document_bytes=MAX_DOCUMENT_BYTES):
     boundary = 'torii-' + uuid.uuid4().hex
     chunks = []
@@ -132,31 +172,35 @@ def multipart_body(parameters, path, method, protected=None, document_bytes=MAX_
     filename = urllib.parse.quote(path.name, safe='')
     mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
     limit = MAX_PHOTO_BYTES if method == 'sendPhoto' else document_bytes
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    chunks.extend((('--' + boundary + '\r\n').encode(),
+                   ('Content-Disposition: form-data; name="' + field + '"; filename="' + filename + '"\r\n').encode(),
+                   ('Content-Type: ' + mime + '\r\n\r\n').encode()))
+    prefix = b''.join(chunks)
+    suffix = ('\r\n--' + boundary + '--\r\n').encode()
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as source:
         metadata = os.fstat(source.fileno())
         if protected is not None and protected.protected(path, metadata):
             raise TelegramError('protected-image-path')
         if not stat.S_ISREG(metadata.st_mode):
             raise TelegramError('image-is-not-a-file')
-        file_bytes = source.read(limit + 1)
-    if len(file_bytes) > limit:
-        raise TelegramError('image-too-large')
-    chunks.extend((('--' + boundary + '\r\n').encode(),
-                   ('Content-Disposition: form-data; name="' + field + '"; filename="' + filename + '"\r\n').encode(),
-                   ('Content-Type: ' + mime + '\r\n\r\n').encode(), file_bytes, b'\r\n',
-                   ('--' + boundary + '--\r\n').encode()))
-    return b''.join(chunks), 'multipart/form-data; boundary=' + boundary
+        size = metadata.st_size
+        if size > limit:
+            raise TelegramError('image-too-large')
+        yield (_multipart_chunks(source, size, prefix, suffix), 'multipart/form-data; boundary=' + boundary,
+               len(prefix) + size + len(suffix))
 
 
 def _reason(detail, method=None):
-    """Fixed codes for API descriptions Torii acts on. The body itself is never kept."""
+    """Fixed codes for API descriptions Torii acts on."""
     description = detail.get("description") if isinstance(detail, dict) else None
     description = description.lower() if isinstance(description, str) else ''
     if "message to delete not found" in description:
         return "message_not_found"
     if method == 'editForumTopic' and 'chat_admin_required' in description:
         return 'topic_manage_required'
+    if any(fragment in description for fragment in ('button_', 'reply markup', 'inline keyboard')):
+        return 'reply_markup_invalid'
     for code, fragments in TOPIC_ERRORS.items():
         if any(fragment in description for fragment in fragments):
             return code
@@ -164,10 +208,11 @@ def _reason(detail, method=None):
 
 
 class TelegramError(Exception):
-    def __init__(self, code, retry_after=None, reason=None):
+    def __init__(self, code, retry_after=None, reason=None, description=None):
         self.code = code
         self.retry_after = retry_after
         self.reason = reason
+        self.description = description
         super().__init__(f"Telegram request failed ({code})")
 
 
@@ -194,31 +239,57 @@ class Telegram:
     def _call(self, method, data, timeout=REQUEST_SECONDS):
         return self._request(method, json.dumps(data).encode(), 'application/json', timeout)
 
-    def _request(self, method, data, content_type, timeout=REQUEST_SECONDS):
+    def _upload_description(self, text):
+        if isinstance(text, str) and text.strip():
+            text = urllib.parse.unquote(text).replace(self._token, '[token]')
+            return sanitize(text, limit=1024)
+        return None
+
+    def _request(self, method, data, content_type, timeout=REQUEST_SECONDS, *, content_length=None):
         started = time.monotonic()
+        headers = {'Content-Type': content_type}
+        if content_length is not None:
+            headers['Content-Length'] = str(content_length)
         request = urllib.request.Request(
             self._api + "/bot" + self._token + "/" + method,
-            data=data, headers={"Content-Type": content_type})
+            data=data, headers=headers)
         try:
             with opener.open(request, timeout=timeout) as response:
                 result = json.load(response)
         except urllib.error.HTTPError as error:
+            with error:
+                try:
+                    body = error.read(8192).decode('utf-8', errors='replace')
+                except (OSError, http.client.HTTPException):
+                    body = ''
             try:
-                detail = json.load(error)
-                retry = detail.get("parameters", {}).get("retry_after")
-            except (ValueError, OSError, AttributeError):
-                detail, retry = None, None
-            raise TelegramError(error.code, retry, _reason(detail, method)) from None
-        except (OSError, ValueError) as error:
+                detail = json.loads(body)
+            except ValueError:
+                detail = None
+            parsed = detail if isinstance(detail, dict) else {}
+            parameters = parsed.get('parameters')
+            retry = parameters.get('retry_after') if isinstance(parameters, dict) else None
+            description = None
+            if content_length is not None:
+                fallback = html_to_text(body, link_urls=False).strip() if detail is None else ''
+                description = self._upload_description(
+                    parsed.get('description') or fallback or error.reason)
+            raise TelegramError(error.code, retry, _reason(parsed, method), description) from None
+        except (OSError, ValueError, http.client.HTTPException) as error:
             timed_out = isinstance(error, socket.timeout) or isinstance(getattr(error, 'reason', None), socket.timeout)
             raise TelegramError("network-or-invalid-response", reason='timeout' if timed_out else None) from None
         finally:
             seconds = time.monotonic() - started
             if method != 'getUpdates' and seconds > 5:
                 logger.info('telegram call slow method=%s seconds=%.1f', method, seconds)
+        if not isinstance(result, dict):
+            raise TelegramError('network-or-invalid-response')
         if not result.get("ok"):
-            raise TelegramError(result.get("error_code", "api"), result.get("parameters", {}).get("retry_after"),
-                                _reason(result, method))
+            code = result.get('error_code')
+            parameters = result.get('parameters')
+            retry = parameters.get('retry_after') if isinstance(parameters, dict) else None
+            description = self._upload_description(result.get('description')) if content_length is not None else None
+            raise TelegramError(code if type(code) is int else 'api', retry, _reason(result, method), description)
         return result["result"]
 
     def _call_multipart(self, method, parameters, image, protected=None):
@@ -229,13 +300,13 @@ class Telegram:
             path = Path(image).resolve(strict=True)
             if protected.protected(path):
                 raise TelegramError('protected-image-path')
-            body, content_type = multipart_body(parameters, path, method, protected, self._document_bytes)
+            with multipart_body(parameters, path, method, protected, self._document_bytes) as (body, content_type, length):
+                timeout = REQUEST_SECONDS + length // MIB if self._local else REQUEST_SECONDS
+                return self._request(method, body, content_type, timeout, content_length=length)
         except FileNotFoundError:
             raise ImageUnavailable() from None
         except OSError:
             raise TelegramError('image-read-failed') from None
-        timeout = REQUEST_SECONDS + len(body) // MIB if self._local else REQUEST_SECONDS
-        return self._request(method, body, content_type, timeout)
 
     async def call(self, method, **data):
         return await asyncio.to_thread(self._call, method, data, CALL_SECONDS.get(method, REQUEST_SECONDS))
@@ -332,6 +403,9 @@ class Telegram:
                 return await self.call_multipart(method, parameters, row['image'])
             except TelegramError as error:
                 if error.code != 400:
+                    raise
+                if (row.get('upload_error') is not None and method == 'sendDocument'
+                        and "can't parse entities" not in (error.description or '').lower()):
                     raise
                 parameters = dict(parameters)
                 parameters.pop('parse_mode')

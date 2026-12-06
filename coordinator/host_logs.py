@@ -441,9 +441,7 @@ class HostLogs:
             kept['retry_backoff'] += 1
             return
         try:
-            from .workspaces import _repository_lock
-            async with _repository_lock(self.store.directory, 'closed-copy-deletion'):
-                await delete(path, self.quarantine, counts, paced=True)
+            await delete(path, self.quarantine, counts, paced=True)
         except OSError as error:
             self._failed(path, error)
             kept['delete_failed'] += 1

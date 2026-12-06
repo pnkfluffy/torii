@@ -18,11 +18,9 @@ from .log import code_stamp
 STARTUP_CODE = code_stamp(Path(__file__).resolve().parents[1])
 
 from .policy import COORDINATOR_MODEL
+from .host_os import service_running
 from .store import Store
 from .telegram import Telegram, follow_server
-
-
-RESTART_DEADLINE_SECONDS = 30
 
 
 def state_dir():
@@ -42,9 +40,9 @@ def home_dir():
     return home.resolve()
 
 
-def restart_watchdog():
+def restart_watchdog(seconds):
     def expire():
-        time.sleep(RESTART_DEADLINE_SECONDS)
+        time.sleep(seconds)
         os._exit(1)
     threading.Thread(target=expire, name='restart-watchdog', daemon=True).start()
 
@@ -89,7 +87,7 @@ def parser():
     pair.add_argument('--yes', action='store_true', help='Confirm replacement without a terminal prompt')
     commands.add_parser("status", help="Show linked channels and jobs without credentials")
     records = commands.add_parser('records', help='Manage job records')
-    records.add_argument('action', choices=['backfill', 'check', 'restore'])
+    records.add_argument('action', choices=['check', 'restore'])
     records.add_argument('--source', type=Path, help='Records clone to restore into a fresh state directory')
     serve = commands.add_parser("serve", help="Run foreground polling, feed and delivery")
     serve.add_argument("--pair-only", action="store_true", help="Poll and deliver without starting agents")
@@ -129,7 +127,7 @@ async def serve(args, store):
 async def serve_watched(args, store):
     from . import log
     from .providers import ProviderRunner
-    from .service import Service
+    from .service import RESTART_DEADLINE_SECONDS, Service
     from .telegram import TelegramError
     from .vault import vault_from_environment
     from .accounts import discover_accounts
@@ -169,7 +167,7 @@ async def serve_watched(args, store):
     service = Service(store, api, runner, home, args.pair_only,
                       coordinator_model=args.coordinator_model, vault=vault_from_environment(args.state_dir),
                       code=STARTUP_CODE)
-    service.on_restart = restart_watchdog
+    service.on_restart = lambda: restart_watchdog(RESTART_DEADLINE_SECONDS)
     loop = asyncio.get_running_loop()
     task = asyncio.create_task(service.run())
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -181,18 +179,6 @@ async def serve_watched(args, store):
         logger.info('service stopping on signal')
         return False
     return service.restart_reason is not None
-
-
-def service_running(directory):
-    """The lock the running service holds. A free lock means no service to hand work to."""
-    probe = os.open(str(directory / "service.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except (BlockingIOError, OSError):
-        return True
-    finally:
-        os.close(probe)
-    return False
 
 
 def describe(op):
@@ -267,6 +253,7 @@ def ctl(args, store):
     with store.db:
         result = control_api.call(store, args.op, params, topic=args.topic, source="cli", from_name=from_name,
                                   source_worker=source_worker)
+    result = control_api.settle_telegram_upload(store, result)
     record(result.state, result)
     compact = result.ok and result.op == 'tasks.get' and params.get('full') is not True
     print(json.dumps({"ok": result.ok, "op": result.op, "kind": found.kind if found else None,
@@ -309,12 +296,16 @@ def pair(args, store):
 
 
 def open_store(args):
-    if (args.command in ('ctl', 'mcp') and STARTUP_CODE is not None
-            and (args.state_dir / 'state.sqlite').is_file()):
+    """Only the service migrates a database that a service has run on.
+
+    A client with other code (a job worktree, or a checkout updated before the
+    restart) must not rewrite the schema or data under the running service.
+    """
+    if args.command != 'serve' and (args.state_dir / 'state.sqlite').is_file():
         store = Store(args.state_dir, token_file=args.token_file, existing=True)
         try:
-            running = store.get('service_run') or {}
-            if isinstance(running, dict) and running.get('state') == 'running' and running.get('code') == STARTUP_CODE:
+            running = store.get('service_run')
+            if isinstance(running, dict) and running.get('code'):
                 return store
         except (sqlite3.Error, TypeError, ValueError):
             pass
@@ -345,13 +336,13 @@ def main():
                               **({'group_owner_changed': store.get('group_owner_changed')} if store.get('group_owner_changed') else {}),
                               "topics": store.topics(), "tasks": tasks, "workers": workers}, indent=2))
         elif args.command == 'records':
-            from . import records
+            from . import records_documents
             if args.action == 'restore':
                 if args.source is None:
                     raise ValueError('records restore requires --source')
-                result = records.restore(store, args.source)
+                result = records_documents.restore(store, args.source)
             else:
-                result = records.backfill(store) if args.action == 'backfill' else records.check(store)
+                result = records_documents.check(store)
             print(json.dumps(result, indent=2))
             return int(result.get('count', 0) != 0 or result.get('bytes', 0) >= 50_000_000)
         elif args.command == "ctl":

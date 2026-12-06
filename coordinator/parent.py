@@ -5,8 +5,9 @@ import time
 from .accounts import AccountBroker, account_pick, signed_in
 from .codex_accounts import CodexBroker
 from .codex_session import CodexCoordinatorSession, codex_binary, codex_transcript_receipts, transcript_path
+from .failures import internal_detail
 from .host import HostClient
-from . import opencode_runtime
+from . import opencode_runtime, problems
 from .parent_state import (effective_agent, failed_start, missing_cli, provider_out, providers, recover_lost_turns,
                            settle, topic_enabled)
 from .session import AccountsUnavailable, CoordinatorSession
@@ -105,6 +106,11 @@ async def retry_paused(store, pause_key):
     elif provider == 'opencode':
         from . import opencode_accounts, opencode_subscription
         alias = opencode_accounts.active(store)
+        account = opencode_accounts.accounts(store).get(alias) or {}
+        if not opencode_subscription.is_subscription(account) and opencode_subscription.credit_held(
+                opencode_subscription.account_block(store, alias)):
+            await opencode_subscription.probe_credit_due(store, aliases=[alias])
+            return
         with store.db:
             blocks = store.get('opencode_account_blocks', {}) or {}
             block = blocks.get(alias) or {}
@@ -113,8 +119,7 @@ async def retry_paused(store, pause_key):
             elif block:
                 blocks[alias] = dict(block, until=time.time(), account_until=time.time())
             store.put('opencode_account_blocks', blocks)
-        if (opencode_subscription.is_subscription(opencode_accounts.accounts(store).get(alias) or {})
-                and not opencode_subscription.available(store, alias)):
+        if opencode_subscription.is_subscription(account) and not opencode_subscription.available(store, alias):
             await opencode_subscription.refresh_accounts(store, aliases=[alias])
     else:
         if provider in ('claude', 'both'):
@@ -288,6 +293,8 @@ async def start(store, runner, cwd, model, instructions, **kwargs):
         target = next((item for item in found if item[1] is not None), None)
         if target is None and provider == order[0]:
             raise
+        problems.record(store, 'parent', 'start-failed', 'provider=%s alias=%s fallback=%s %s' % (
+            provider, alias, target[0] if target else 'none', internal_detail(error)), topic=kwargs.get('topic'))
         with store.db:
             for suffix, value in original.items():
                 store.put(key + suffix, value)

@@ -2,8 +2,8 @@
 
 Antigravity is optional and off by default. Torii runs Google's official `agy` CLI as
 `agy acp --dangerously-skip-permissions`, on Linux and on macOS. Workers run
-like Claude and Codex workers: no sandbox by default, declared job secrets
-arrive as environment variables, and `gh` uses the owner's login.
+like Claude and Codex workers. Declared job secrets arrive as environment
+variables, and `gh` uses the owner's login.
 
 ## Install agy
 
@@ -39,12 +39,20 @@ profile keeps its own login. A Keychain write with no default Keychain can
 open a macOS "Keychain Not Found" dialog; watch for it at the first Mac
 sign-in. `gh` still finds the owner's Keychain login.
 
-## Sandbox
+## Secret-read guard
 
-`antigravity.sandbox enabled=true` puts new workers inside a Linux bubblewrap
-write boundary that hides Torii's secrets. It needs Linux and `bwrap`. macOS
-refuses the setting, and refuses to start workers while an old state still
-has it on.
+Each worker launch puts the worker secret-read guard, the
+`PreToolUse` hook that Claude and Codex workers get, under the
+`torii-secret-guard` key of `<account home>/.gemini/config/hooks.json`. Other
+hooks in that file stay, and an `"enabled": false` on that key is removed. The
+guard stays in the file after the worker ends, so the owner's own `agy`
+sessions on that account also refuse reads of secret files.
+
+agy merges hooks by name, so another hook file can turn the guard off. Torii
+refuses to start the worker when a `hooks.json` names `torii-secret-guard` in
+the account's `.gemini/config/` or in an `.agents/`, `.agent/`, `_agents/` or
+`_agent/` folder between the workspace and its repository root, plugins
+included. Remove that entry, then start the worker again.
 
 ## Process ownership
 

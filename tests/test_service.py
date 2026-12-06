@@ -1,6 +1,7 @@
 import asyncio
 from argparse import Namespace
 from contextlib import redirect_stdout
+from datetime import datetime
 from io import BytesIO, StringIO
 import json
 import os
@@ -17,18 +18,18 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
-from coordinator import close_saves, extension, parent_state, workspaces
+from coordinator import extension, parent_state, workspaces
 from coordinator.control_api import BRIEF_LIMIT
 from coordinator.media import attachment_instructions
 from coordinator.native_protocol import NativeProtocol, RunControl, steer_wire
 from coordinator.providers import RunResult
-from coordinator.reactions import deliver_reaction
+from coordinator.reactions import deliver_reaction, handed_off
 from coordinator.service import RESTART_GUARD_SECONDS, Service, _Restart, _TaskFailed, boot_time
 from coordinator.session import message_tag, message_uuid
 from coordinator.store import Store
 from coordinator.telegram import TelegramError
 from coordinator.workers import reconcile_steers, steer_outcome
-from tests.support import plain, restart_work_rows, settle, stop_test_hosts
+from tests.support import plain, restart_work_rows, restored_backup, settle, stop_test_hosts
 
 
 TOPIC = '-10042:4'
@@ -209,13 +210,12 @@ class ServiceTestsSupport:
         self.service = Service(self.store, self.telegram, self.runner, self.root, session_factory=factory)
 
     async def asyncTearDown(self):
-        for session in self.sessions:
-            await session.stop()
-        for task in self.service.feed_tasks.values():
-            task.cancel()
-        if self.service.feed_tasks:
-            await asyncio.gather(*self.service.feed_tasks.values(), return_exceptions=True)
-        self.store.close()
+        try:
+            for session in self.sessions:
+                await session.stop()
+        finally:
+            await self.service.shutdown([])
+            self.store.close()
 
     def lose_next_resume(self, topic):
         factory = self.service.session_factory
@@ -364,10 +364,8 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
 
     async def test_nonessential_loop_pauses_once_and_message_delivery_and_workers_continue(self):
         names = {'command_menu': 'command menu', 'reactions': 'reactions', 'signins': 'account sign-in',
-                 'tldr': 'summaries', 'worktree_cleanup': 'worktree cleanup', 'close_save': 'close-save clear',
+                 'tldr': 'summaries', 'worktree_cleanup': 'worktree cleanup',
                  'host_logs': 'host log cleanup', 'session_cleanup': 'native session cleanup', 'waits': 'wait triggers'}
-        if self.store.code_requests is not None:
-            names.update(self.store.code_requests.loop_names())
         self.enable_claude_account()
         factory = self.service.session_factory
         for name in names:
@@ -634,7 +632,8 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
             (True, 'one', {}, 'rate_limited',
              "the host of OpenCode account one is rate limited. I'll try again at %s." % when),
             (True, 'one', {}, 'out_of_credit',
-             "OpenCode account one is out of credit at its host. Add credit there. I'll check again every five minutes."),
+             'OpenCode account one is out of credit at its host. Add credit there. '
+             'Send a message in the paused chat to check sooner.'),
             (True, 'one', {}, 'auth',
              "the key of OpenCode account one failed. Fix the key file. I'll check again every five minutes.")]
         for enabled, alias, account, reason, text in cases:
@@ -643,7 +642,8 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
                 self.store.put('opencode_enabled', enabled)
                 self.store.put('opencode_active_account', alias)
                 self.store.put('opencode_accounts', {'one': account})
-                self.store.put('opencode_account_blocks', {'one': {'reason': reason, 'until': reset}})
+                self.store.put('opencode_account_blocks', {'one': {
+                    'reason': reason, 'until': reset, 'reset_known': reason != 'out_of_credit'}})
                 self.service.pause_parent(topic, AccountsUnavailable(reset, provider='opencode', alias=alias))
                 notice = self.store.get(key + '_notice')
                 self.assertEqual(notice['text'], 'This chat is paused: ' + text +
@@ -834,22 +834,24 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get(updates.KEY)['health']['commit'], 'b' * 40)
         self.assertEqual(self.store.get(updates.KEY)['health']['process'], 'new process')
 
-    async def test_usage_provider_switch_keeps_continuity_and_sends_one_topic_line(self):
+    async def test_usage_provider_switch_keeps_continuity_without_a_topic_notice(self):
         saved = str(uuid.uuid4())
         self.store.put('coordinator_session', saved)
         session = FakeSession(str(uuid.uuid4()))
         session.switched = True
-        session.switch = {'from': 'claude', 'to': 'codex', 'reason': 'Claude is out of usage'}
+        session.switch = {'from': 'opencode', 'to': 'codex', 'reason': 'OpenCode is out of usage'}
+        self.store.put('coordinator_switch', session.switch)
         self.service.session_factory = AsyncMock(return_value=session)
         await self.service.start_session(TOPIC)
         notes = [row['text'] for row in self.store.messages_pending() if row['kind'] == 'restarted']
         self.assertEqual(len(notes), 1)
-        self.assertIn('This chat moved from Claude to ChatGPT', notes[0])
+        self.assertIn('This chat moved from OpenCode to ChatGPT', notes[0])
         self.assertIn('Channel continuity:', notes[0])
         self.assertNotIn('The service restarted.', notes[0])
         await self.service.start_session(TOPIC)
+        self.assertIsNone(self.store.get('coordinator_switch'))
         self.assertEqual([row[0] for row in self.store.db.execute('SELECT text FROM outbox WHERE topic=?', (TOPIC,))],
-                         ['Claude is out of usage; this chat runs on ChatGPT until Claude can run again.'])
+                         [])
 
     def continuity_jobs(self):
         other = '-10042:5'
@@ -943,7 +945,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
             self.store.message_delivered(row['id'], 'received')
         with self.store.db:
             self.store.db.execute('UPDATE messages SET created=100 WHERE id=?', (owner['id'],))
-            reply = self.store.enqueue_report(TOPIC, 'Unquoted answer')
+            reply = self.store.enqueue_report(TOPIC, 'Unquoted answer', sender=TOPIC)
             self.store.db.execute('UPDATE outbox SET created=101 WHERE id=?', (reply,))
         self.store.delivered(reply, 502)
         notice, _ = await self.continuity_notice('fallback')
@@ -953,6 +955,79 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_kind['owner']['reply_status'], 'confirmed')
         self.assertNotIn('reply_status', by_kind['event'])
         self.assertNotIn('reply_status', by_kind['worker_result'])
+
+    def interrupted_owner(self, telegram_message, tools):
+        row = self.store.message_save(TOPIC, 'owner', 'Question %d' % telegram_message, telegram_message=telegram_message)
+        with self.store.db:
+            handed_off(self.store, row['id'])
+            self.store.db.execute("UPDATE messages SET delivered='uncertain',receipt='service_restarted',turn_tools=? "
+                                  "WHERE id=?", (tools, row['id']))
+        return row['id']
+
+    def delivery(self, message):
+        return self.store.db.execute('SELECT delivered FROM messages WHERE id=?', (message,)).fetchone()[0]
+
+    async def moved(self, source, target, reason):
+        previous = self.service.sessions.get(TOPIC)
+        if previous:
+            previous.closed = True
+        session = FakeSession('moved-session')
+        session.switched = True
+        session.switch = {'from': source, 'to': target, 'reason': reason}
+        self.service.session_factory = AsyncMock(return_value=session)
+        await self.service.start_session(TOPIC)
+        return [row for row in self.store.messages_pending() if row['topic'] == TOPIC]
+
+    async def test_switch_flags_and_never_reruns_an_owner_message_whose_turn_counted_no_tool(self):
+        message = self.interrupted_owner(701, 0)
+        pending = await self.moved('antigravity', 'claude', 'the owner selected Claude')
+        self.assertEqual([row['kind'] for row in pending], ['restarted'])
+        self.assertEqual(self.delivery(message), 'uncertain')
+        self.assertTrue(pending[0]['text'].startswith(
+            'This chat moved from Antigravity to Claude because the owner selected Claude. '
+            'Your earlier conversation is not in this context.\n\nOwner message %d has no reply: "Question 701". '
+            'The previous agent stopped during that turn and may have acted. Inspect actual state first' % message))
+        self.assertIn('telegram.send reply_to=%d' % message, pending[0]['text'])
+        self.assertEqual(self.store.get('restart_notice:' + TOPIC)['rows'], [[message, self.store.db.execute(
+            'SELECT updated FROM messages WHERE id=?', (message,)).fetchone()[0]]])
+
+    async def test_fallback_flags_an_unanswered_owner_message_after_a_torii_notice(self):
+        message = self.interrupted_owner(702, 0)
+        self.store.delivered(self.store.enqueue_report(TOPIC, 'Torii notice'), 703)
+        notice, _ = await self.continuity_notice('fallback')
+        self.assertEqual(self.delivery(message), 'uncertain')
+        self.assertTrue(notice['text'].startswith('Owner message %d has no reply' % message))
+
+    async def test_switch_flags_an_interrupted_owner_message_and_its_notice_is_no_reply(self):
+        message = self.interrupted_owner(704, 2)
+        notice, = await self.moved('antigravity', 'claude', 'the Antigravity agent did not start')
+        self.assertTrue(notice['text'].startswith(
+            'This chat moved from Antigravity to Claude because the Antigravity agent did not start. '
+            'Your earlier conversation is not in this context.\n\nOwner message %d has no reply: "Question 704". '
+            'The previous agent stopped during that turn and may have acted. Inspect actual state first' % message))
+        self.assertIn('telegram.send reply_to=%d, because closing text on this turn is not sent to Telegram.' % message,
+                      notice['text'])
+        self.assertEqual(self.delivery(message), 'uncertain')
+        note = self.store.db.execute("SELECT id,sender FROM outbox WHERE topic=? AND text LIKE 'The Antigravity agent "
+                                     "did not start%'", (TOPIC,)).fetchone()
+        self.assertIsNone(note['sender'])
+        self.store.delivered(note['id'], 705)
+        self.store.message_delivered(notice['id'], 'written')
+        self.store.messages_confirm([notice['id']], 'transcript')
+        self.assertEqual(self.delivery(message), 'received')
+        back, = await self.moved('claude', 'antigravity', 'Antigravity can take work again')
+        self.assertNotIn('has no reply', back['text'])
+        rows = json.loads(back['text'].split('. Recent messages: ', 1)[1])
+        self.assertEqual([row['reply_status'] for row in rows if row['kind'] == 'owner'], ['reply not linked'])
+
+    async def test_fallback_leaves_an_answered_interrupted_owner_message(self):
+        message = self.interrupted_owner(706, 0)
+        self.store.delivered(self.store.enqueue_report(TOPIC, 'Answer', reply_to=706), 707)
+        notice, _ = await self.continuity_notice('fallback')
+        self.assertEqual(self.delivery(message), 'uncertain')
+        self.assertNotIn('has no reply', notice['text'])
+        rows = json.loads(notice['text'].split('. Recent messages: ', 1)[1])
+        self.assertEqual([row['reply_status'] for row in rows if row['kind'] == 'owner'], ['confirmed'])
 
     async def test_parent_jobs_summary_bounds_both_continuity_notices(self):
         jobs, finished, running = self.continuity_jobs()
@@ -1539,7 +1614,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         await self.service.feed_once()
         await asyncio.gather(*self.service.feed_tasks.values())
         self.assertNotIn('Current usage policy:', launched[0])
-        self.assertIn('Registered channels:', launched[0])
+        self.assertIn('Registered channels (topics.list shows folders):', launched[0])
         self.assertEqual(plain(self.sessions[0].sent[0][1]), tag(1) + 'first')
         from coordinator.policy import personal_path
         personal_path(self.store).write_text('- Use one worker.\n## Coordinators\n- Reply first.\n')
@@ -2283,6 +2358,107 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('not shown', prompt)
         self.assertNotIn(stale['text'], prompt)
 
+    def test_restart_notice_budgets_uncertain_rows_before_jobs(self):
+        job = self.store.task_create(TOPIC, 'Open job')
+        backlog = [self.store.message_save(TOPIC, 'owner', 'x' * 115) for _ in range(4)]
+        with self.store.db:
+            self.store.db.execute("UPDATE messages SET delivered='uncertain'")
+        with patch.object(parent_state, 'RESTART_NOTICE_CHARS', 500):
+            self.service.queue_restart_notice(TOPIC)
+
+        notice = next(row for row in self.store.messages_pending() if row['kind'] == 'restarted')
+        self.assertLessEqual(len(notice['text']), 500)
+        self.assertNotIn('Job %d' % job['id'], notice['text'])
+        lines = notice['text'].splitlines()
+        shown = [int(line.split()[2]) for line in lines if line.startswith('Uncertain message ')]
+        self.assertEqual(shown, [row['id'] for row in reversed(backlog[2:])])
+        self.assertIn('2 uncertain messages not shown.', lines)
+        self.assertEqual(self.store.get('restart_notice:' + TOPIC),
+                         {'id': notice['id'], 'rows': [[row['id'], row['updated']] for row in backlog]})
+
+    async def test_restart_notice_settles_its_backlog_once_and_leaves_native_replay_alone(self):
+        backlog = [self.store.message_save(TOPIC, 'owner', 'old request %d' % i)['id']
+                   for i in range(parent_state.RESTART_MESSAGES + 2)]
+        replay = self.store.message_save(TOPIC, 'owner', 'live request')['id']
+        turn = self.store.message_save(TOPIC, 'owner', 'active turn')['id']
+        secret = self.store.message_save(TOPIC, 'secret_filled', 'secret ready')['id']
+        with self.store.db:
+            self.store.db.execute("UPDATE messages SET delivered='uncertain'")
+            self.store.put('coordinator_session', str(uuid.uuid4()))
+
+        factory = self.service.session_factory
+
+        async def reattach(*args, **kwargs):
+            session = await factory(*args, **kwargs)
+            session._unreplayed = {replay}
+            session._turn_rows = {turn}
+            return session
+
+        self.service.session_factory = reattach
+        await self.service.start_session()
+        await self.drain_feed()
+        notice = self.sessions[-1].sent[0][1]
+        self.assertIn('2 uncertain messages not shown.', notice)
+        self.assertNotIn('live request', notice)
+        self.assertNotIn('active turn', notice)
+        self.assertNotIn('secret ready', notice)
+        self.assertIn('secret ready', self.sessions[-1].sent[1][1])
+        settled = {row['id'] for row in self.store.db.execute(
+            "SELECT id FROM messages WHERE delivered='received' AND receipt='restart_notice'")}
+        self.assertEqual(settled, set(backlog))
+        pending_recovery = {row['id'] for row in self.store.db.execute(
+            "SELECT id FROM messages WHERE delivered='uncertain' AND kind='owner'")}
+        self.assertEqual(pending_recovery, {replay, turn})
+
+        await self.sessions[-1].stop()
+        self.store.messages_uncertain()
+        self.service = Service(self.store, self.telegram, self.runner, self.root, session_factory=reattach)
+        await self.service.start_session()
+        await self.drain_feed()
+        self.assertNotIn('Uncertain message', self.sessions[-1].sent[0][1])
+
+    async def test_restart_notice_settles_after_its_transcript_receipt(self):
+        old = self.store.message_save(TOPIC, 'owner', 'old request')['id']
+        retried = self.store.message_save(TOPIC, 'owner', 'retried request')['id']
+        failed = self.store.message_save(TOPIC, 'owner', 'failed request')['id']
+        with self.store.db:
+            self.store.db.execute("UPDATE messages SET delivered='uncertain'")
+            self.store.db.execute("UPDATE messages SET receipt='prepare_failed' WHERE id=?", (failed,))
+            self.store.put('coordinator_session', str(uuid.uuid4()))
+        session = await self.service.start_session()
+        notice = self.service.restart_messages[TOPIC]
+        with patch.object(session, 'send', return_value='uncertain'):
+            await self.drain_feed()
+        self.assertEqual(self.store.db.execute(
+            'SELECT delivered FROM messages WHERE id=?', (old,)).fetchone()[0], 'uncertain')
+        self.store.requeue_messages([retried])
+        self.store.message_sending(retried)
+        self.store.message_delivered(retried, 'uncertain')
+        await session.stop()
+
+        transcript = self.root / 'transcript.jsonl'
+        transcript.write_text(json.dumps({'type': 'user', 'uuid': message_uuid(notice)}) + '\n')
+        factory = self.service.session_factory
+
+        async def reattach(*args, **kwargs):
+            session = await factory(*args, **kwargs)
+            session.transcript_path = str(transcript)
+            return session
+
+        self.service = Service(self.store, self.telegram, self.runner, self.root, session_factory=reattach)
+        await self.service.start_session()
+        await self.drain_feed()
+        self.assertNotIn('old request', self.sessions[-1].sent[0][1])
+        self.assertNotIn('failed request', self.sessions[-1].sent[0][1])
+        self.assertIn('retried request', self.sessions[-1].sent[0][1])
+        self.assertEqual(tuple(self.store.db.execute(
+            'SELECT delivered,receipt FROM messages WHERE id=?', (old,)).fetchone()),
+            ('received', 'restart_notice'))
+        self.store.requeue_messages([failed])
+        self.assertEqual(tuple(self.store.db.execute(
+            'SELECT delivered,receipt FROM messages WHERE id=?', (failed,)).fetchone()),
+            ('received', 'prepare_failed'))
+
     async def test_closed_session_resumes_same_id_and_sends_restart_first(self):
         await self.service.start_session()
         saved = self.sessions[0].session_id
@@ -2628,10 +2804,10 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         await self.service.start_session(other)
         await self.service.start_session(TOPIC)
         self.assertEqual(captured[other][0], captured[TOPIC][0])
-        self.assertIn('"name":"Ideas"', captured[other][1])
-        self.assertNotIn('"name":"Torii"', captured[other][1])
-        self.assertIn('"name":"Ideas"', captured[TOPIC][1])
-        self.assertIn('"name":"Torii"', captured[TOPIC][1])
+        self.assertIn('\n- -10042:5 Ideas\n', captured[other][1])
+        self.assertNotIn('\n- -10042:4 Torii\n', captured[other][1])
+        self.assertIn('\n- -10042:5 Ideas\n', captured[TOPIC][1])
+        self.assertIn('\n- -10042:4 Torii\n', captured[TOPIC][1])
         self.assertNotIn('Ideas task', captured[other][1] + captured[TOPIC][1])
         self.assertNotIn('Home task', captured[other][1] + captured[TOPIC][1])
 
@@ -2651,7 +2827,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         await self.service.start_session(other)
         self.assertTrue(captured[other].startswith('# Torii\n'))
         self.assertNotIn('across all registered', captured[other])
-        self.assertIn('\nRegistered channels: [{"id":"-10042:5"', captured[other])
+        self.assertIn('\nRegistered channels (topics.list shows folders):\n- -10042:5 Ideas\nConnected agents: ', captured[other])
 
     async def test_startup_doubts_written_messages_that_no_replay_or_transcript_confirmed(self):
         rows = [self.store.message_save(TOPIC, 'owner', text)['id'] for text in ('written', 'replayed', 'found', 'sent')]
@@ -2693,7 +2869,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         def restarting():
             self.assertFalse(self.store.outbox_has_pending())
             self.assertEqual(len(list((self.store.directory / 'backups').glob(
-                'state-before-restart-*.sqlite'))), 1)
+                'state-before-restart-*'))), 1)
 
         self.service.on_restart = Mock(side_effect=restarting)
         with self.store.db:
@@ -2711,10 +2887,10 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.service.on_restart.assert_called_once_with()
         self.assertIsNone(self.store.get('restart_requested_v2'))
         self.assertEqual(len(self.telegram.sent), 1)
-        backups = list((self.store.directory / 'backups').glob('state-before-restart-*.sqlite'))
+        backups = list((self.store.directory / 'backups').glob('state-before-restart-*'))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
-        with sqlite3.connect(str(backups[0])) as copy:
+        with sqlite3.connect(str(restored_backup(backups[0], self.store.directory))) as copy:
             self.assertEqual(copy.execute('SELECT COUNT(*) FROM outbox WHERE delivered=1').fetchone()[0], 1)
             settings = {key: json.loads(value) for key, value in copy.execute(
                 "SELECT key,value FROM settings WHERE key IN ('restart_requested_v2','last_restart_v2')")}
@@ -2734,7 +2910,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
 
     async def test_update_restart_records_ownership_and_shutdown_grace(self):
         from coordinator import updates
-        from coordinator.__main__ import RESTART_DEADLINE_SECONDS
+        from coordinator.service import RESTART_DEADLINE_SECONDS
         from coordinator.service import SHUTDOWN_SECONDS
         self.store.put(updates.KEY, dict(id='update', phase='restart', old_pid=os.getpid(),
                                        old_process='service'))
@@ -2779,7 +2955,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
             self.store.put('restart_requested_v2', {'reason': 'upgrade'})
         with self.assertRaises(_Restart):
             await self.service.restart_once()
-        names = sorted(path.name for path in folder.glob('state-before-restart-*.sqlite'))
+        names = sorted(path.name for path in folder.glob('state-before-restart-*'))
         self.assertEqual(len(names), 5)
         self.assertNotIn('state-before-restart-0.sqlite', names)
         self.assertNotIn('state-before-restart-1.sqlite', names)
@@ -2808,13 +2984,13 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
 
     async def test_network_poll_problems_are_limited_to_one_per_ten_minutes(self):
         now = [1700000000]
-        gaps = iter((599, 1, 0))
+        gaps = iter((0, 0, 599, 1, 0))
 
         async def sleep(seconds):
             now[0] += next(gaps)
 
         self.telegram.updates = AsyncMock(side_effect=[
-            TelegramError('network-or-invalid-response')] * 3 + [asyncio.CancelledError()])
+            TelegramError('network-or-invalid-response')] * 5 + [asyncio.CancelledError()])
         with patch('coordinator.problems.time.time', side_effect=lambda: now[0]), \
                 patch('coordinator.service.asyncio.sleep', side_effect=sleep), \
                 self.assertLogs('coordinator.problems', 'WARNING'):
@@ -2822,32 +2998,35 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
                 await self.service.poll()
         rows = self.problems()
         self.assertEqual([row['code'] for row in rows], ['poll-network-or-invalid-response'] * 2)
-        self.assertIn('repeated=1', rows[-1]['detail'])
+        self.assertEqual([row['detail'] for row in rows],
+                         ['retry_after=None failures=3', 'repeated=1 retry_after=None failures=5'])
 
-    async def test_daily_sweep_prunes_problems_even_with_stray_reports_off(self):
-        from coordinator.stray_report import next_night
-        now = [1700000000]
+    async def test_nightly_maintenance_prunes_problems_and_memory(self):
+        now = [datetime(2023, 11, 14, 22).timestamp()]
+        night = datetime(2023, 11, 15, 3).timestamp()
         with self.store.db:
             self.store.db.executemany('INSERT INTO problems(created,area,code) VALUES (?,?,?)',
                 [(now[0] - 31 * 86400, 'service', 'old'), (now[0], 'service', 'recent')])
         delays = []
 
-        async def pause(event, delay):
+        async def sleep(delay):
             delays.append(delay)
             if len(delays) == 1:
                 self.assertEqual(nightly.call_count, 0)
+                self.assertEqual([row['code'] for row in self.problems()], ['recent'])
                 with self.store.db:
                     self.store.db.execute('INSERT INTO problems(created,area,code) VALUES (?,?,?)',
                                           (now[0] - 31 * 86400, 'service', 'next-day'))
-                now[0] = next_night(now[0])
+                now[0] += delay
+                self.assertEqual(now[0], night)
                 return
             raise asyncio.CancelledError
 
         with patch('coordinator.service.time.time', side_effect=lambda: now[0]), \
                 patch('coordinator.memory.nightly') as nightly, \
-                patch('coordinator.service.pause', side_effect=pause):
+                patch('coordinator.service.asyncio.sleep', side_effect=sleep):
             with self.assertRaises(asyncio.CancelledError):
-                await self.service.stray_report_loop()
+                await dict(self.service.supervised())['nightly_maintenance']()
         self.assertEqual(nightly.call_count, 1)
         self.assertEqual([row['code'] for row in self.problems()], ['recent'])
         self.assertTrue(all(delay is not None and 0 < delay <= 86400 for delay in delays))
@@ -2887,22 +3066,17 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
             await self.run_until([self.service.reactions], lambda: len(self.reacted()) == 3)
         self.assertEqual(self.reacted(), [1, 2, 3])
 
-    async def test_a_reaction_timeout_is_its_own_problem(self):
+    async def test_a_reaction_timeout_that_recovers_is_not_a_problem(self):
         self.store.accept(owner_update(5, 'hello'))
         self.store.task_create(TOPIC, 'Job', origin=1)
-        failures = [TelegramError('network-or-invalid-response', reason='timeout'),
-                    TelegramError('network-or-invalid-response')]
-
-        async def call(method, **params):
-            raise failures.pop(0)
-        self.telegram.call = call
-        with self.assertLogs('coordinator.problems', 'WARNING'):
+        with patch.object(self.telegram, 'call',
+                          side_effect=TelegramError('network-or-invalid-response', reason='timeout')):
             await deliver_reaction(self.store, self.telegram)
-            with self.store.db:
-                self.store.db.execute('UPDATE messages SET reaction_retry=0')
-            await deliver_reaction(self.store, self.telegram)
-        self.assertEqual([(row['code'], row['detail']) for row in self.problems()], [
-            ('reaction-timeout', 'telegram=network-or-invalid-response disabled=False attempts=1')])
+        with self.store.db:
+            self.store.db.execute('UPDATE messages SET reaction_retry=0')
+        await deliver_reaction(self.store, self.telegram)
+        self.assertEqual(self.reacted(), [5])
+        self.assertEqual(self.problems(), [])
 
     async def test_owner_reaction_wakes_parent_as_an_owner_reply(self):
         with self.store.db:
@@ -2989,6 +3163,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
             await self.run_until([self.service.poll], lambda: self.store.db.execute(
                 'SELECT COUNT(*) FROM messages').fetchone()[0] == 1)
         self.assertIn('poll retry code=network-or-invalid-response', '\n'.join(logs.output))
+        self.assertEqual(self.problems(), [])
 
     async def test_owner_message_logs_its_age_and_steer_timing_without_an_instant_reaction(self):
         update = owner_update(5, 'hello')
@@ -3194,28 +3369,18 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertIn('Worker cannot receive input.', self.sessions[0].sent[-1][1])
         self.assertIn('not delivered', self.sessions[0].sent[-1][1])
 
-    async def test_finished_worker_steer_waits_for_idle_trim(self):
-        import fcntl
-        from coordinator import idle_trim
-
+    async def test_finished_worker_steer_waits_for_cleanup_of_its_job(self):
         worker = self.worker()
         self.store.worker_complete(worker, {'success': True, 'session_id': str(uuid.uuid4())})
         task = self.service.workers.get(worker)['task']
         request = self.store.service_request('workers.steer', {'worker': worker, 'prompt': 'continue'})
-        fd = idle_trim.lock_file(self.store.directory, task)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with self.store.db:
-                self.store.db.execute('INSERT INTO idle_trims(task,idle_since,active,trimmed) VALUES (?,0,1,1)', (task,))
+        with workspaces.job_lock(self.store.directory, task, RuntimeError('cleanup fixture')):
             with patch('coordinator.service.can_resume_finished', return_value=True):
                 await self.service.controls_once()
             self.assertEqual(self.service.workers.get(worker)['status'], 'done')
-        finally:
-            os.close(fd)
         with patch('coordinator.service.can_resume_finished', return_value=True):
             await self.service.controls_once()
         self.assertEqual(self.request(request), ('done', {'receipt': 'resumed'}))
-        self.assertTrue(self.store.db.execute('SELECT 1 FROM idle_trim_workers WHERE worker=?', (worker,)).fetchone())
 
     async def test_queued_steer_over_brief_limit_keeps_the_newest_text(self):
         from coordinator.workers import STEER_ELISION
@@ -3443,7 +3608,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
                 worker = self.worker(provider=provider, goal=goal)
                 with self.assertLogs('coordinator.problems', 'WARNING'):
                     await self.service.workers_once()
-                    await asyncio.wait_for(asyncio.gather(*self.service.worker_tasks.values()), 2)
+                    await settle(asyncio.gather(*self.service.worker_tasks.values()))
                 finished = self.service.workers.get(worker)
                 session_id = finished['session']
                 self.assertTrue(session_id)
@@ -3464,7 +3629,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.db.execute(
                     'SELECT COUNT(*) FROM workers WHERE task=?', (finished['task'],)).fetchone()[0], 1)
                 await self.service.workers_once()
-                await asyncio.wait_for(asyncio.gather(*self.service.worker_tasks.values()), 2)
+                await settle(asyncio.gather(*self.service.worker_tasks.values()))
                 self.assertEqual([call[:5] for call in calls], [
                     (provider, 'do the task', None if provider == 'codex' else session_id, True, 'worker-%d' % worker),
                     (provider, 'Finish the checks.', session_id, False, 'worker-%d-resume-%d' % (worker, request))])
@@ -3472,7 +3637,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
                     if provider == 'codex':
                         self.assertEqual(call[5:8], (goal, goal, None))
                     else:
-                        self.assertEqual(call[5:8], (None, None, '/goal ' + goal))
+                        self.assertEqual(call[5:8], (None, goal, '/goal ' + goal))
                 self.assertEqual(calls[1][8], str(transcript) if provider == 'claude' else None)
                 final = self.service.workers.get(worker)
                 self.assertEqual((final['status'], final['session'], final['fresh']), ('done', session_id, 0))
@@ -3813,6 +3978,14 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
                                                    "AND kind='worker_result'", (worker,)).fetchone()[0], 1)
         self.assertEqual(self.store.db.execute('SELECT attempts FROM outbox WHERE id=?', (outbox_id,)).fetchone()[0], 2)
 
+    async def test_removed_job_operation_does_not_block_later_worker_requests(self):
+        removed = self.store.service_request('removed.operation', {'task': 1})
+        worker = self.worker()
+        stop = self.store.service_request('workers.stop', {'worker': worker})
+        await self.service.controls_once()
+        states = dict(self.store.db.execute('SELECT id,state FROM service_requests WHERE id IN (?,?)', (removed, stop)))
+        self.assertEqual(states, {removed: 'refused', stop: 'done'})
+
     async def test_queued_stop_publishes_result_and_running_goal_receipt(self):
         queued = self.worker()
         stop = self.store.service_request('workers.stop', {'worker': queued})
@@ -3867,19 +4040,25 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.problems(), [{'area': 'coordinator', 'code': 'steer-uncertain', 'detail': None,
                                             'topic': TOPIC, 'task': None, 'worker': None, 'message': message}])
 
-    async def test_each_failed_delivery_attempt_is_a_problem(self):
+    async def test_delivery_records_failures_from_the_third_attempt(self):
         with self.store.db:
             outbox = self.store.enqueue_report(TOPIC, 'reply text')
-        async def failed(row):
-            raise TelegramError(429, retry_after=1)
-        self.telegram.send = failed
-        with self.assertLogs('coordinator.problems', 'WARNING'):
-            await self.service.deliver_once()
+        with patch.object(self.telegram, 'send', side_effect=TelegramError(429, retry_after=1)), \
+                self.assertLogs('coordinator.service', 'INFO') as logs:
+            for attempt in range(1, 4):
+                self.assertTrue(await self.service.deliver_once())
+                if attempt < 3:
+                    self.assertEqual(self.problems(), [])
+                with self.store.db:
+                    self.store.db.execute('UPDATE outbox SET next_attempt=0 WHERE id=?', (outbox,))
+        self.assertEqual(len(logs.output), 3)
         self.assertEqual(self.problems(), [{'area': 'outbox', 'code': 'send-failed',
-            'detail': 'outbox=%d kind=report telegram=429 reason=None retry_after=1 attempts=1' % outbox,
+            'detail': 'outbox=%d kind=report telegram=429 reason=None retry_after=1 attempts=3' % outbox,
             'topic': TOPIC, 'task': None, 'worker': None, 'message': None}])
+        self.assertTrue(await self.service.deliver_once())
+        self.assertTrue(self.store.db.execute('SELECT delivered FROM outbox WHERE id=?', (outbox,)).fetchone()[0])
 
-    async def test_repeated_poll_failures_save_one_row_per_minute(self):
+    async def test_third_poll_failure_saves_one_row(self):
         replies = [TelegramError(502, retry_after=0.001)] * 3 + [[owner_update(5, 'hello')]]
 
         async def updates(offset):
@@ -3893,7 +4072,7 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
             await self.run_until([self.service.poll], lambda: self.store.db.execute(
                 'SELECT COUNT(*) FROM messages').fetchone()[0] == 1)
         self.assertEqual([(row['code'], row['detail']) for row in self.problems()],
-                         [('poll-502', 'retry_after=0.001 failures=1')])
+                         [('poll-502', 'retry_after=0.001 failures=3')])
         self.assertEqual(len(logs.output), 1)
 
     async def test_restart_request_saves_its_reason(self):
@@ -4650,7 +4829,7 @@ class DisabledNativeParentTests(ServiceTestsSupport, unittest.IsolatedAsyncioTes
         self.assertTrue(any(row['reply_to'] == 4002 for row in self.telegram.sent))
         owner_state = self.store.db.execute(
             'SELECT reaction_desired,turn_started,turn_eyes FROM messages WHERE id=?', (owner['id'],)).fetchone()
-        self.assertEqual(tuple(owner_state), ('👌', None, 0))
+        self.assertEqual(tuple(owner_state), (None, None, 0))
         self.assertEqual(len(self.store.messages_pending()), 11)
         self.assertTrue(await self.service.feed_once())
         await asyncio.gather(*set(self.service.feed_tasks.values()))
@@ -6212,19 +6391,19 @@ class CloseTopicsTests(CloseTopicsTestsSupport, unittest.IsolatedAsyncioTestCase
         self.assertTrue(self.project.is_dir())
         self.assertFalse(self.telegram.calls)
 
-    async def test_close_expires_proposed_followups(self):
+    async def test_close_keeps_open_items(self):
         from coordinator import control_api
         parent = self.store.task_create(self.closing_topic, 'Parent')
-        item = control_api.call(self.store, 'followup.propose', {'parent': parent['id'], 'title': 'Later', 'why': 'Y'}).data
+        result = control_api.call(self.store, 'tasks.update', {'task': parent['id'], 'status': 'done',
+                                      'delivered': 'Closed in test.', 'decisions': 'none', 'open': ['Later']})
+        self.assertTrue(result.ok, result.text)
+        item = self.store.db.execute("SELECT id FROM close_items WHERE task=? AND kind='open'", (parent['id'],)).fetchone()[0]
         message = self.store.message_save(TOPIC, 'owner', 'Close that chat and keep its folder.')['id']
         result = self.message_close('keep', message, 'cli')
         self.assertTrue(result.ok, result.text)
         settled = await self.finish_close(result.data['request'])
         self.assertEqual(settled['state'], 'done', settled['result'])
-        proposal = self.store.task_get(item['id'])
-        self.assertEqual(proposal['status'], 'expired')
-        self.assertIn('Expired because the chat closed.', proposal['notes'])
-        self.assertNotIn(item['id'], [row['id'] for row in control_api.call(self.store, 'followup.ready', {}).data])
+        self.assertEqual(self.store.db.execute('SELECT state FROM close_items WHERE id=?', (item,)).fetchone()[0], 'open')
 
     async def test_close_matches_origin_main_cli(self):
         await self.assert_close_matches_origin_main('cli')
@@ -6757,153 +6936,3 @@ class CloseTopicsTests(CloseTopicsTestsSupport, unittest.IsolatedAsyncioTestCase
         self.assertEqual((await self.finish_close(request_id))['state'], 'done')
         self.assertEqual(self.store.topic(self.closing_topic)['enabled'], 0)
         self.assertTrue(self.project.is_dir())
-
-
-class FeedStallTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
-    async def asyncTearDown(self):
-        await self.service.shutdown([])
-        await super().asyncTearDown()
-
-    async def idle_chat(self, files=0):
-        with self.store.db:
-            other = '-10042:5'
-            self.store.db.execute('''INSERT INTO topics(id,chat,thread,name,cwd,enabled)
-                VALUES (?,?,?,?,?,1)''', (other, -10042, 5, 'Ideas', str(self.root / 'ideas')))
-        self.store.message_save(other, 'owner', 'idea')
-        await self.drain_feed()
-        path = close_saves.scratch(self.store, topic=other)
-        (path / 'many-files').mkdir()
-        for index in range(files):
-            (path / 'many-files' / ('f%d' % index)).write_bytes(b'x')
-        return other, path
-
-    async def test_large_idle_chat_scratch_does_not_delay_another_chat(self):
-        other, path = await self.idle_chat(1)
-        message = self.store.message_save(TOPIC, 'owner', 'continue in another chat')
-        deleting, deleted, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        original = workspaces.delete_tree
-
-        async def delete(target, **options):
-            self.assertEqual(target, path)
-            deleting.set()
-            await release.wait()
-            await original(target, **options)
-            deleted.set()
-
-        with patch('coordinator.workspaces.delete_tree', delete):
-            try:
-                with patch('coordinator.service.PARENT_IDLE', 0):
-                    await settle(self.service.feed_once())
-                await settle(asyncio.gather(*self.service.feed_tasks.values()))
-                await settle(deleting.wait())
-                self.assertFalse(deleted.is_set(), 'another chat waited for scratch deletion')
-                self.assertEqual(self.store.db.execute('SELECT delivered FROM messages WHERE id=?',
-                                                       (message['id'],)).fetchone()[0], 'received')
-                self.assertIn(other, self.service.wound_down)
-            finally:
-                release.set()
-            await settle(deleted.wait())
-        self.assertFalse(path.exists())
-
-    async def test_one_scratch_clear_per_chat_until_it_finishes(self):
-        other, path = await self.idle_chat()
-        started = asyncio.Queue()
-        release = asyncio.Event()
-        calls = []
-
-        async def clear(store, topic):
-            calls.append(topic)
-            started.put_nowait(topic)
-            await release.wait()
-
-        with patch('coordinator.close_saves.clear_chat_scratch', clear):
-            with patch('coordinator.service.PARENT_IDLE', 0):
-                await self.service.feed_once()
-            self.assertEqual(await asyncio.wait_for(started.get(), 2), other)
-            self.store.message_save(other, 'owner', 'wake up while clearing')
-            self.store.message_save(TOPIC, 'owner', 'another chat')
-            await self.drain_feed()
-            with patch('coordinator.service.PARENT_IDLE', 0):
-                await self.service.feed_once()
-            self.assertEqual(await asyncio.wait_for(started.get(), 2), TOPIC)
-            self.assertEqual(calls.count(other), 1)
-            self.assertEqual(calls.count(TOPIC), 1)
-            release.set()
-            await asyncio.gather(*self.service.chat_scratch_tasks.values())
-            self.assertFalse(self.service.chat_scratch_tasks)
-            self.store.message_save(other, 'owner', 'wake up after clearing')
-            await self.drain_feed()
-            with patch('coordinator.service.PARENT_IDLE', 0):
-                await self.service.feed_once()
-            self.assertEqual(await asyncio.wait_for(started.get(), 2), other)
-            self.assertEqual(calls.count(other), 2)
-
-    async def test_chat_scratch_errors_are_logged_and_recorded_without_stopping_delivery(self):
-        other, path = await self.idle_chat()
-        for error in (OSError('fixture scratch delete failed'), RuntimeError('fixture unexpected delete failure')):
-            with self.subTest(error=type(error).__name__):
-                self.store.message_save(other, 'owner', 'wake up to retry cleanup')
-                await self.drain_feed()
-                message = self.store.message_save(TOPIC, 'owner', 'delivery despite cleanup failure')
-                with patch('coordinator.workspaces.delete_tree', side_effect=error), \
-                        self.assertLogs('coordinator.problems', 'WARNING') as logs:
-                    with patch('coordinator.service.PARENT_IDLE', 0):
-                        await self.service.feed_once()
-                    await asyncio.gather(*self.service.chat_scratch_tasks.values())
-                    await asyncio.gather(*self.service.feed_tasks.values())
-                failures = [row for row in self.problems() if row['topic'] == other]
-                self.assertEqual(failures[-1]['area'], 'workspaces')
-                self.assertEqual(failures[-1]['code'], 'chat-scratch-delete-failed')
-                self.assertIn(str(error), failures[-1]['detail'])
-                self.assertTrue(any('chat-scratch-delete-failed' in line for line in logs.output))
-                self.assertEqual(self.store.db.execute('SELECT delivered FROM messages WHERE id=?',
-                                                       (message['id'],)).fetchone()[0], 'received')
-                self.assertFalse(self.service.chat_scratch_tasks)
-                self.assertTrue(path.exists())
-
-    async def test_shutdown_cancels_and_joins_chat_scratch_clear(self):
-        other, path = await self.idle_chat()
-        started, cancelled = asyncio.Event(), asyncio.Event()
-
-        async def clear(store, topic):
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                cancelled.set()
-
-        with patch('coordinator.close_saves.clear_chat_scratch', clear):
-            with patch('coordinator.service.PARENT_IDLE', 0):
-                await self.service.feed_once()
-            await asyncio.wait_for(started.wait(), 2)
-            task = self.service.chat_scratch_tasks[other]
-            await self.service.shutdown([])
-        self.assertTrue(cancelled.is_set())
-        self.assertTrue(task.cancelled())
-        self.assertFalse(self.service.chat_scratch_tasks)
-        self.assertEqual(self.problems(), [])
-        self.assertTrue(path.exists())
-
-    async def test_idle_wind_down_does_not_stall_the_feed_while_space_loop_deletes(self):
-        other = '-10042:5'
-        with self.store.db:
-            self.store.db.execute('''INSERT INTO topics(id,chat,thread,name,cwd,enabled)
-                VALUES (?,?,?,?,?,1)''', (other, -10042, 5, 'Ideas', str(self.root / 'ideas')))
-        self.store.message_save(other, 'owner', 'idea')
-        await self.drain_feed()
-        self.assertTrue(close_saves.scratch(self.store, topic=other).is_dir())
-        held = asyncio.Event()
-
-        async def space_loop_deleting():
-            async with workspaces._repository_lock(self.store.directory, 'closed-copy-deletion'):
-                held.set()
-                await asyncio.sleep(3)
-
-        holder = asyncio.create_task(space_loop_deleting())
-        await held.wait()
-        started = time.monotonic()
-        with patch('coordinator.service.PARENT_IDLE', 0):
-            await self.service.feed_once()
-        elapsed = time.monotonic() - started
-        await holder
-        self.assertLess(elapsed, 1.0, 'feed_once (all chats) stalled %.1f s waiting for the deletion lock' % elapsed)

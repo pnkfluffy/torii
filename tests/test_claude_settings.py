@@ -22,5 +22,6 @@ class ClaudeSettingsTests(unittest.TestCase):
             self.addCleanup(store.close)
             for audience in ('coordinator', 'worker'):
                 fixed, _ = policy.instructions(store, 'coordinator', audience, create_scratch=False)
-                self.assertIn('Move everything else with `trash.move`. Never hard-delete it.' if available('trash_move')
+                self.assertIn('Inspect any other target. Then move it to the Trash with `trash.move`.' if available('trash_move')
                               else 'Never hard-delete. Move the target to the Trash', fixed)
+                self.assertNotIn('{trash}', fixed)

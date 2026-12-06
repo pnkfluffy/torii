@@ -24,7 +24,7 @@
     ],
     "verify_interpreter": "/other/python",
     "unchanged_sha256": {
-      "scripts/pin-release.py": "8aa4227c10f6d47c211a915a23dc887529b2a9dd00fa1b13f0f9b63845ddec0a",
+      "scripts/pin-release.py": "41960f4d3ea33f006bad0ec056e82c4e3df3766d0227d6b85d4cc651544cb54d",
       "coordinator/transcribe.py": "eb6942eeba97d84c3da47e651892589073c1a023e08e8391f3a96b0f0b2696a8",
       "coordinator/transcription-macos.lock": "e68e0e73683168207159e379d2ca8c563c32362073560551547a33ad135815e5",
       "coordinator/transcription-linux.lock": "65b025a17002f9653ab002e14a17f784d85beb297908fa15bd489523d650705b"

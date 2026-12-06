@@ -3,6 +3,7 @@
 import asyncio
 import ast
 import importlib.util
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,12 +15,18 @@ import time
 import unicodedata
 import uuid
 
+from . import cleanup, problems
 from .cli_identity import installation, PACKAGES
+from .control_ui import emit
 from .formatting import markdown_to_html
 from .extension import optional
+from .waits import update_landed
+from .workspaces import _repository_lock
 
 
 KEY = 'telegram_update_v1'
+CHECK = 'torii_update_check'
+CHECK_SECONDS = 6 * 60 * 60
 OFF = ('Updates from Telegram are off. Ask the coordinator to turn them on, '
        'or run python3 -m coordinator ctl call service.updates enabled=true on the host.')
 TERMINAL = ('updated', 'failed', 'rolled_back', 'cancelled', 'current')
@@ -53,20 +60,65 @@ def checkout(root, target):
     return old
 
 
+def semver(value):
+    match = re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+                         r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?'
+                         r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?', value)
+    if not match:
+        return None
+    major, minor, patch, pre = match.groups()
+    if pre and any(part.isdigit() and len(part) > 1 and part.startswith('0') for part in pre.split('.')):
+        return None
+    identifiers = tuple((0, int(part)) if part.isdigit() else (1, part) for part in (pre or '').split('.'))
+    return (int(major), int(minor), int(patch), (0, identifiers) if pre else (1,))
+
+
 def newer(current, latest):
-    def key(value):
-        match = re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
-                             r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?'
-                             r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?', value)
-        if not match:
-            return None
-        major, minor, patch, pre = match.groups()
-        if pre and any(part.isdigit() and len(part) > 1 and part.startswith('0') for part in pre.split('.')):
-            return None
-        identifiers = tuple((0, int(part)) if part.isdigit() else (1, part) for part in (pre or '').split('.'))
-        return (int(major), int(minor), int(patch), (0, identifiers) if pre else (1,))
-    a, b = key(current), key(latest)
+    a, b = semver(current), semver(latest)
     return bool(a is not None and b is not None and b > a)
+
+
+def check_available(root):
+    """Compare tracked main with origin's main and v* tags in one bounded ls-remote; None when unknown."""
+    try:
+        if (git(root, 'symbolic-ref', '--short', 'HEAD') != 'main' or git(root, 'status', '--porcelain', '--untracked-files=no')
+                or git(root, 'rev-parse', '--abbrev-ref', '@{upstream}') != 'origin/main'):
+            return None
+        head = git(root, 'rev-parse', 'HEAD')
+        listing = watch.command(['git', 'ls-remote', 'origin', 'refs/heads/main', 'refs/tags/v*'], str(root),
+                                timeout=10, env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
+        refs = {name: sha for sha, name in (line.split('\t', 1) for line in listing.splitlines())}
+    except (RuntimeError, ValueError, OSError):
+        return None
+    target = refs.get('refs/heads/main')
+    if not target:
+        return None
+    tags = [name[10:] for name, sha in refs.items() if name.startswith('refs/tags/v') and not name.endswith('^{}')
+            and refs.get(name + '^{}', sha) == target and semver(name[11:])]
+    available = target != head
+    if available:
+        try:
+            git(root, 'merge-base', '--is-ancestor', target, head)
+            available = False
+        except RuntimeError:
+            pass
+    return dict(checked_at=time.time(), head=head, target=target, available=available,
+                tag=max(tags, key=lambda tag: semver(tag[1:]), default=None))
+
+
+def notice(store, root=ROOT):
+    """The /health line for a cached newer origin/main that the checkout still lacks, or None."""
+    check = store.get(CHECK) or {}
+    if check.get('available') is not True:
+        return None
+    try:
+        head = git(root, 'rev-parse', 'HEAD')
+    except (RuntimeError, ValueError, OSError):
+        return None
+    if check.get('head') != head or check.get('target') == head:
+        return None
+    return ('**Torii update available:** ' + check['tag'] + ' — run /update' if check.get('tag')
+            else '**Torii update available** — run /update')
 
 
 def pinned_version(root, target):
@@ -398,6 +450,8 @@ class Updater:
         self.update_id = None
         self.waits_started = False
         self.waits_update = None
+        self.next_check = time.monotonic() + 60
+        self.checking = None
         record = self.store.get(KEY) or {}
         try:
             self.commit = git(self.root, 'rev-parse', 'HEAD')
@@ -451,7 +505,6 @@ class Updater:
 
     async def waits_changed(self, started=False, armed=False):
         try:
-            from .waits import update_landed
             record = self.store.get(KEY) or {}
             update = record.get('id') if record.get('phase') == 'updated' else None
             if armed:
@@ -461,7 +514,6 @@ class Updater:
                 self.waits_started = self.waits_started or started
                 self.waits_update = update
         except Exception as error:
-            from . import problems
             problems.record(self.store, 'waits', 'update-hook-failed', type(error).__name__)
 
     async def once(self):
@@ -492,6 +544,9 @@ class Updater:
             record = self.save(message=row['telegram_message'])
         if phase in TERMINAL:
             if phase in ('updated', 'rolled_back', 'failed'):
+                if phase == 'updated':
+                    with self.store.db:
+                        self.store.put(CHECK, None)
                 self.show(phase, outcome(record), reported=True)
             else:
                 self.save(reported=True)
@@ -509,12 +564,13 @@ class Updater:
             if phase == 'checking':
                 binaries = getattr(self.service.runner, 'binaries', {})
                 plan = await asyncio.to_thread(inventory, self.root, binaries, self.store.get('opencode_binary'))
-                from .control_ui import emit
                 with self.store.db:
                     rows = [[('Update', {'update': dict(id=record['id'], action='confirm')}),
                              ('Cancel', {'update': dict(id=record['id'], action='cancel')})]] if available(plan) else []
                     emit(self.store, record['topic'], card(plan), rows, edit_message=record['message'])
                     outbox = self.store.get('control_ui:' + record['topic'])['outbox']
+                    self.store.put(CHECK, None)
+                    self.next_check = 0
                     self.save(phase='offer' if rows else 'current', root=str(self.root), outbox=outbox, **plan)
             elif phase == 'queued':
                 if self.store.outbox_has_pending():
@@ -559,9 +615,12 @@ class Updater:
                 self.show('merge', 'Fast-forwarding Torii…' if record['old'] != record['target'] else 'Updating tools…')
             elif phase == 'merge':
                 if record['old'] != record['target']:
-                    if await asyncio.to_thread(checkout, self.root, record['target']) != record['old']:
-                        raise RuntimeError('Checkout changed since verification. Nothing changed.')
-                    await asyncio.to_thread(git, self.root, 'merge', '--ff-only', record['target'])
+                    async with _repository_lock(self.store.directory, cleanup.SWEEP_LOCK, wait=False) as acquired:
+                        if not acquired:
+                            return False
+                        if await asyncio.to_thread(checkout, self.root, record['target']) != record['old']:
+                            raise RuntimeError('Checkout changed since verification. Nothing changed.')
+                        await asyncio.to_thread(git, self.root, 'merge', '--ff-only', record['target'])
                 self.show('tools', 'Updating agent CLIs…')
             elif phase == 'tools':
                 tools = [tool for tool in record['tools'] if tool['outdated'] and tool['prefix']]
@@ -610,7 +669,6 @@ class Updater:
             failure = watch.scrub.sanitize(str(error), limit=None)
             try:
                 log = self.store.directory / 'update-watchdogs' / record['id'] / 'watchdog.log'
-                log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 with log.open('a') as output:
                     print(failure, file=output)
             except OSError:
@@ -637,7 +695,22 @@ class Updater:
         self.service.wake('deliver').set()
         return True
 
+    def check(self):
+        if self.checking is not None and self.checking.done():
+            task, self.checking, result = self.checking, None, None
+            try:
+                result = task.result()
+            except (Exception, asyncio.CancelledError) as error:
+                logging.getLogger(__name__).warning('Torii update check failed: %r', error)
+            if result is not None:
+                with self.store.db:
+                    self.store.put(CHECK, result)
+        if self.checking is None and time.monotonic() >= self.next_check:
+            self.next_check = time.monotonic() + CHECK_SECONDS
+            self.checking = asyncio.create_task(asyncio.to_thread(check_available, self.root))
+
     async def run(self):
         while True:
             await self.once()
+            self.check()
             await asyncio.sleep(0.5)

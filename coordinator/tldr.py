@@ -19,7 +19,7 @@ def window(store, topic, command_message):
         ORDER BY telegram_message DESC LIMIT 1''', (topic, command_message)).fetchone()
     after = owner['telegram_message'] if owner else 0
     return [row['text'] for row in store.db.execute('''SELECT text FROM outbox
-        WHERE topic=? AND kind!='local-note' AND delivered=1 AND telegram_message>? AND telegram_message<?
+        WHERE topic=? AND kind NOT IN ('local-note','status') AND delivered=1 AND telegram_message>? AND telegram_message<?
           AND trim(text)<>'' AND id=(SELECT MAX(latest.id) FROM outbox latest
               WHERE latest.topic=outbox.topic AND latest.delivered=1
                 AND latest.telegram_message=outbox.telegram_message)

@@ -16,7 +16,8 @@ from coordinator.accounts import AccountBroker, LIMIT_CONTINUATION
 from coordinator.account_status import _native
 from coordinator.providers import ProviderRunner
 from coordinator.native_protocol import RunControl
-from coordinator.session import CoordinatorSession, LOST_TURN, message_tag, message_uuid
+from coordinator.parent_state import LOST_TURN
+from coordinator.session import CoordinatorSession, message_tag, message_uuid
 from coordinator.store import Store
 from coordinator.tldr import summarize
 from tests.support import isolate_shared_mcp_home, read_jsonl, stop_test_hosts, until

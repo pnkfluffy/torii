@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 from contextlib import redirect_stderr
 import errno
 import io
@@ -13,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
-from coordinator import cli_identity, control_api, updates
+from coordinator import cleanup, cli_identity, control_api, updates, workspaces
 from coordinator.controls import handle_control
 from coordinator.control_ui import accept_callback
 from coordinator.onboarding import COMMAND_MENU, command_menu
@@ -132,6 +133,28 @@ class TemporaryStore(unittest.TestCase):
 
 
 class OwnerTests(TemporaryStore):
+    def test_merge_waits_for_active_results_cleanup(self):
+        stage = self.store.directory / 'results' / '.cleanup-task-1-abcd'
+        stage.mkdir(parents=True)
+        delete_tree = workspaces.delete_tree
+
+        async def delete_while_update_starts(path, *, paced):
+            self.record('merge', watchdog_armed=True, attempted=[])
+            self.assertFalse(await self.updater.once())
+            self.assertEqual(self.store.get(updates.KEY)['phase'], 'merge')
+            git.assert_not_called()
+            await delete_tree(path, paced=paced)
+
+        old = plan(['change'])['old']
+        with patch.object(updates, 'git', return_value=old) as git, \
+                patch.object(updates, 'checkout', return_value=old), \
+                patch.object(workspaces, 'delete_tree', side_effect=delete_while_update_starts):
+            asyncio.run(cleanup.sweep(self.store))
+            self.assertFalse(stage.exists())
+            self.assertTrue(self.once())
+            git.assert_called_once()
+        self.assertEqual(self.store.get(updates.KEY)['phase'], 'tools')
+
     def test_owner_only_and_off_by_default(self):
         self.assertEqual(self.command(owner=8), 'unauthorized')
         self.assertIsNone(self.store.get(updates.KEY))
@@ -156,12 +179,42 @@ class OwnerTests(TemporaryStore):
         self.command()
         self.assertFalse(self.once())
         self.deliver()
+        with self.store.db:
+            self.store.put(updates.CHECK, dict(available=True, head='a' * 40, target='b' * 40, tag=None))
         with patch.object(updates, 'inventory', return_value=plan()):
             self.assertTrue(self.once())
         row = self.store.db.execute('SELECT * FROM outbox ORDER BY id DESC LIMIT 1').fetchone()
         self.assertEqual(row['edit_message'], 1000)
         self.assertIsNone(row['reply_markup'])
         self.assertEqual(self.latest_text(), 'Torii and its npm tools are current.')
+        self.assertIsNone(self.store.get(updates.CHECK))
+        self.assertEqual(self.updater.next_check, 0)
+
+    def test_background_check_runs_off_loop_and_keeps_the_last_known_result(self):
+        found = dict(checked_at=1, head='a' * 40, target='b' * 40, tag='v3.1.0', available=True)
+
+        async def scenario():
+            with patch.object(updates, 'check_available', side_effect=[found, None, OSError('git vanished')]) as check:
+                self.updater.check()
+                self.assertIsNone(self.updater.checking)
+                for _ in range(3):
+                    self.updater.next_check = 0
+                    self.updater.check()
+                    await asyncio.wait([self.updater.checking])
+                    with self.assertLogs('coordinator.updates', 'WARNING') if check.call_count == 3 else contextlib.nullcontext():
+                        self.updater.check()
+                    self.assertEqual(self.store.get(updates.CHECK), found)
+                    self.assertIsNone(self.updater.checking)
+                self.assertGreater(self.updater.next_check, updates.time.monotonic() + updates.CHECK_SECONDS - 60)
+                self.assertEqual(check.call_count, 3)
+        asyncio.run(scenario())
+
+    def test_notice_is_quiet_when_git_cannot_run(self):
+        with self.store.db:
+            self.store.put(updates.CHECK, dict(available=True, head='a' * 40, target='b' * 40, tag=None))
+        with patch.object(updates, 'git', side_effect=OSError('git vanished')):
+            self.assertIsNone(updates.notice(self.store))
+            self.assertIsNone(updates.check_available(updates.ROOT))
 
     def offer(self):
         self.store.put('telegram_updates_enabled', True)
@@ -188,6 +241,24 @@ class OwnerTests(TemporaryStore):
         self.assertEqual(self.callback(buttons[0]['callback_data']), 'control_callback')
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'queued')
         self.assertEqual(self.callback(buttons[0]['callback_data']), 'stale_callback')
+
+    def test_second_update_is_refused_while_one_is_in_flight(self):
+        self.store.put('telegram_updates_enabled', True)
+        for phase in ('checking', 'queued', 'checks', 'arming', 'armed', 'merge', 'tools', 'restart',
+                      'rolling_back', 'rollback_restart'):
+            with self.subTest(phase=phase):
+                before = self.record(phase, id='first-' + phase)
+                with self.store.db:
+                    handle_control(self.store, '-10042:4', 43, '/update')
+                self.assertEqual(self.store.get(updates.KEY), before)
+                self.assertEqual(self.latest_text(), 'An update is already in progress.')
+                self.assertFalse((self.store.directory / 'update-watchdogs').exists())
+        self.record('failed', id='finished')
+        with self.store.db:
+            handle_control(self.store, '-10042:4', 44, '/update')
+        current = self.store.get(updates.KEY)
+        self.assertNotEqual(current['id'], 'finished')
+        self.assertEqual(current['phase'], 'checking')
 
     def test_cancel_and_setting_turned_off(self):
         for disable in (False, True):
@@ -557,7 +628,10 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(self.git(self.live, 'rev-parse', 'HEAD'), self.target)
 
     def test_unmanaged_absolute_node_shebang_does_not_require_npm(self):
-        node = Path(updates.watch.shutil.which('node') or '/opt/homebrew/bin/node').resolve()
+        node = next((Path(candidate) for candidate in (
+            '/opt/homebrew/opt/node@26/bin/node', '/opt/homebrew/opt/node@22/bin/node',
+            '/opt/homebrew/bin/node') if Path(candidate).is_file()),
+            Path(updates.watch.shutil.which('node') or '/opt/homebrew/bin/node').resolve())
         if not node.is_file():
             self.skipTest('Node is not installed')
         binary = self.root / 'unmanaged-cli.js'
@@ -566,11 +640,13 @@ class CheckoutTests(unittest.TestCase):
         commands = self.root / 'commands'
         commands.mkdir()
         (commands / 'git').symlink_to(updates.watch.shutil.which('git'))
-        known_npm = {'/opt/homebrew/bin/npm', '/opt/homebrew/opt/node@22/bin/npm',
+        known_npm = {'/opt/homebrew/bin/npm', '/opt/homebrew/opt/node@26/bin/npm',
+                     '/opt/homebrew/opt/node@22/bin/npm',
                      '/usr/local/bin/npm', '/usr/bin/npm'}
         real_access = os.access
         def access(path, mode, *args, **kwargs):
-            return False if str(path) in known_npm else real_access(path, mode, *args, **kwargs)
+            unavailable = str(path) in known_npm or Path(path).name == 'node'
+            return False if unavailable else real_access(path, mode, *args, **kwargs)
         with patch.dict(os.environ, PATH=str(commands)), patch.object(os, 'access', side_effect=access):
             self.assertIsNone(updates.watch.shutil.which('node'))
             self.assertEqual(updates.watch.command([str(binary), '--version']), '1.2.3')
@@ -581,6 +657,23 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(offer['target'], self.target)
         self.assertEqual(offer['tools'][0]['current'], '1.2.3')
         self.assertIsNone(offer['tools'][0]['prefix'])
+
+    def test_homebrew_node_26_is_used_when_it_is_the_only_node_path(self):
+        node = '/opt/homebrew/opt/node@26/bin/node'
+        npm = '/opt/homebrew/opt/node@26/bin/npm'
+        binary = self.root / 'unmanaged-cli.js'
+        binary.write_text('#!/usr/bin/env node\nconsole.log("1.2.3");\n')
+        binary.chmod(0o755)
+        def access(path, mode, *args, **kwargs):
+            return str(path) in {node, npm}
+        with patch.object(updates.watch.shutil, 'which', return_value=None), \
+                patch.object(Path, 'resolve', lambda path, *args, **kwargs:
+                             Path('/tmp/npm-cli.js') if path.name == 'npm' else path), \
+                patch.object(os, 'access', side_effect=access), \
+                patch.object(updates.watch, 'command', return_value='1.2.3') as run:
+            self.assertEqual(updates.watch.local_npm(), npm)
+            self.assertEqual(updates.watch.version(str(binary)), '1.2.3')
+        run.assert_called_once_with([node, str(binary), '--version'], timeout=20)
 
     def test_watchdog_still_rolls_back_when_log_is_full(self):
         self.git(self.live, 'merge', '--ff-only', self.target)
@@ -705,6 +798,75 @@ class CheckoutTests(unittest.TestCase):
                     self.assertEqual((self.live / 'release.py').read_text(), 'local work')
                     self.git(self.live, 'restore', 'release.py')
 
+    def snapshot(self, *tags):
+        (self.source / 'coordinator').mkdir(exist_ok=True)
+        (self.source / 'coordinator/opencode_accounts.py').write_text("PINNED_VERSION = '1.2.3'\n")
+        self.commit('Public source snapshot')
+        for tag in tags:
+            self.git(self.source, 'tag', '-a', tag, '-m', 'Torii ' + tag)
+        self.git(self.source, 'push', 'origin', 'main', *tags)
+        return self.git(self.source, 'rev-parse', 'HEAD')
+
+    def test_public_snapshot_release_is_noticed_and_updates_end_to_end(self):
+        target = self.snapshot('v3.1.0')
+        check = updates.check_available(self.live)
+        self.assertEqual((check['available'], check['head'], check['target'], check['tag']),
+                         (True, self.old, target, 'v3.1.0'))
+        store = Store(self.root / 'state')
+        self.stores.append(store)
+        with store.db:
+            store.put(updates.CHECK, check)
+        self.assertEqual(updates.notice(store, self.live), '**Torii update available:** v3.1.0 — run /update')
+        for opencode in (None, str(self.root / 'missing-opencode')):
+            with self.subTest(opencode=opencode), patch.object(updates, 'installation', return_value=(None, None, None)):
+                result = updates.inventory(self.live, {}, opencode)
+                self.assertEqual((result['old'], result['target']), (self.old, target))
+                self.assertEqual(result['subjects'], ['Public source snapshot', 'new change'])
+                self.assertTrue(updates.available(result))
+                self.assertIn('• Public source snapshot', updates.card(result))
+        updates.prepare(dict(root=str(self.live), old=self.old, target=target))
+        updates.git(self.live, 'merge', '--ff-only', target)
+        self.assertEqual(updates.check_available(self.live)['available'], False)
+        self.assertIsNone(updates.notice(store, self.live))
+
+    def test_check_reads_lightweight_and_peeled_tags_at_target_only(self):
+        self.git(self.source, 'tag', '-a', 'v9.0.0', '-m', 'old release', self.old)
+        target = self.snapshot()
+        check = updates.check_available(self.live)
+        self.assertEqual((check['available'], check['tag']), (True, None))
+        store = Store(self.root / 'state')
+        self.stores.append(store)
+        with store.db:
+            store.put(updates.CHECK, check)
+        self.assertEqual(updates.notice(store, self.live), '**Torii update available** — run /update')
+        self.git(self.source, 'tag', 'v3.0.0')
+        self.git(self.source, 'tag', '-a', 'v3.1.0-rc.1', '-m', 'candidate')
+        self.git(self.source, 'tag', '-a', 'v3.1.0', '-m', 'release')
+        self.git(self.source, 'tag', 'vnext')
+        self.git(self.source, 'push', 'origin', '--tags')
+        check = updates.check_available(self.live)
+        self.assertEqual((check['target'], check['tag']), (target, 'v3.1.0'))
+        with store.db:
+            store.put(updates.CHECK, dict(check, head='c' * 40))
+        self.assertIsNone(updates.notice(store, self.live))
+
+    def test_check_is_quiet_when_current_ahead_or_unknown(self):
+        self.git(self.live, 'merge', '--ff-only', self.target)
+        self.assertEqual(updates.check_available(self.live)['available'], False)
+        (self.live / 'local').write_text('ahead')
+        self.git(self.live, 'add', 'local')
+        self.git(self.live, 'commit', '-m', 'local work')
+        check = updates.check_available(self.live)
+        self.assertEqual((check['available'], check['target']), (False, self.target))
+        (self.live / 'release.py').write_text('dirty')
+        self.assertIsNone(updates.check_available(self.live))
+        self.git(self.live, 'restore', 'release.py')
+        self.git(self.live, 'checkout', '-q', '-b', 'pinned')
+        self.assertIsNone(updates.check_available(self.live))
+        self.git(self.live, 'checkout', '-q', 'main')
+        self.git(self.live, 'remote', 'set-url', 'origin', str(self.root / 'offline.git'))
+        self.assertIsNone(updates.check_available(self.live))
+
     def unverified_target(self):
         (self.source / 'scripts').mkdir()
         (self.source / 'scripts/check-no-comments.py').write_text(
@@ -780,6 +942,7 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(self.git(self.live, 'status', '--porcelain'), status)
         self.assertEqual(self.git(self.live, 'worktree', 'list', '--porcelain'), worktrees)
         self.assertFalse((store.directory / 'update-checks').exists())
+        self.assertFalse((store.directory / 'update-watchdogs').exists())
 
     def test_update_reaches_arming_without_running_candidate_checks(self):
         self.target = self.unverified_target()
@@ -906,7 +1069,12 @@ class CheckoutTests(unittest.TestCase):
     def test_prepare_refuses_checkout_not_on_tracked_main_then_updates(self):
         self.target = self.unverified_target()
         store, updater = self.preparation_record()
+        self.git(self.live, 'checkout', '-b', 'local', self.old)
+        self.git(self.live, 'branch', '--set-upstream-to=origin/main', 'local')
+        self.assert_preparation_refused(store, updater,
+            'Checkout must be on its tracked main branch. Nothing changed.')
         self.git(self.live, 'checkout', '--detach', self.old)
+        self.retry_preparation(store)
         self.assert_preparation_refused(store, updater,
             'Checkout must be on its tracked main branch. Nothing changed.')
         self.git(self.live, 'checkout', 'main')
@@ -915,12 +1083,6 @@ class CheckoutTests(unittest.TestCase):
         self.assert_preparation_refused(store, updater,
             'Checkout must be on its tracked main branch. Nothing changed.')
         self.git(self.live, 'branch', '--set-upstream-to=origin/main', 'main')
-        self.git(self.live, 'checkout', '-b', 'local', self.old)
-        self.git(self.live, 'branch', '--set-upstream-to=origin/main', 'local')
-        self.retry_preparation(store)
-        self.assert_preparation_refused(store, updater,
-            'Checkout must be on its tracked main branch. Nothing changed.')
-        self.git(self.live, 'checkout', 'main')
         self.retry_preparation(store)
         self.assert_prepares_without_verification(store, updater)
         self.assertFalse((store.directory / 'update-checks').exists())
@@ -1205,11 +1367,16 @@ class StagingTests(TemporaryStore):
             self.once()
         prepare.assert_not_called()
         self.assertIn('restarted recently', self.latest_text())
+        self.assertFalse((self.store.directory / 'update-watchdogs').exists())
 
     def test_failed_cli_install_restores_previous_version(self):
         self.record('tools', watchdog_armed=True, attempted=[])
+        log = self.store.directory / 'update-watchdogs' / 'test' / 'watchdog.log'
+        log.parent.mkdir(parents=True)
+        log.write_text('Watchdog started.\n')
         with patch.object(updates, 'installation', return_value=('/temporary/bin/cli', '1.0.0', '/temporary/runtime')):
             self.failed_install()
+        self.assertEqual(log.read_text(), 'Watchdog started.\nnpm failed\n')
 
     def failed_install(self):
         with patch.object(updates.watch, 'version', return_value='1.0.0'):
@@ -1263,7 +1430,10 @@ class StagingTests(TemporaryStore):
     def test_updated_and_rollback_results_edit_same_card_once(self):
         for phase, text in (('updated', 'Updated.'), ('rolled_back', 'Update failed: health deadline.')):
             self.record(phase, result=text, attempted=[tool()], restored=[] if phase == 'updated' else ['Torii restored.'])
+            with self.store.db:
+                self.store.put(updates.CHECK, dict(available=True, head='a' * 40, target='b' * 40, tag='v3.1.0'))
             self.once()
+            self.assertEqual(self.store.get(updates.CHECK) is None, phase == 'updated')
             row = self.store.db.execute('SELECT * FROM outbox ORDER BY id DESC LIMIT 1').fetchone()
             self.assertEqual(row['edit_message'], 1000)
             self.assertTrue(row['text'].startswith(text))
@@ -1305,13 +1475,16 @@ class WatchdogTests(TemporaryStore):
         self.record_watch(restart_started=started)
         def sleep(seconds):
             updates.watch.write(self.store.db, 'test', health=dict(pid=222, process='new', commit='b' * 40, restart_started=started))
-        with patch.object(updates.watch.time, 'monotonic', side_effect=[1, 62]):
+        output = io.StringIO()
+        with patch.object(updates.watch.time, 'monotonic', side_effect=[1, 62, 62]):
             with patch.object(updates.watch.time, 'sleep', side_effect=sleep):
-                with patch.object(updates.watch, 'process_identity', side_effect=['watchdog', 'old', 'old', 'new']), patch.object(
+                with patch.object(updates.watch, 'process_identity', side_effect=['watchdog', 'old', 'old', 'new', 'new']), patch.object(
                         updates.watch, 'command', return_value='b' * 40):
-                    with patch.object(updates.watch.os, 'kill') as kill:
+                    with patch.object(updates.watch.os, 'kill') as kill, contextlib.redirect_stdout(output):
                         updates.watch.watchdog(self.store.db, 'test')
-        kill.assert_called_once_with(111, updates.watch.signal.SIGKILL)
+        kill.assert_called_once_with(111, updates.watch.signal.SIGTERM)
+        self.assertIn('still running after 50s; sending SIGTERM', output.getvalue())
+        self.assertIn('stopped after SIGTERM', output.getvalue())
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'updated')
 
     def test_rollback_restores_tools_checkout_and_waits_for_old_poll(self):
@@ -1340,7 +1513,7 @@ class WatchdogTests(TemporaryStore):
         record = self.record_watch()
         with patch.object(updates.watch, 'process_identity', return_value='unrelated'):
             with patch.object(updates.watch.os, 'kill') as kill:
-                self.assertFalse(updates.watch.stop_old(record))
+                self.assertFalse(updates.watch.stop_old(record, 'test'))
         kill.assert_not_called()
 
     def test_rollback_refuses_a_changed_checkout(self):
@@ -1605,11 +1778,11 @@ class OpenCodeUpdateTests(TemporaryStore):
         super().setUp()
         self.installs = self.root / 'opencode'
         self.relative = Path('node_modules/opencode-darwin-arm64/bin/opencode')
-        self.binary = self.make_version('1.19.0')
+        self.binary = self.make_version('1.19.3')
         self.store.put('opencode_binary', str(self.binary))
         self.npm_log = self.root / 'npm.jsonl'
         self.npm_latest = self.root / 'npm-latest'
-        self.npm_latest.write_text('1.19.4')
+        self.npm_latest.write_text('1.19.7')
         self.npm_mode = self.root / 'npm-mode'
         self.npm_mode.write_text('ok')
         commands = self.root / 'bin'
@@ -1661,7 +1834,7 @@ class OpenCodeUpdateTests(TemporaryStore):
         binary.chmod(0o755)
         return binary
 
-    def inventory(self, target='1.19.3', subjects=(), binaries=None):
+    def inventory(self, target='1.19.6', subjects=(), binaries=None):
         head = ('b' if subjects else 'a') * 40
         log_range = 'a' * 40 + '..' + head
         answers = {('fetch', 'origin', 'main'): '', ('rev-parse', 'HEAD'): 'a' * 40,
@@ -1691,14 +1864,14 @@ class OpenCodeUpdateTests(TemporaryStore):
 
     def test_switch_window_old_process_accepts_own_binary(self):
         from coordinator import opencode_accounts
-        with patch.object(opencode_accounts, 'PINNED_VERSION', '1.19.0'):
+        with patch.object(opencode_accounts, 'PINNED_VERSION', '1.19.3'):
             opencode_accounts._check_binary(self.store.get('opencode_binary'))
             self.start_install(self.inventory())
             self.tick()
             self.tick()
             self.assertEqual(self.store.get(updates.KEY)['phase'], 'restart')
             self.assertIsNotNone(self.store.get('restart_requested_v2'))
-            self.assertEqual(self.store.get('opencode_binary'), str(self.installs / '1.19.3' / self.relative))
+            self.assertEqual(self.store.get('opencode_binary'), str(self.installs / '1.19.6' / self.relative))
             with patch.object(opencode_accounts, 'check_key'):
                 self.store.put('opencode_accounts', {'one': {'model': 'example-model'}})
                 self.store.put('opencode_active_account', 'one')
@@ -1707,27 +1880,27 @@ class OpenCodeUpdateTests(TemporaryStore):
 
     def test_target_pin_card_and_versioned_install_preserve_old_folder(self):
         value = self.inventory()
-        self.assertIn('OpenCode 1.19.0 → 1.19.3 · 1.19.4 is out but not tested with Torii yet.', updates.card(value))
+        self.assertIn('OpenCode 1.19.3 → 1.19.6 · 1.19.7 is out but not tested with Torii yet.', updates.card(value))
         before = {str(p): p.read_bytes() for p in self.binary.parents[3].rglob('*') if p.is_file()}
         self.start_install(value)
         self.tick()
         self.assertEqual(self.store.get('opencode_binary'), str(self.binary))
         self.tick()
-        target = self.installs / '1.19.3' / self.relative
+        target = self.installs / '1.19.6' / self.relative
         self.assertEqual(self.store.get('opencode_binary'), str(target))
-        self.assertEqual(updates.watch.version(str(target)), '1.19.3')
+        self.assertEqual(updates.watch.version(str(target)), '1.19.6')
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'restart')
         self.assertEqual(self.store.get('restart_requested_v2')['update_id'], 'test')
         self.assertEqual([call for call in self.npm_calls() if call[2] == 'install'], [[
-            '--prefix', str(self.installs / '1.19.3'), 'install', '--save-exact', '--include=optional',
-            '--global=false', '--no-audit', '--no-fund', 'opencode-ai@1.19.3']])
+            '--prefix', str(self.installs / '1.19.6'), 'install', '--save-exact', '--include=optional',
+            '--global=false', '--no-audit', '--no-fund', 'opencode-ai@1.19.6']])
         self.assertEqual(before, {str(p): p.read_bytes() for p in self.binary.parents[3].rglob('*') if p.is_file()})
         record = self.store.get(updates.KEY)
         record.update(phase='updated', result='Updated.')
-        self.assertEqual(updates.outcome(record), 'Updated.\nOpenCode 1.19.0 → 1.19.3')
+        self.assertEqual(updates.outcome(record), 'Updated.\nOpenCode 1.19.3 → 1.19.6')
 
     def test_equal_pin_current_card_notes_newer_npm_without_install(self):
-        value = self.inventory('1.19.0')
+        value = self.inventory('1.19.3')
         self.assertFalse(updates.available(value))
         self.store.put('telegram_updates_enabled', True)
         self.command()
@@ -1736,31 +1909,31 @@ class OpenCodeUpdateTests(TemporaryStore):
             self.once()
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'current')
         self.assertEqual(self.latest_text(), 'Torii and its npm tools are current.\n'
-                         'OpenCode 1.19.0 · 1.19.4 is out but not tested with Torii yet.')
+                         'OpenCode 1.19.3 · 1.19.7 is out but not tested with Torii yet.')
         self.assertTrue(all(call[2] == 'view' for call in self.npm_calls()))
 
     def test_unreadable_npm_omits_only_note(self):
         self.npm_mode.write_text('unreadable')
         value = self.inventory()
         self.assertTrue(updates.available(value))
-        self.assertIn('OpenCode 1.19.0 → 1.19.3\n', updates.card(value))
+        self.assertIn('OpenCode 1.19.3 → 1.19.6\n', updates.card(value))
         self.assertNotIn('not tested', updates.card(value))
 
     def test_equal_pin_without_newer_npm_still_shows_current_version(self):
-        for released in ('1.18.0', '1.19.0', 'unreadable'):
+        for released in ('1.18.0', '1.19.3', 'unreadable'):
             with self.subTest(released=released):
                 self.npm_latest.write_text(released)
-                self.assertEqual(updates.card(self.inventory('1.19.0')),
-                                 'Torii and its npm tools are current.\nOpenCode 1.19.0')
+                self.assertEqual(updates.card(self.inventory('1.19.3')),
+                                 'Torii and its npm tools are current.\nOpenCode 1.19.3')
 
     def test_exact_version_accepts_no_trailing_newline(self):
-        self.binary.write_text('#!' + sys.executable + '\nimport sys\nsys.stdout.write("1.19.0")\n')
-        value = self.inventory('1.19.0')
+        self.binary.write_text('#!' + sys.executable + '\nimport sys\nsys.stdout.write("1.19.3")\n')
+        value = self.inventory('1.19.3')
         self.assertFalse(updates.available(value))
-        self.assertEqual(value['tools'][0]['current'], '1.19.0')
+        self.assertEqual(value['tools'][0]['current'], '1.19.3')
 
     def test_unset_binary_has_no_opencode_line(self):
-        self.assertIn('OpenCode 1.19.0 → 1.19.3', updates.card(self.inventory()))
+        self.assertIn('OpenCode 1.19.3 → 1.19.6', updates.card(self.inventory()))
         calls_before = self.npm_calls()
         self.store.put('opencode_binary', None)
         value = self.inventory()
@@ -1775,12 +1948,12 @@ class OpenCodeUpdateTests(TemporaryStore):
         self.store.put('opencode_binary', str(outside))
         value = self.inventory()
         self.assertFalse(updates.available(value))
-        self.assertIn("OpenCode 1.19.0 → 1.19.3 · not installed in Torii's OpenCode folder; update on the host.",
+        self.assertIn("OpenCode 1.19.3 → 1.19.6 · not installed in Torii's OpenCode folder; update on the host.",
                       updates.card(value))
         self.assertTrue(all(call[2] == 'view' for call in self.npm_calls()))
 
     def test_manifest_version_mismatch_is_unmanaged(self):
-        manifest = self.installs / '1.19.0/node_modules/opencode-ai/package.json'
+        manifest = self.installs / '1.19.3/node_modules/opencode-ai/package.json'
         manifest.write_text(json.dumps(dict(name='opencode-ai', version='1.18.0')))
         value = self.inventory()
         self.assertFalse(updates.available(value))
@@ -1807,14 +1980,14 @@ class OpenCodeUpdateTests(TemporaryStore):
                 self.npm_mode.write_text('ok')
 
     def test_downgrade_installs_the_target_pin(self):
-        self.binary = self.make_version('1.19.4')
+        self.binary = self.make_version('1.19.7')
         self.store.put('opencode_binary', str(self.binary))
         value = self.inventory()
-        self.assertIn('OpenCode 1.19.4 → 1.19.3', updates.card(value))
+        self.assertIn('OpenCode 1.19.7 → 1.19.6', updates.card(value))
         self.start_install(value)
         self.tick()
         self.tick()
-        self.assertEqual(self.store.get('opencode_binary'), str(self.installs / '1.19.3' / self.relative))
+        self.assertEqual(self.store.get('opencode_binary'), str(self.installs / '1.19.6' / self.relative))
 
     def test_failed_restart_watchdog_restores_setting_without_npm(self):
         self.start_install(self.inventory())
@@ -1843,8 +2016,8 @@ class OpenCodeUpdateTests(TemporaryStore):
                     updates.watch.watchdog(self.store.db, 'test', service_control=['fake-service'])
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'rolled_back')
         self.assertEqual(self.store.get('opencode_binary'), str(self.binary))
-        self.assertEqual(updates.watch.version(str(self.binary)), '1.19.0')
-        self.assertTrue((self.installs / '1.19.3' / self.relative).exists())
+        self.assertEqual(updates.watch.version(str(self.binary)), '1.19.3')
+        self.assertTrue((self.installs / '1.19.6' / self.relative).exists())
         self.assertEqual(self.npm_calls(), calls_before)
 
     def test_superseded_update_restores_setting_offline(self):
@@ -1870,8 +2043,8 @@ class OpenCodeUpdateTests(TemporaryStore):
         self.updater.healthy(updates.watch.process_identity(os.getpid()))
         self.tick()
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'updated')
-        self.assertIn('OpenCode is at 1.19.3.', self.latest_text())
-        self.assertEqual(self.store.get('opencode_binary'), str(self.installs / '1.19.3' / self.relative))
+        self.assertIn('OpenCode is at 1.19.6.', self.latest_text())
+        self.assertEqual(self.store.get('opencode_binary'), str(self.installs / '1.19.6' / self.relative))
 
     def test_dead_watchdog_before_restart_restores_setting_offline(self):
         self.start_install(self.inventory())
@@ -1883,7 +2056,7 @@ class OpenCodeUpdateTests(TemporaryStore):
         self.tick()
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'failed')
         self.assertEqual(self.store.get('opencode_binary'), str(self.binary))
-        self.assertIn('OpenCode is restored to 1.19.0.', self.latest_text())
+        self.assertIn('OpenCode is restored to 1.19.3.', self.latest_text())
 
     def test_dead_watchdog_before_first_healthy_poll_keeps_new_runtime_binary(self):
         self.start_install(self.inventory())
@@ -1896,8 +2069,8 @@ class OpenCodeUpdateTests(TemporaryStore):
         self.updater.commit = 'a' * 40
         self.tick()
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'failed')
-        self.assertEqual(self.store.get('opencode_binary'), str(self.installs / '1.19.3' / self.relative))
-        self.assertIn('OpenCode is at 1.19.3.', self.latest_text())
+        self.assertEqual(self.store.get('opencode_binary'), str(self.installs / '1.19.6' / self.relative))
+        self.assertIn('OpenCode is at 1.19.6.', self.latest_text())
         self.assertIn('healthy poll after this update step is unverified', self.latest_text())
 
     def test_rollback_refuses_changed_previous_binary(self):
@@ -1912,7 +2085,7 @@ class OpenCodeUpdateTests(TemporaryStore):
 
     def test_setting_change_since_card_refuses_install(self):
         self.start_install(self.inventory())
-        self.store.put('opencode_binary', str(self.make_version('1.19.4')))
+        self.store.put('opencode_binary', str(self.make_version('1.19.7')))
         self.tick()
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'failed')
         self.assertIn('changed since this card', self.latest_text())
@@ -1934,9 +2107,9 @@ class OpenCodeUpdateTests(TemporaryStore):
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'rolling_back')
 
     def test_bad_target_pin_fails_check(self):
-        self.assertEqual(self.inventory()['tools'][0]['latest'], '1.19.3')
+        self.assertEqual(self.inventory()['tools'][0]['latest'], '1.19.6')
         self.store.put('opencode_binary', str(self.root / 'missing-opencode'))
-        for pin in ('unknown', '../1.19.3'):
+        for pin in ('unknown', '../1.19.6'):
             with self.subTest(pin=pin):
                 with self.assertRaisesRegex(RuntimeError, 'OpenCode.*could not be read'):
                     self.inventory(pin)
@@ -1989,7 +2162,7 @@ class OpenCodeUpdateTests(TemporaryStore):
         self.assert_unreadable_binary_keeps_torii_update()
 
     def test_wrong_output_binary_still_offers_torii_update(self):
-        self.binary.write_text('#!' + sys.executable + '\nprint("OpenCode 1.19.0")\n')
+        self.binary.write_text('#!' + sys.executable + '\nprint("OpenCode 1.19.3")\n')
         self.assert_unreadable_binary_keeps_torii_update()
 
     def test_hanging_binary_still_offers_torii_update(self):
@@ -2004,11 +2177,11 @@ class OpenCodeUpdateTests(TemporaryStore):
         outside.write_bytes(self.binary.read_bytes())
         outside.chmod(0o755)
         self.store.put('opencode_binary', str(outside))
-        self.npm_latest.write_text('1.19.0')
-        value = self.inventory('1.19.0')
+        self.npm_latest.write_text('1.19.3')
+        value = self.inventory('1.19.3')
         self.assertFalse(updates.available(value))
         self.assertEqual(updates.card(value), 'Torii and its npm tools are current.\n'
-                         "OpenCode 1.19.0 · not installed in Torii's OpenCode folder.")
+                         "OpenCode 1.19.3 · not installed in Torii's OpenCode folder.")
         self.assertTrue(all(call[2] == 'view' for call in self.npm_calls()))
 
     def fail_opencode_restore(self):
@@ -2076,7 +2249,7 @@ class OpenCodeUpdateTests(TemporaryStore):
             self.assertFalse(updates.watch.tools_match(record, 'current', self.store.db))
         self.assertEqual(facts['phase'], 'failed')
         self.assertIn('Torii code is restored to aaaaaaa.', facts['restored'])
-        self.assertIn('OpenCode restoration is unverified; previous version was 1.19.0.', facts['restored'])
+        self.assertIn('OpenCode restoration is unverified; previous version was 1.19.3.', facts['restored'])
         self.assertIn('Claude Code is restored to 1.0.0.', facts['restored'])
         self.assertIn('Codex is restored to 1.0.0.', facts['restored'])
 

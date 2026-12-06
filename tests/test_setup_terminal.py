@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import termios
-import threading
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -26,13 +25,14 @@ from tests.test_setup_installer import INSTALLER, no_external
 
 FAKE_TOKEN = '123456789:' + 'A' * 35
 MANUAL_TOKEN = '987654321:' + 'B' * 35
-CHILD = '''import json, sys, time
+CHILD = '''import json, signal, sys, time
 settings = json.loads(sys.stdin.readline())
 for delay, frame in settings:
-    time.sleep(delay)
+    if delay:
+        time.sleep(delay)
     sys.stdout.write(frame)
     sys.stdout.flush()
-time.sleep(30)
+signal.pause()
 '''
 
 
@@ -43,9 +43,8 @@ class TokenTerminalTests(unittest.TestCase):
         self.real_open = open
         self.real_popen = subprocess.Popen
         self.processes = []
-        self.threads = []
         self.launches = []
-        self.frames = [(0, 'READY\n'), (0.01, 'TOKEN ' + FAKE_TOKEN + '\n')]
+        self.frames = [(0, 'READY\nTOKEN ' + FAKE_TOKEN + '\n')]
         self.on_show = None
         self.output = io.StringIO()
         self.logs = io.StringIO()
@@ -55,8 +54,7 @@ class TokenTerminalTests(unittest.TestCase):
         self.patches = [patch('builtins.open', self.open_tty),
                         patch('coordinator.setup_terminal.subprocess.Popen', self.launch),
                         patch('coordinator.setup_terminal.open_url', self.open_url),
-                        patch('coordinator.setup_terminal.print_link', side_effect=lambda url: print(url)),
-                        patch.object(terminal, 'START_TIMEOUT', 0.2), patch.object(terminal, 'READ_TIMEOUT', 0.2)]
+                        patch('coordinator.setup_terminal.print_link', side_effect=lambda url: print(url))]
         for handle in self.patches:
             handle.start()
         self.addCleanup(self.cleanup)
@@ -71,8 +69,6 @@ class TokenTerminalTests(unittest.TestCase):
                 process.wait()
             if process.stdout:
                 process.stdout.close()
-        for thread in self.threads:
-            thread.join(1)
         os.close(self.master)
         os.close(self.slave)
 
@@ -101,15 +97,18 @@ class TokenTerminalTests(unittest.TestCase):
     def paste(self, text=MANUAL_TOKEN):
         os.write(self.master, (text + '\n').encode())
 
-    def later(self, action, delay):
-        thread = threading.Timer(delay, action)
-        self.threads.append(thread)
-        thread.start()
-
     def paste_on_fallback(self, *args, **kwargs):
         print(*args, **kwargs)
         if args == (terminal.PASTE,):
             self.paste()
+
+    def fail_on_fallback(self, *args, **kwargs):
+        self.assertNotEqual(args, (terminal.PASTE,), 'The clipboard helper did not supply the token')
+        print(*args, **kwargs)
+
+    def assert_automatic_pickup(self):
+        with patch.object(terminal, 'print', self.fail_on_fallback, create=True):
+            self.assertEqual(self.candidate(), FAKE_TOKEN)
 
     def candidate(self):
         try:
@@ -127,15 +126,21 @@ class TokenTerminalTests(unittest.TestCase):
         return result
 
     def test_fake_helper_pickup_is_hidden_and_reaped(self):
-        self.assertEqual(self.candidate(), FAKE_TOKEN)
+        self.assert_automatic_pickup()
         self.assertIn(terminal.BOTFATHER, self.output.getvalue())
         self.assertIn('No paste is needed.', self.output.getvalue())
 
     def test_retry_does_not_reopen_botfather_or_reprint_qr(self):
-        self.assertEqual(self.candidate(), FAKE_TOKEN)
-        with patch.object(terminal, 'open_url') as opened, patch.object(terminal, 'print_link') as shown:
-            self.frames = [(0, 'READY\n')]
-            self.later(lambda: self.paste(''), 0.05)
+        self.assert_automatic_pickup()
+        self.frames = [(0, 'READY\n')]
+
+        def launch_and_paste(*args, **kwargs):
+            process = self.launch(*args, **kwargs)
+            self.paste('')
+            return process
+
+        with patch.object(terminal, 'open_url') as opened, patch.object(terminal, 'print_link') as shown, \
+                patch.object(terminal.subprocess, 'Popen', side_effect=launch_and_paste):
             try:
                 with redirect_stdout(self.output):
                     self.assertEqual(terminal.obtain_candidate(show_screen=False), '')
@@ -146,7 +151,8 @@ class TokenTerminalTests(unittest.TestCase):
 
     def test_ask_permission_can_outlast_read_timeout(self):
         self.frames = [(0, 'READY\nASK\n'), (0.35, 'TOKEN ' + FAKE_TOKEN + '\n')]
-        self.assertEqual(self.candidate(), FAKE_TOKEN)
+        with patch.object(terminal, 'READ_TIMEOUT', 0.2):
+            self.assert_automatic_pickup()
         self.assertNotIn(terminal.PASTE, self.output.getvalue())
 
     def test_token_ctrl_c_through_real_asyncio_run_is_clean(self):
@@ -182,9 +188,7 @@ class TokenTerminalTests(unittest.TestCase):
                 await INSTALLER['connect_claude'](store)
             try:
                 with patch.object(terminal, 'interactive_mac', return_value=True), \
-                        patch.object(terminal, 'START_TIMEOUT', 10), \
-                        patch.object(terminal, 'READ_TIMEOUT', 10), \
-                        patch('coordinator.setup_terminal.print', side_effect=self.paste_on_fallback, create=True), \
+                        patch.object(terminal, 'print', self.fail_on_fallback, create=True), \
                         patch.dict(globals_, check_bot=check), patch('asyncio.create_subprocess_exec', launch), \
                         patch('pathlib.Path.home', return_value=root), \
                         redirect_stdout(self.output):
@@ -259,7 +263,7 @@ class TokenTerminalTests(unittest.TestCase):
         async def run():
             terminal.hide_input()
             task = asyncio.create_task(terminal.hidden_line('Press Enter'))
-            await asyncio.sleep(0.06)
+            await asyncio.sleep(0)
             self.assertFalse(task.done())
             self.assertFalse(termios.tcgetattr(self.slave)[3] & termios.ECHO)
             self.paste('')
@@ -297,6 +301,7 @@ class TokenTerminalTests(unittest.TestCase):
                 self.assertFalse(termios.tcgetattr(self.slave)[3] & termios.ECHO)
             try:
                 with patch.object(terminal, 'interactive_mac', return_value=True), \
+                        patch.object(terminal, 'print', self.fail_on_fallback, create=True), \
                         patch.dict(INSTALLER['setup'].__globals__, check_bot=check), \
                         patch('builtins.input', side_effect=answer), redirect_stdout(self.output):
                     asyncio.run(run())
@@ -363,7 +368,6 @@ class TokenTerminalTests(unittest.TestCase):
             self.assertIn('Cancelled.', self.output.getvalue())
 
     def test_manual_line_wins_when_both_sources_are_ready(self):
-        self.frames = [(0, 'READY\nTOKEN ' + FAKE_TOKEN + '\n')]
         def paste():
             self.paste()
             self.assertEqual(select.select([self.slave], [], [], 1)[0], [self.slave])
@@ -377,12 +381,13 @@ class TokenTerminalTests(unittest.TestCase):
             if process is not None:
                 self.paste()
                 self.assertEqual(select.select([self.slave], [], [], 1)[0], [self.slave])
-        with patch.object(terminal, 'stop_helper', reap):
+        with patch.object(terminal, 'stop_helper', reap), \
+                patch.object(terminal, 'print', self.fail_on_fallback, create=True):
             self.assertEqual(self.candidate(), MANUAL_TOKEN)
 
     def test_auto_pickup_flushes_partial_hidden_input(self):
         self.on_show = lambda: os.write(self.master, MANUAL_TOKEN.encode())
-        self.assertEqual(self.candidate(), FAKE_TOKEN)
+        self.assert_automatic_pickup()
         os.write(self.master, b'\n')
         self.assertEqual(os.read(self.slave, 4096), b'\n')
 
@@ -395,9 +400,10 @@ class TokenTerminalTests(unittest.TestCase):
                 self.assertIn(terminal.PASTE, self.output.getvalue())
 
     def test_stalled_start_and_stalled_read_stop_watcher(self):
-        for frames in ([], [(0, 'READY\nREADING\n')]):
+        for limit, frames in (('START_TIMEOUT', []), ('READ_TIMEOUT', [(0, 'READY\nREADING\n')])):
             self.frames = frames
-            with patch.object(terminal, 'print', self.paste_on_fallback, create=True):
+            with patch.object(terminal, limit, 0.2), \
+                    patch.object(terminal, 'print', self.paste_on_fallback, create=True):
                 self.assertEqual(self.candidate(), MANUAL_TOKEN)
             self.assertIn(terminal.PASTE, self.output.getvalue())
 
@@ -411,7 +417,7 @@ class TokenTerminalTests(unittest.TestCase):
 
     def test_partial_frames_are_assembled_privately(self):
         self.frames = [(0, 'REA'), (0.01, 'DY\nTOKEN '), (0.01, FAKE_TOKEN + '\n')]
-        self.assertEqual(self.candidate(), FAKE_TOKEN)
+        self.assert_automatic_pickup()
 
     def test_bad_or_oversize_frames_never_reach_output(self):
         for frame in ('TOKEN wrong\n', 'TOKEN ' + 'X' * 300, 'PRIVATE ERROR ' + FAKE_TOKEN + '\n'):
@@ -451,11 +457,9 @@ class TokenTerminalTests(unittest.TestCase):
 
     def test_helper_eof_uses_paste(self):
         self.frames = [(0, 'READY\n')]
-        def end():
-            self.processes[-1].terminate()
-            self.later(self.paste, 0.05)
-        self.on_show = end
-        self.assertEqual(self.candidate(), MANUAL_TOKEN)
+        self.on_show = lambda: self.processes[-1].terminate()
+        with patch.object(terminal, 'print', self.paste_on_fallback, create=True):
+            self.assertEqual(self.candidate(), MANUAL_TOKEN)
         self.assertIn(terminal.PASTE, self.output.getvalue())
 
     def test_token_shape_is_for_pickup_only(self):

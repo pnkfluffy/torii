@@ -5,7 +5,9 @@ Reads the hook event JSON on stdin (Claude Code and Codex use the same shape:
 ``{"tool_name": ..., "tool_input": {...}, "cwd": ...}``). On a hit it writes one
 line to stderr and exits 2, which blocks the call and shows the reason to the
 agent. Everything else exits 0 and prints nothing. A guard bug fails open and
-says so on stderr.
+says so on stderr. Antigravity sends ``{"toolCall": {"name": ..., "args": {...}}, "cwd": ...}``
+and reads ``{"decision": "deny", "reason": ...}`` on stdout on a hit. On allow the guard prints nothing:
+Antigravity reads ``{}`` as a deny, and an explicit allow would skip its permission prompts.
 
 Scope:
   protected files   legacy provider account homes, ~/.config/torii-secrets/**, ~/.config/*-router/**,
@@ -32,9 +34,9 @@ Scope:
                     NAME=$(cat FILE) with no echo/printf/tee in the same command.
 The Read tool is refused for protected paths; the Grep tool is refused on a
 protected path unless its output mode is count or files_with_matches.
-Write calls and Codex patches go to the optional `docs` module of this checkout, which
-refuses a new plan-like file in a repository. Shell calls go to the optional `wait_guard`
-module, which refuses shell wait loops.
+Every call goes to the optional `rewrite_guard` module (worktree hooks that rewrite calls). Write calls
+and Codex patches go to the optional `docs` module (plan-like files). Shell calls go to the optional
+`wait_guard` module (shell wait loops) and `live_guard` (git in the live checkout).
 """
 import glob
 import json
@@ -50,6 +52,7 @@ if _env_home and _env_home not in HOMES:
 
 PROTECTED_DIR_SUFFIXES = ('/.config/torii-secrets', '/.muse-accounts')
 PROTECTED_CONFIG_DIR = re.compile(r'/\.config/[^/]+-router(?:/|$)')
+PROTECTED_CODEX_LOGIN = re.compile(r'/\.codex-accounts/[^/]+/auth\.json$')
 PROTECTED_CI_DIR = re.compile(r'/\.config/[^/]+-ci(?:/(.*))?$')
 PROTECTED_FILE_SUFFIXES = (
     '/.config/telegram-agent-coordinator/bot-token',
@@ -85,6 +88,7 @@ SAFE = {
 WRAPPERS = {'sudo', 'nohup', 'time', 'nice', 'ionice', 'caffeinate', 'command', 'exec', 'xargs', 'env', 'busybox'}
 GREP_LIKE = {'grep', 'egrep', 'fgrep', 'zgrep', 'rg', 'ag', 'ack'}
 COPIERS = {'cp', 'mv', 'install', 'rsync', 'scp', 'ditto'}
+AGY_NON_READERS = {'write_file', 'edit_file'}
 
 
 def expand(token, cwd):
@@ -115,7 +119,7 @@ def protected_path(path):
         for root in PROTECTED_DIR_SUFFIXES:
             if normalized.endswith(root) or root + '/' in normalized:
                 return True
-        if PROTECTED_CONFIG_DIR.search(normalized):
+        if PROTECTED_CONFIG_DIR.search(normalized) or PROTECTED_CODEX_LOGIN.search(normalized):
             return True
         ci = PROTECTED_CI_DIR.search(normalized)
         if ci and (ci.group(1) is None or '/' not in ci.group(1) or TOKEN_BASENAME.search(basename)):
@@ -411,24 +415,41 @@ def decide(event):
     return None
 
 
+def agy_events(event):
+    """An Antigravity event in Claude's shape: run_command as Bash, a run_workflow script as `python3 -c`, a write
+    tool as nothing, and each path argument of any other tool as a Read."""
+    call = event.get('toolCall') or {}
+    args = call.get('args') or {}
+    cwd = args.get('Cwd') or event.get('cwd')
+    if call.get('name') == 'run_command':
+        return [{'tool_name': 'Bash', 'tool_input': {'command': str(args.get('CommandLine') or '')}, 'cwd': cwd}]
+    if call.get('name') in AGY_NON_READERS:
+        return []
+    script = str(args.get('Script') or '') if call.get('name') == 'run_workflow' else ''
+    shell = [{'tool_name': 'Bash', 'tool_input': {'command': 'python3 -c ' + shlex.quote(script)}, 'cwd': cwd}]
+    return shell[:bool(script)] + [{'tool_name': 'Read', 'tool_input': {'file_path': expand(value, cwd)}} for key, values in args.items()
+            if re.search('path|file|dir', key, re.I)
+            for value in (values if isinstance(values, list) else [values]) if isinstance(value, str)]
+
+
 def extension_denial(event):
-    """The refusal from this checkout's optional modules: `docs` for a new plan-like file in a
-    repository, `wait_guard` for a shell wait loop."""
-    name, check = (('docs', 'write_denial') if event.get('tool_name') in ('Write', 'apply_patch')
-                   else ('wait_guard', 'denial') if bash_command(event) is not None else (None, None))
-    if name is None:
-        return None
+    """The refusal from this checkout's optional modules `rewrite_guard`, `docs`, `wait_guard` and `live_guard`."""
+    checks = (('rewrite_guard', 'denial'),) + ((('docs', 'write_denial'),) if event.get('tool_name') in ('Write', 'apply_patch')
+              else (('wait_guard', 'denial'), ('live_guard', 'denial')) if bash_command(event) is not None else ())
     root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    if root not in sys.path:
+    if checks and root not in sys.path:
         sys.path.insert(0, root)
     import importlib
-    try:
-        module = importlib.import_module('coordinator.' + name)
-    except ModuleNotFoundError as error:
-        if error.name != 'coordinator.' + name:
-            raise
-        return None
-    return getattr(module, check)(event)
+    for name, check in checks:
+        try:
+            found = getattr(importlib.import_module('coordinator.' + name), check)(event)
+        except ModuleNotFoundError as error:
+            if error.name != 'coordinator.' + name:
+                raise
+            found = None
+        if found:
+            return found
+    return None
 
 
 def main():
@@ -437,17 +458,25 @@ def main():
     except (ValueError, OSError):
         return 0
     try:
-        reason = decide(event)
-        denial = None if reason else extension_denial(event)
+        agy = 'toolCall' in event
+        reason = denial = None
+        for item in agy_events(event) if agy else [event]:
+            reason = decide(item)
+            denial = None if reason else extension_denial(item)
+            if reason or denial:
+                break
     except Exception as error:
         sys.stderr.write('secret-read-guard: internal error %s\n' % type(error).__name__)
         return 0
+    if reason:
+        denial = ('secret-read-guard: blocked. %s. Never print a token value: read settings with jq keys, '
+                  'check files with stat or ls, or capture into a variable with NAME=$(cat FILE).' % reason)
+    if agy:
+        if denial:
+            sys.stdout.write(json.dumps({'decision': 'deny', 'reason': denial}) + '\n')
+        return 0
     if denial:
         sys.stderr.write(denial + '\n')
-        return 2
-    if reason:
-        sys.stderr.write('secret-read-guard: blocked. %s. Never print a token value: read settings with jq keys, '
-                         'check files with stat or ls, or capture into a variable with NAME=$(cat FILE).\n' % reason)
         return 2
     return 0
 

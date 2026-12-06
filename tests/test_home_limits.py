@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -31,8 +30,8 @@ class HomeLaunchViewTests(unittest.IsolatedAsyncioTestCase):
                 service = Service(store, None, None, Path(temporary), session_factory=factory)
                 parent = await service.start_session('1:2')
                 original = parent.instructions
-                channels = json.loads(original.split('Registered channels: ')[1].splitlines()[0])
-                self.assertEqual([channel['id'] for channel in channels], ['1:2', '1:3'])
+                channels = original.split('Registered channels (topics.list shows folders):\n')[1].split('\nConnected agents:')[0]
+                self.assertEqual(channels, '- 1:2 channel-2\n- 1:3 channel-3')
                 with store.db:
                     self.assertTrue(control_api.call(store, 'topic.home', {'topic': '1:3'}).ok)
                 self.assertIs(await service.start_session('1:2'), parent)
@@ -40,8 +39,8 @@ class HomeLaunchViewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(launched), 1)
                 parent.closed = True
                 replacement = await service.start_session('1:2')
-                channels = json.loads(replacement.instructions.split('Registered channels: ')[1].splitlines()[0])
-                self.assertEqual([channel['id'] for channel in channels], ['1:2'])
+                channels = replacement.instructions.split('Registered channels (topics.list shows folders):\n')[1].split('\nConnected agents:')[0]
+                self.assertEqual(channels, '- 1:2 channel-2')
                 self.assertEqual(len(launched), 2)
             finally:
                 store.close()

@@ -41,7 +41,7 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         self.home = self.root / 'profile'
         self.trash = self.root / 'trash'
         for fixture in (patch('coordinator.host_os.trash_directory', return_value=self.trash),
-                        patch('coordinator.stray_report.process_paths', return_value=[])):
+                        patch('coordinator.host_os.user_lsof_paths', return_value=[])):
             fixture.start()
             self.addCleanup(fixture.stop)
 
@@ -532,7 +532,7 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         self.remember(self.worker())
         self.close_round()
         for error in (OSError('Listing failed'), subprocess.TimeoutExpired('lsof', 30)):
-            with patch('coordinator.stray_report.process_paths', side_effect=error):
+            with patch('coordinator.host_os.user_lsof_paths', side_effect=error):
                 await self.sweep()
             self.assertTrue(path.exists())
         await self.sweep()

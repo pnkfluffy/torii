@@ -90,35 +90,31 @@ for line in sys.stdin:
 
 class CleanupLimitsTests(ReviewSupport, unittest.IsolatedAsyncioTestCase):
     async def test_normal_cleanup_waits_do_not_exhaust_the_error_budget(self):
-        for waiting in ('proof', 'children'):
-            with self.subTest(waiting=waiting):
-                worker, _ = self.spawn()
-                self.scratch(worker).mkdir()
-                self.saved_host(worker)
-                self.store.worker_complete(worker['id'], {'success': True}, 'done')
-                service = Service(self.store, None, self.fake_claude(SMALL), self.root)
-                storage = service.workers.storage
-                with self.temp_scope(), patch('time.time', return_value=1800000000.0) as clock, \
-                        patch('coordinator.close_saves.preserve_worker_proofs',
-                              AsyncMock(return_value=waiting != 'proof')) as proofs, \
-                        patch('coordinator.worker_storage._processes_gone', return_value=waiting != 'children') as gone:
-                    for attempt in range(25):
-                        storage.schedule(worker['id'])
-                        await self.drain(service)
-                        self.assertEqual(storage.state(worker['id'])['retry_at'] - clock.return_value,
-                                         min(300, 2 ** (attempt + 1)))
-                        clock.return_value += 3600
-                    state = storage.state(worker['id'])
-                    self.assertEqual((state['pending'], state['attempts']), (1, 25))
-                    self.assertEqual(self.failures(), 0)
-                    self.assertTrue(self.scratch(worker).is_dir())
-                    proofs.return_value = gone.return_value = True
-                    storage.schedule(worker['id'])
-                    await self.drain(service)
-                self.assertEqual(storage.state(worker['id'])['pending'], 0)
-                self.assertFalse(self.scratch(worker).exists())
+        worker, _ = self.spawn()
+        self.scratch(worker).mkdir()
+        self.saved_host(worker)
+        self.store.worker_complete(worker['id'], {'success': True}, 'done')
+        service = Service(self.store, None, self.fake_claude(SMALL), self.root)
+        storage = service.workers.storage
+        with self.temp_scope(), patch('time.time', return_value=1800000000.0) as clock, \
+                patch('coordinator.worker_storage._processes_gone', return_value=False) as gone:
+            for attempt in range(25):
+                storage.schedule(worker['id'])
+                await self.drain(service)
+                self.assertEqual(storage.state(worker['id'])['retry_at'] - clock.return_value,
+                                 min(300, 2 ** (attempt + 1)))
+                clock.return_value += 3600
+            state = storage.state(worker['id'])
+            self.assertEqual((state['pending'], state['attempts']), (1, 25))
+            self.assertEqual(self.failures(), 0)
+            self.assertTrue(self.scratch(worker).is_dir())
+            gone.return_value = True
+            storage.schedule(worker['id'])
+            await self.drain(service)
+        self.assertEqual(storage.state(worker['id'])['pending'], 0)
+        self.assertFalse(self.scratch(worker).exists())
 
-    async def test_each_cleanup_error_is_one_row_per_worker_with_backoff(self):
+    async def test_cleanup_records_one_problem_per_worker_with_backoff(self):
         workers = []
         storage = worker_storage.WorkerStorage(self.store)
         for _ in range(2):
@@ -134,9 +130,9 @@ class CleanupLimitsTests(ReviewSupport, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(state['retry_at'] - clock.return_value, min(2 ** count, sweeps.delay(count)))
         rows = self.store.db.execute(
             "SELECT worker,task,detail FROM problems WHERE code='temp-cleanup-failed' ORDER BY id").fetchall()
-        self.assertEqual([row['worker'] for row in rows], [worker['id'] for worker in workers] * 2)
-        self.assertEqual(rows[0]['task'], workers[0]['task'])
-        self.assertEqual(rows[-1]['detail'], 'item=%d failures=2 OSError: temporary refusal' % workers[1]['id'])
+        self.assertEqual([tuple(row) for row in rows], [
+            (worker['id'], worker['task'], 'item=%d failures=1 OSError: temporary refusal' % worker['id'])
+            for worker in workers])
 
     async def test_cleanup_error_handles_a_missing_worker_row(self):
         self.store.db.commit()
@@ -184,18 +180,18 @@ class CleanupLimitsTests(ReviewSupport, unittest.IsolatedAsyncioTestCase):
         storage = service.workers.storage
         with self.temp_scope(), patch('time.time', return_value=1800000000.0) as clock, \
                 patch('coordinator.worker_storage._scratch_paths', side_effect=OSError('permanent refusal')) as failed:
-            for _ in range(8):
+            for count in range(1, 9):
                 storage.schedule()
                 await self.drain(service)
                 await storage.reconcile()
+                state = storage.state(worker['id'])
+                self.assertEqual(state['retry_at'] - clock.return_value, 2 ** count)
                 clock.return_value += 3600
             self.assertEqual(failed.call_count, 8)
-            state = storage.state(worker['id'])
             self.assertEqual(state['pending'], 1)
-            self.assertEqual(self.failures(), 8)
-            detail = self.store.db.execute("SELECT detail FROM problems WHERE code='temp-cleanup-failed' "
-                                           "ORDER BY id DESC LIMIT 1").fetchone()[0]
-            self.assertRegex(detail, r'^item=%d failures=8 OSError: permanent refusal at ' % worker['id'])
+            self.assertEqual(self.failures(), 1)
+            detail = self.store.db.execute("SELECT detail FROM problems WHERE code='temp-cleanup-failed'").fetchone()[0]
+            self.assertRegex(detail, r'^item=%d failures=1 OSError: permanent refusal at ' % worker['id'])
             self.assertTrue(self.scratch(worker).is_dir())
             clock.return_value = state['retry_at']
         with self.temp_scope(), patch('time.time', return_value=clock.return_value):
@@ -384,6 +380,30 @@ class FailedLaunchRepro(ReviewSupport, unittest.IsolatedAsyncioTestCase):
 
 
 class CleanupRecoveryTests(ReviewSupport, unittest.IsolatedAsyncioTestCase):
+    async def test_cleanup_uses_the_saved_launch_provider_after_a_worker_move(self):
+        worker, _ = self.spawn('codex')
+        host = self.saved_host(worker)
+        launch = (self.store.directory / 'opencode' / 'workers' / str(worker['id']) /
+                  'launches' / ('a' * 32))
+        temp = launch / 'tmp'
+        temp.mkdir(parents=True)
+        (launch / 'config').mkdir()
+        (host / 'spec.json').write_text(json.dumps({
+            'worker_temp': True, 'provider': 'opencode', 'env': {'TMPDIR': str(temp)}}))
+        self.scratch(worker).mkdir()
+        self.store.worker_complete(worker['id'], {'success': True}, 'done')
+        service = Service(self.store, None, self.fake_claude(SMALL), self.root)
+        storage = service.workers.storage
+        with self.temp_scope():
+            storage.schedule(worker['id'])
+            await self.drain(service)
+        self.assertEqual([row[0] for row in self.store.db.execute(
+            "SELECT detail FROM problems WHERE code='temp-cleanup-failed'")], [])
+        self.assertEqual(storage.state(worker['id'])['pending'], 0)
+        self.assertFalse(temp.exists())
+        self.assertFalse(self.scratch(worker).exists())
+        self.assertTrue((launch / 'config').is_dir())
+
     async def test_mode_zero_and_readonly_trees_preserve_symlink_targets(self):
         outside = self.root / 'outside'
         outside.mkdir()
@@ -445,7 +465,7 @@ readonly.chmod(0o555)
                 await service.workers_once()
                 await self.drain(service)
             self.assertEqual(len(attempts), 2)
-            self.assertEqual(self.failures(), 2)
+            self.assertEqual(self.failures(), 1)
             with patch('time.time', return_value=now + 8):
                 await service.workers_once()
                 await self.drain(service)
@@ -459,17 +479,20 @@ readonly.chmod(0o555)
         (host / 'spec.json').write_text('{broken')
         self.store.worker_complete(worker['id'], {'success': True}, 'done')
         service = Service(self.store, None, self.fake_claude(SMALL), self.root)
+        storage = service.workers.storage
         now = time.time()
         with self.temp_scope(), patch('time.time', return_value=now):
             for _ in range(6):
                 await service.workers_once()
                 await self.drain(service)
             self.assertEqual(self.failures(), 1)
+            self.assertEqual(storage.state(worker['id'])['retry_at'], now + 2)
             self.assertTrue(self.scratch(worker).exists())
             with patch('time.time', return_value=now + 3):
                 await service.workers_once()
                 await self.drain(service)
-            self.assertEqual(self.failures(), 2)
+            self.assertEqual(storage.state(worker['id'])['retry_at'], now + 7)
+            self.assertEqual(self.failures(), 1)
             (host / 'spec.json').write_text(json.dumps({'worker_temp': True, 'env': {'TMPDIR': str(self.scratch(worker))}}))
             with patch('time.time', return_value=now + 8):
                 await service.workers_once()
@@ -547,7 +570,6 @@ readonly.chmod(0o555)
 
 
 class CleanupCostTests(ReviewSupport, unittest.IsolatedAsyncioTestCase):
-    @patch('coordinator.close_saves.preserve_worker_proofs', new=AsyncMock(return_value=True))
     async def test_startup_and_later_passes_read_bounded_rows_with_5000_final_workers(self):
         now = time.time()
         with self.store.db:
@@ -744,24 +766,3 @@ class OpenCodeInstructionTests(ReviewSupport, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(spawned.data['results'], str(self.expected_results))
                 self.assertEqual(self.expected_results.stat().st_mode & 0o777, 0o700)
                 await self.drain(service)
-
-
-class SharedDeletionLockTests(StorageSupport, unittest.IsolatedAsyncioTestCase):
-    async def test_staged_temp_removal_does_not_wait_for_closed_copy_deletion(self):
-        from coordinator import workspaces
-        worker, _ = self.spawn()
-        self.store.worker_complete(worker['id'], {'success': True})
-        detached = self.base / ('.deleting-' + str(worker['id']))
-        (detached / 'tree').mkdir(parents=True)
-        (detached / 'tree' / 'build.log').write_text('scratch')
-        with self.store.transaction():
-            self.store.db.execute('INSERT OR IGNORE INTO worker_temp_state(worker) VALUES (?)', (worker['id'],))
-            self.store.db.execute('UPDATE worker_temp_state SET finished=0,pending=1,staged=? WHERE worker=?',
-                                  (json.dumps([str(detached)]), worker['id']))
-        storage = worker_storage.WorkerStorage(self.store)
-        self.addCleanup(storage.close)
-        with self.temp_scope():
-            async with workspaces._repository_lock(self.store.directory, 'closed-copy-deletion'):
-                await asyncio.wait_for(storage.cleanup(worker['id']), 10)
-        self.assertFalse(detached.exists())
-        self.assertEqual((storage.state(worker['id'])['staged'], storage.state(worker['id'])['pending']), ('[]', 0))

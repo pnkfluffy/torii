@@ -17,8 +17,10 @@ import urllib.request
 
 if __package__:
     from . import host_os
+    from . import tls
 else:
     import host_os
+    import tls
 
 SETUP_TIMEOUT = 3600
 REPAIR_RETRY = 60
@@ -74,7 +76,7 @@ def uv_binary(directory, env):
         return str(binary)
     target, digest = host_os.host_archive(UV_ARCHIVES)
     url = 'https://github.com/astral-sh/uv/releases/download/' + UV_VERSION + '/uv-' + target + '.tar.gz'
-    with urllib.request.urlopen(url, timeout=120) as response:
+    with urllib.request.urlopen(url, timeout=120, context=tls.client_context()) as response:
         archive = response.read(32 * 1024 * 1024 + 1)
     if len(archive) > 32 * 1024 * 1024 or hashlib.sha256(archive).hexdigest() != digest:
         raise RuntimeError('uv archive checksum mismatch')

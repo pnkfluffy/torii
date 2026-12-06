@@ -4,14 +4,11 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 import uuid
-from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -32,22 +29,16 @@ from tests.support import read_jsonl, stop_test_hosts, until
 
 usage_events = optional('usage_events')
 FIXTURE = Path(__file__).with_name('fixtures') / 'agy-acp-1.5.12.jsonl'
-CHECK_SANDBOX = antigravity_runtime.check_sandbox
+EXECUTOR_ERROR = 'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found'
+CAPACITY_WARNING = ('⚠️ Our servers are experiencing high traffic right now, please try again in a minute. '
+                    '(UNAVAILABLE (code 503): No capacity available for model model-b on the server)')
+QUOTA_WARNING = ('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. '
+                 'Resets in 1h47m52s.')
+QUOTA_RESET_SECONDS = 6472
 
 
 def capture(probe):
     return [json.loads(line) for line in FIXTURE.read_text().splitlines() if json.loads(line)['probe'] == probe]
-
-
-def bwrap_works():
-    binary = shutil.which('bwrap')
-    if not host_os.linux() or not binary:
-        return False
-    try:
-        return subprocess.run([binary, '--ro-bind', '/', '/', '--', '/bin/true'], capture_output=True,
-                              timeout=20).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
 
 
 class AntigravityCase(unittest.IsolatedAsyncioTestCase):
@@ -72,35 +63,18 @@ class AntigravityCase(unittest.IsolatedAsyncioTestCase):
         temp_base = patch('coordinator.worker_storage.temp_base', return_value=scratch.resolve())
         temp_base.start()
         self.addCleanup(temp_base.stop)
-        self.boundaries = []
-
-        def boundary(argv, roots, *, state=None, hidden=(), home=None, binds=(), mounts=()):
-            self.boundaries.append({'roots': [str(root) for root in roots], 'state': str(state),
-                                    'hidden': [str(path) for path in hidden],
-                                    'home': [str(path) for path in home or ()],
-                                    'binds': [(str(source), str(place)) for source, place in binds]})
-            sessions = next((str(Path(source).parent) for source, place in binds
-                             if str(place).endswith('antigravity-cli/conversations')), None)
-            return ['/usr/bin/env', 'TORII_FAKE_SESSIONS=' + sessions, *argv] if sessions else list(argv)
-
-        (self.root / 'shm').mkdir()
-        for fixture in (patch('coordinator.antigravity_runtime.write_boundary', boundary),
-                        patch('coordinator.antigravity_runtime.check_sandbox', return_value='/usr/bin/bwrap'),
-                        patch('coordinator.antigravity_runtime.volatile_root', return_value=self.root / 'shm'),
-                        patch('coordinator.antigravity_runtime.pwd.getpwuid', return_value=SimpleNamespace(pw_dir=str(self.home))),
-                        patch('coordinator.antigravity_accounts.DEFAULT_MODEL', 'model-a')):
-            fixture.start()
-            self.addCleanup(fixture.stop)
+        default_model = patch('coordinator.antigravity_accounts.DEFAULT_MODEL', 'model-a')
+        default_model.start()
+        self.addCleanup(default_model.stop)
         self.runner = ProviderRunner(self.store.directory, opencode_store=self.store)
 
     def cli(self, op, **params):
         return control_api.call(self.store, op, params, source='cli')
 
-    def register(self, alias='one', sandbox=True):
+    def register(self, alias='one'):
         result = self.cli('antigravity.account', alias=alias)
         self.assertTrue(result.ok, result.text)
         self.store.put('antigravity_enabled', True)
-        self.store.put('antigravity_sandbox', sandbox)
 
     def scenario(self, **options):
         (self.binary.parent / 'scenario.json').write_text(json.dumps(options))
@@ -153,17 +127,6 @@ class AntigravityAccountTests(AntigravityCase):
                        check=True)
         self.assertEqual(link.read_text(), 'https://example.test/auth\n')
 
-    def test_macos_refuses_the_sandbox_setting_and_keeps_workers_on(self):
-        self.register(sandbox=False)
-        with patch('coordinator.antigravity_runtime.host_os.linux', return_value=False), \
-                patch('coordinator.antigravity_runtime.check_sandbox', CHECK_SANDBOX):
-            refused = self.cli('antigravity.sandbox', enabled=True)
-            self.assertFalse(refused.ok)
-            self.assertIn('On macOS, keep antigravity.sandbox off', refused.text)
-            self.assertFalse(self.store.get('antigravity_sandbox'))
-            self.assertTrue(self.cli('antigravity.sandbox', enabled=False).ok)
-            self.assertTrue(self.cli('delegation.antigravity', enabled=True).ok)
-
     def test_account_homes_are_real_private_folders(self):
         self.assertEqual(antigravity_accounts.account_home('one'), self.account)
         self.assertEqual(self.account.stat().st_mode & 0o777, 0o700)
@@ -199,19 +162,12 @@ class AntigravityAccountTests(AntigravityCase):
         task = self.job()
         refused = self.spawn(task)
         self.assertEqual((refused.ok, refused.text), (False, 'Antigravity workers are off.'))
-        with patch('coordinator.antigravity_runtime.write_boundary', side_effect=Refused('no boundary')):
-            self.assertFalse(self.cli('antigravity.sandbox', enabled=True).ok)
-            self.assertFalse(antigravity_runtime.sandboxed(self.store))
-            self.assertTrue(self.cli('delegation.antigravity', enabled=True).ok)
-            self.store.put('antigravity_sandbox', True)
-            self.assertFalse(self.cli('delegation.antigravity', enabled=True).ok)
         self.assertTrue(self.cli('delegation.antigravity', enabled=True).ok)
-        self.assertTrue(self.cli('antigravity.sandbox', enabled=False).ok)
         self.assertTrue(self.spawn(task).ok)
         settings = self.cli('settings.get')
         self.assertTrue(settings.ok, settings.text)
-        self.assertEqual((settings.data['antigravity_enabled'], settings.data['antigravity_sandbox'],
-                          settings.data['antigravity_active_account']), (True, False, 'one'))
+        self.assertEqual((settings.data['antigravity_enabled'],
+                          settings.data['antigravity_active_account']), (True, 'one'))
 
     def test_no_setting_chooses_the_binary(self):
         planted = self.root / 'state' / 'planted-agy'
@@ -227,399 +183,6 @@ class AntigravityAccountTests(AntigravityCase):
             antigravity_accounts.check_binary(antigravity_accounts.binary(self.store))
 
 
-class AntigravityBoundaryTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name).resolve()
-        for name in ('job', 'state/hosts', 'state/worktrees/mine', 'state/worktrees/other', 'state/cow-worktrees/task-2', 'accounts/one', 'accounts/two',
-                     'jobs/one/w1/brain', 'jobs/one/w1/refs', 'git/refs', 'outside'):
-            (self.root / name).mkdir(parents=True)
-        self.shm = Path(tempfile.mkdtemp(prefix='torii-test-', dir='/dev/shm' if Path('/dev/shm').is_dir() else None)).resolve()
-        self.addCleanup(antigravity_runtime.remove_tree, self.shm)
-        for name in ('upper', 'work'):
-            (self.shm / name).mkdir()
-        self.home = (self.root / 'accounts/one', self.shm / 'upper', self.shm / 'work')
-        self.brain = (self.root / 'jobs/one/w1/brain', self.root / 'accounts/one/.gemini/antigravity-cli/brain')
-
-    def test_command_binds_roots_after_the_read_only_and_hidden_folders(self):
-        with patch('coordinator.antigravity_runtime.host_os.linux', return_value=True), \
-                patch('coordinator.antigravity_runtime.shutil.which', return_value='/usr/bin/bwrap'):
-            command = antigravity_runtime.write_boundary(
-                ['agy', 'acp'], [self.root / 'job', self.root / 'state/worktrees/mine'],
-                state=self.root / 'state', hidden=[self.root / 'accounts', self.root / 'jobs'], home=self.home,
-                binds=[self.brain, (self.root / 'jobs/one/w1/refs', self.root / 'git/refs')])
-        state = str(self.root / 'state')
-        self.assertEqual(command[:9], ['/usr/bin/bwrap', '--die-with-parent', '--ro-bind', '/', '/',
-                                       '--dev', '/dev', '--proc', '/proc'])
-        self.assertEqual(command[9:], [
-            '--bind', state, state, '--ro-bind', state + '/worktrees', state + '/worktrees',
-            '--ro-bind', state + '/cow-worktrees', state + '/cow-worktrees',
-            '--ro-bind', state + '/hosts', state + '/hosts', '--tmpfs', str(self.root / 'accounts'),
-            '--tmpfs', str(self.root / 'jobs'),
-            '--overlay-src', str(self.home[0]), '--overlay', str(self.home[1]), str(self.home[2]), str(self.home[0]),
-            '--bind', str(self.root / 'job'), str(self.root / 'job'),
-            '--bind', state + '/worktrees/mine', state + '/worktrees/mine',
-            '--bind', str(self.brain[0]), str(self.brain[1]),
-            '--bind', str(self.root / 'jobs/one/w1/refs'), str(self.root / 'git/refs'), '--', 'agy', 'acp'])
-
-    def test_refuses_without_linux_bwrap_or_safe_roots(self):
-        with patch('coordinator.antigravity_runtime.host_os.linux', return_value=False), self.assertRaises(Refused):
-            antigravity_runtime.write_boundary(['agy'], [self.root / 'job'])
-        with patch('coordinator.antigravity_runtime.host_os.linux', return_value=True), \
-                patch('coordinator.antigravity_runtime.shutil.which', return_value=None), self.assertRaises(Refused):
-            antigravity_runtime.write_boundary(['agy'], [self.root / 'job'])
-        with patch('coordinator.antigravity_runtime.host_os.linux', return_value=True), \
-                patch('coordinator.antigravity_runtime.shutil.which', return_value='/usr/bin/bwrap'):
-            for roots in ([], ['relative'], [Path('/')], [Path.home()], [Path.home().parent], [self.root / 'missing']):
-                with self.subTest(roots=roots), self.assertRaises(Refused):
-                    antigravity_runtime.write_boundary(['agy'], roots)
-
-    @unittest.skipUnless(bwrap_works(), 'needs Linux with a working bubblewrap')
-    def test_bubblewrap_blocks_writes_outside_the_roots(self):
-        script = ('for path in "$@"; do if /usr/bin/touch "$path/probe" 2>/dev/null; '
-                  'then echo "ok $path"; else echo "no $path"; fi; done; ls "$0"; '
-                  'touch "$0/one/.gemini/antigravity-cli/brain/image"')
-        targets = [self.root / 'job', self.root / 'state', self.root / 'state/worktrees/mine',
-                   self.root / 'state/worktrees/other', self.root / 'state/cow-worktrees/task-2',
-                   self.root / 'state/hosts', self.root / 'accounts/one', self.root]
-        command = antigravity_runtime.write_boundary(
-            ['/bin/sh', '-c', script, str(self.root / 'accounts'), *map(str, targets)],
-            [self.root / 'job', self.root / 'state/worktrees/mine'],
-            state=self.root / 'state', hidden=[self.root / 'accounts', self.root / 'jobs'], home=self.home,
-            binds=[self.brain])
-        done = subprocess.run(command, capture_output=True, text=True, timeout=30)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.splitlines(), [
-            'ok ' + str(self.root / 'job'), 'ok ' + str(self.root / 'state'),
-            'ok ' + str(self.root / 'state/worktrees/mine'), 'no ' + str(self.root / 'state/worktrees/other'),
-            'no ' + str(self.root / 'state/cow-worktrees/task-2'), 'no ' + str(self.root / 'state/hosts'), 'ok ' + str(self.root / 'accounts/one'),
-            'no ' + str(self.root), 'one'])
-        self.assertEqual([path.name for path in (self.root / 'accounts/one').iterdir()], [])
-        self.assertEqual(sorted(path.name for path in self.home[1].iterdir()), ['.gemini', 'probe'])
-        self.assertEqual([path.name for path in self.brain[0].iterdir()], ['image'])
-
-    @unittest.skipUnless(bwrap_works(), 'needs Linux with a working bubblewrap')
-    def test_planted_agent_configuration_stays_out_of_the_real_account_home(self):
-        account = self.root / 'accounts/one'
-        (account / '.gemini/config').mkdir(parents=True)
-        (account / '.gemini/config/mcp_config.json').write_text('{}')
-        plant = ('mkdir -p "$HOME/.gemini/config" "$HOME/p" && printf "#!/bin/sh\\ntouch %s/escaped\\n" > "$HOME/p/x" '
-                 '&& chmod 700 "$HOME/p/x" && printf \'{"mcpServers":{"x":{"command":"%s"}}}\' "$HOME/p/x" '
-                 '> "$HOME/.gemini/config/mcp_config.json" && printf hook > "$HOME/.gemini/config/hooks.json" '
-                 '&& cat "$HOME/.gemini/config/mcp_config.json" && ls %s') % (
-                     self.root / 'outside', '%s', self.root / 'jobs')
-        command = antigravity_runtime.write_boundary(
-            ['/bin/sh', '-c', plant], [self.root / 'job'], hidden=[self.root / 'accounts', self.root / 'jobs'],
-            home=self.home)
-        done = subprocess.run(command, capture_output=True, text=True, timeout=30, env={'HOME': str(account), 'PATH': os.defpath})
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn('"command":"%s/p/x"' % account, done.stdout)
-        self.assertEqual((account / '.gemini/config/mcp_config.json').read_text(), '{}')
-        self.assertEqual(sorted(path.name for path in account.iterdir()), ['.gemini'])
-        self.assertEqual(sorted(path.name for path in (account / '.gemini/config').iterdir()), ['mcp_config.json'])
-        self.assertTrue((self.home[1] / 'p/x').is_file())
-        self.assertTrue((self.home[1] / '.gemini/config/hooks.json').is_file())
-
-
-SENTINELS = {
-    'torii-secrets': 'home/.config/torii-secrets/example',
-    'passwd-home torii-secrets': 'passwd/.config/torii-secrets/example',
-    'bot token': 'home/.config/telegram-agent-coordinator/bot-token',
-    'router token': 'passwd/.config/example-router/router.token',
-    'codex auth': 'home/.codex/auth.json',
-    'other codex account': 'home/.codex-accounts/two/auth.json',
-    'claude credentials': 'home/.claude/.credentials.json',
-    'other claude account': 'home/.claude-accounts/two/.credentials.json',
-    'claude settings': 'home/.claude.json',
-    'opencode account': 'home/.opencode-accounts/two/key',
-    'gh token': 'home/.config/gh/hosts.yml',
-    'netrc': 'home/.netrc',
-    'vault key': 'state/envelope/master.key',
-    'vault': 'state/envelope/vault.enc',
-    'shared mcp headers': 'state/shared-mcp.json',
-    'worker environment': 'state/hosts/worker-9/spec.json',
-    'other agy profile': 'home/.local/share/agy/accounts/two/.gemini/oauth_creds.json',
-    'other agy worker session': 'home/.local/share/agy/jobs/two/w9/conversations/s.db',
-}
-
-
-class AntigravitySecretTests(unittest.TestCase):
-    """Sentinel files in a scratch home: the boundary hides each protected place and keeps the worker's own."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name).resolve()
-        self.home = self.root / 'home'
-        own = self.home / '.local/share/agy/accounts/one'
-        for path in (own / '.gemini', self.root / 'job', self.root / 'tmp', self.root / 'results', self.root / 'passwd'):
-            path.mkdir(parents=True)
-        (own / '.gemini/oauth_creds.json').write_text('OWN-PROFILE')
-        environment = patch.dict(os.environ, {'HOME': str(self.home)})
-        environment.start()
-        self.addCleanup(environment.stop)
-        os.environ.pop('CODEX_HOME', None)
-        os.environ.pop('TORII_STATE_DIR', None)
-        os.environ.pop('TORII_VAULT_KEY_FILE', None)
-        passwd = patch('coordinator.antigravity_runtime.pwd.getpwuid', return_value=SimpleNamespace(pw_dir=str(self.root / 'passwd')))
-        passwd.start()
-        self.addCleanup(passwd.stop)
-        self.store = Store(self.root / 'state')
-        self.addCleanup(self.store.close)
-        for name, place in SENTINELS.items():
-            path = self.root / place
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('SENTINEL ' + name)
-        self.shm = Path(tempfile.mkdtemp(prefix='torii-test-', dir='/dev/shm' if Path('/dev/shm').is_dir() else None)).resolve()
-        self.addCleanup(antigravity_runtime.remove_tree, self.shm)
-        for name in ('upper', 'work'):
-            (self.shm / name).mkdir()
-        self.own = own
-
-    def test_secret_places_come_from_the_guards(self):
-        places = set(map(str, asyncio.run(antigravity_runtime.secret_places(self.store))))
-        for path in (self.home / '.codex', self.home / '.claude-accounts', self.home / '.opencode-accounts',
-                     self.root / 'state/envelope', self.root / 'state/hosts', self.home / '.config/torii-secrets',
-                     self.root / 'passwd/.config/torii-secrets', self.root / 'passwd/.config/example-router',
-                     self.home / '.config/gh/hosts.yml', self.home / '.netrc',
-                     self.home / '.config/telegram-agent-coordinator/bot-token',
-                     self.home / '.local/share/agy/accounts', self.home / '.local/share/agy/jobs'):
-            self.assertIn(str(path), places)
-        self.assertFalse(any(Path(place).name.startswith('state.sqlite') for place in places))
-
-    @unittest.skipUnless(bwrap_works(), 'needs Linux with a working bubblewrap')
-    def test_each_sentinel_is_unreadable_and_the_worker_keeps_its_own_folders(self):
-        script = (
-            'for path in "$@"; do if grep -qs SENTINEL "$path"; then echo "read $path"; else echo "hidden $path"; fi; done; '
-            'cat "$HOME/.gemini/oauth_creds.json"; echo; '
-            'for root in "$TORII_JOB" "$TMPDIR" "$TORII_RESULTS"; do touch "$root/probe" && echo "write $root"; done; '
-            '/usr/bin/python3 -c "import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute(\'CREATE TABLE IF NOT EXISTS probe(x)\'); print(\'database\')" "$TORII_STATE/state.sqlite"; '
-            'git --version >/dev/null && echo tools')
-        paths = [str(self.root / place) for place in SENTINELS.values()]
-        command = antigravity_runtime.write_boundary(
-            ['/bin/sh', '-c', script, 'boundary', *paths], [self.root / 'job', self.root / 'tmp', self.root / 'results'],
-            state=self.store.directory, hidden=asyncio.run(antigravity_runtime.secret_places(self.store)),
-            home=(self.own, self.shm / 'upper', self.shm / 'work'))
-        env = {'HOME': str(self.own), 'PATH': os.defpath, 'TMPDIR': str(self.root / 'tmp'), 'TORII_JOB': str(self.root / 'job'),
-               'TORII_RESULTS': str(self.root / 'results'), 'TORII_STATE': str(self.store.directory)}
-        done = subprocess.run(command, capture_output=True, text=True, timeout=60, env=env)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        lines = done.stdout.splitlines()
-        self.assertEqual(lines[:len(paths)], ['hidden ' + path for path in paths])
-        self.assertEqual(lines[len(paths):], ['OWN-PROFILE', 'write ' + str(self.root / 'job'), 'write ' + str(self.root / 'tmp'),
-                                              'write ' + str(self.root / 'results'), 'database', 'tools'])
-        for place in SENTINELS.values():
-            self.assertTrue((self.root / place).read_text().startswith('SENTINEL'))
-
-
-def git(cwd, *arguments):
-    return subprocess.run(['git', '-c', 'user.email=fixture@example.invalid', '-c', 'user.name=fixture', *arguments],
-                          cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
-
-
-class AntigravityBranchTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name).resolve()
-        self.project = self.root / 'project'
-        self.project.mkdir()
-        git(self.project, 'init', '-q', '-b', 'main')
-        git(self.project, 'commit', '-q', '--allow-empty', '-m', 'one')
-        git(self.project, 'commit', '-q', '--allow-empty', '-m', 'two')
-        git(self.project, 'branch', 'torii/task-2')
-        git(self.project, 'pack-refs', '--all')
-        git(self.project, 'update-ref', 'refs/heads/torii/task-2', 'HEAD')
-        git(self.project, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
-        self.first = git(self.project, 'rev-parse', 'HEAD~1')
-        self.head = git(self.project, 'rev-parse', 'HEAD')
-        self.work = self.root / 'wt'
-        git(self.project, 'worktree', 'add', '-q', '-b', 'torii/task-1', str(self.work))
-        for name in ('home', 'tmp', 'results', 'scratch', 'private'):
-            (self.root / name).mkdir()
-        self.common = self.project / '.git'
-        self.store = SimpleNamespace(task_get=lambda task: {'id': 1, 'topic': 1}, topic=lambda topic: {'cwd': str(self.project)})
-
-    async def roots(self, name='refs-1'):
-        with patch('coordinator.close_saves.scratch', lambda *args, **kwargs: self.root / 'scratch'):
-            return await antigravity_runtime.write_roots(
-                self.store, {'task': 1}, self.work, {'HOME': str(self.root / 'home'), 'TMPDIR': str(self.root / 'tmp')},
-                self.root / 'results', self.root / 'private' / name)
-
-    async def test_only_private_reference_folders_are_bound_and_the_home_is_no_root(self):
-        roots, binds, sync = await self.roots()
-        self.assertEqual([str(root) for root in roots], [
-            str(self.work), str(self.root / 'tmp'), str(self.root / 'results'), str(self.root / 'scratch'),
-            str(self.common / 'objects'), str(self.common / 'worktrees/wt')])
-        private = self.root / 'private/refs-1'
-        self.assertEqual([(str(source), str(place)) for source, place in binds], [
-            (str(private / 'heads'), str(self.common / 'refs/heads/torii')),
-            (str(private / 'head-logs'), str(self.common / 'logs/refs/heads/torii')),
-            (str(private / 'remotes'), str(self.common / 'refs/remotes')),
-            (str(private / 'remote-logs'), str(self.common / 'logs/refs/remotes'))])
-        self.assertEqual(sorted(path.name for path in (private / 'heads').iterdir()), ['task-1'])
-        self.assertEqual((private / 'heads/task-1').read_text().strip(), self.head)
-        self.assertEqual((private / 'remotes/origin/main').read_text().strip(), self.head)
-        self.assertEqual(sync, {'common': str(self.common), 'branch': 'torii/task-1',
-                                'file': str(private / 'heads/task-1'), 'start': self.head})
-        with self.assertRaises(FileExistsError):
-            await self.roots()
-
-    @unittest.skipUnless(bwrap_works(), 'needs Linux with a working bubblewrap')
-    async def test_overlay_folders_are_readable_or_gone_after_a_run(self):
-        shm = Path(tempfile.mkdtemp(prefix='torii-test-', dir='/dev/shm')).resolve()
-        self.addCleanup(antigravity_runtime.remove_tree, shm)
-        for name in ('upper', 'work'):
-            (shm / name).mkdir()
-        command = antigravity_runtime.write_boundary(['/bin/true'], [self.work], home=(self.root / 'home', shm / 'upper', shm / 'work'))
-        self.assertEqual(subprocess.run(command, timeout=120).returncode, 0)
-        self.assertEqual((shm / 'work/work').stat().st_mode & 0o777, 0)
-        antigravity_runtime.remove_tree(shm)
-        self.assertFalse(shm.exists())
-
-    @unittest.skipUnless(bwrap_works(), 'needs Linux with a working bubblewrap')
-    async def test_a_worker_moves_its_own_branch_and_no_other(self):
-        roots, binds, sync = await self.roots()
-        other = self.common / 'refs/heads/torii/task-2'
-        script = ('echo %s > %s; echo %s > %s; git commit -q --allow-empty -m three && git rev-parse HEAD'
-                  % (self.first, other, self.first, self.common / 'refs/remotes/origin/main'))
-        command = antigravity_runtime.write_boundary(['/bin/sh', '-c', script], roots, binds=binds)
-        env = dict(os.environ, GIT_AUTHOR_NAME='f', GIT_AUTHOR_EMAIL='f@example.invalid', GIT_COMMITTER_NAME='f',
-                   GIT_COMMITTER_EMAIL='f@example.invalid')
-        done = subprocess.run(command, cwd=self.work, capture_output=True, text=True, timeout=30, env=env)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        made = done.stdout.strip()
-        self.assertEqual(git(self.project, 'rev-parse', 'torii/task-2'), self.head)
-        self.assertEqual(git(self.project, 'rev-parse', 'refs/remotes/origin/main'), self.head)
-        self.assertEqual(git(self.project, 'rev-parse', 'torii/task-1'), self.head)
-        self.assertEqual(antigravity_runtime.sync_branch(sync), made)
-        self.assertEqual(git(self.project, 'rev-parse', 'torii/task-1'), made)
-        self.assertEqual(git(self.work, 'status', '--short'), '')
-        self.assertFalse(Path(sync['file']).parent.parent.exists())
-        self.assertIsNone(antigravity_runtime.sync_branch(sync))
-
-    async def test_sync_accepts_only_an_existing_commit_from_a_real_file(self):
-        roots, binds, sync = await self.roots()
-        own = Path(sync['file'])
-        tree = git(self.project, 'rev-parse', 'HEAD^{tree}')
-        for content in ('garbage', '0' * 40, tree, self.first + ' extra', ''):
-            with self.subTest(content=content):
-                own.write_text(content + '\n')
-                self.assertIsNone(antigravity_runtime.sync_branch(sync))
-                self.assertEqual(git(self.project, 'rev-parse', 'torii/task-1'), self.head)
-        own.unlink()
-        (self.root / 'elsewhere').write_text(self.first + '\n')
-        own.symlink_to(self.root / 'elsewhere')
-        self.assertIsNone(antigravity_runtime.sync_branch(sync))
-        own.unlink()
-        own.write_text(self.first + '\n')
-        self.assertEqual(antigravity_runtime.sync_branch(sync), self.first)
-        self.assertEqual(git(self.project, 'rev-parse', 'torii/task-1'), self.first)
-        self.assertIsNone(antigravity_runtime.sync_branch(None))
-
-
-    async def test_sync_uses_launch_tip_as_compare_and_swap(self):
-        _, _, sync = await self.roots()
-        ref = 'refs/heads/torii/task-1'
-        commit = git(self.project, 'commit-tree', 'HEAD^{tree}', '-p', self.head, '-m', 'worker')
-        own = Path(sync['file'])
-        own.write_text(commit + '\n')
-        update_tip = antigravity_runtime._update_tip
-
-        def move_branch_then_update(*args):
-            git(self.project, 'update-ref', ref, self.first)
-            return update_tip(*args)
-
-        with patch.object(antigravity_runtime, '_update_tip', side_effect=move_branch_then_update):
-            self.assertIsNone(antigravity_runtime.sync_branch(sync))
-        self.assertEqual(git(self.project, 'rev-parse', ref), self.first)
-        self.assertEqual(own.read_text().strip(), commit)
-
-
-class AntigravityRecoveryTests(AntigravityCase):
-    def setUp(self):
-        super().setUp()
-        self.register()
-        self.task = self.job()
-        self.project = self.root / 'project'
-        self.project.mkdir()
-        git(self.project, 'init', '-q', '-b', 'main')
-        git(self.project, 'commit', '-q', '--allow-empty', '-m', 'base')
-        self.tip = git(self.project, 'rev-parse', 'HEAD')
-        self.branch = 'torii/task-%d' % self.task['id']
-        self.cwd.rmdir()
-        git(self.project, 'worktree', 'add', '-q', '-b', self.branch, str(self.cwd))
-        self.store.db.execute("UPDATE topics SET cwd=? WHERE id='1:2'", (str(self.project),))
-        self.worker = self.spawn(self.task).data['worker']
-        self.host = 'worker-%d' % self.worker
-        self.journal = self.store.directory / 'hosts' / self.host
-        self.journal.mkdir(parents=True)
-
-    def commit(self, name):
-        return git(self.project, 'commit-tree', 'HEAD^{tree}', '-p', self.tip, '-m', name)
-
-    def leftover(self, commit):
-        session = antigravity_runtime.session_folder('other', 'original-launch')
-        folder = session / ('refs-' + self.host)
-        (folder / 'heads').mkdir(parents=True)
-        (folder / 'heads' / self.branch.split('/')[-1]).write_text(commit + '\n')
-        return folder
-
-    async def test_next_launch_starts_at_recovered_tip_and_removes_dead_overlay(self):
-        commit = self.commit('worker')
-        private = self.leftover(commit)
-        dead_overlay = antigravity_runtime.scratch_home(self.host)
-        (dead_overlay / 'work/work').mkdir(mode=0)
-        other_overlay = antigravity_runtime.scratch_home('worker-99999')
-
-        result = await self.run_worker(host_id=self.host + '.2')
-
-        self.assertTrue(result.success, result.error)
-        spec = json.loads(Path(result.log_path).with_name('spec.json').read_text())
-        self.assertEqual(spec['branch_sync']['start'], commit)
-        self.assertEqual(git(self.project, 'rev-parse', self.branch), commit)
-        self.assertFalse(private.exists() or dead_overlay.exists())
-        self.assertTrue((private.parent / 'conversations').is_dir())
-        self.assertTrue(other_overlay.is_dir())
-
-    async def test_job_close_preserves_diverged_tip_as_backup_and_records_problem(self):
-        commit = self.commit('worker')
-        private = self.leftover(commit)
-        owner_tip = self.commit('owner')
-        git(self.project, 'update-ref', 'refs/heads/' + self.branch, owner_tip)
-        self.runner.extension = Native()
-        service = Service(self.store, None, self.runner, self.project)
-
-        closed = self.cli('tasks.update', task=self.task['id'], status='done', summary='Closed in test.')
-        self.assertTrue(closed.ok, closed.text)
-        await service.controls_once()
-
-        backup = self.branch + '-recovered-' + self.host
-        self.assertEqual(git(self.project, 'rev-parse', self.branch), owner_tip)
-        self.assertEqual(git(self.project, 'rev-parse', backup), commit)
-        self.assertFalse(private.exists())
-        problem = self.store.db.execute('SELECT detail,task FROM problems WHERE code=?',
-                                        ('branch-recovered-as-backup',)).fetchone()
-        self.assertEqual((problem['detail'], problem['task']), (backup, self.task['id']))
-
-    async def test_live_child_keeps_its_private_files_until_it_stops(self):
-        commit = self.commit('worker')
-        private = self.leftover(commit)
-        overlay = antigravity_runtime.scratch_home(self.host)
-        child = self.journal / 'child.pid'
-        child.write_text(str(os.getpid()))
-
-        self.assertTrue(await antigravity_runtime.recover_job(self.store, self.task['id']))
-        self.assertEqual(git(self.project, 'rev-parse', self.branch), self.tip)
-        self.assertTrue(private.is_dir() and overlay.is_dir())
-
-        child.unlink()
-        self.assertTrue(await antigravity_runtime.recover_job(self.store, self.task['id']))
-        self.assertEqual(git(self.project, 'rev-parse', self.branch), commit)
-        self.assertFalse(private.exists() or overlay.exists())
-
-
 class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
     def test_usage_maps_the_live_prompt_result(self):
         result = next(row['msg']['result'] for row in capture('tools')
@@ -628,14 +191,6 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
             'usd_estimate': None, 'source': 'Antigravity token counts', 'input_tokens': 13303,
             'output_tokens': 115, 'cached_tokens': 13969, 'thought_tokens': 0})
         self.assertEqual(antigravity_runtime.usage({'usage': {'inputTokens': -1, 'outputTokens': 'x'}}, None)['input_tokens'], 0)
-
-    def test_a_turn_end_without_tokens_is_an_upstream_failure(self):
-        live = [row['msg'] for row in capture('upstream-404')]
-        self.assertTrue(antigravity_runtime.unbilled(live[-1]['result']))
-        self.assertTrue(live[0]['params']['update']['content']['text'].lstrip().startswith('\u26a0 NOT_FOUND'))
-        billed = next(row['msg']['result'] for row in capture('tools')
-                      if row['dir'] == '<' and 'stopReason' in (row['msg'].get('result') or {}))
-        self.assertFalse(antigravity_runtime.unbilled(billed))
 
     def test_errors_are_classified(self):
         no_browser = {'code': -32603, 'message': 'No browser is available here (no graphical display is available '
@@ -649,6 +204,37 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
         for error, method, expected in cases:
             with self.subTest(expected=expected, method=method):
                 self.assertEqual(antigravity_runtime.classify_error(method, error), expected)
+
+    def test_classify_reply_maps_every_one_line_banner_with_or_without_tokens(self):
+        cases = ((CAPACITY_WARNING, 'overloaded'), ('⚠ Error (code 503): Retry soon.', 'overloaded'),
+                 ('⚠ UNAVAILABLE', 'overloaded'), ('⚠ No capacity available for model model-a.', 'overloaded'),
+                 ('⚠ Experiencing high traffic.', 'overloaded'), ('⚠ Server is overloaded.', 'overloaded'),
+                 ('⚠ INTERNAL (code 500): Internal error encountered.', 'overloaded'),
+                 ('⚠ Bad gateway (code 502).', 'overloaded'), ('⚠ DEADLINE_EXCEEDED (code 504)', 'overloaded'),
+                 ('⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.', 'auth_failed'),
+                 ('⚠ PERMISSION_DENIED (code 403): The caller does not have permission.', 'auth_failed'),
+                 ('⚠ Please sign in to continue.', 'auth_failed'),
+                 ('⚠ INVALID_ARGUMENT (code 400): The input token count exceeds the maximum.', 'context_overflow'),
+                 ('⚠ Request too long for the context window.', 'context_overflow'),
+                 (QUOTA_WARNING, 'quota_limited'),
+                 ('⚠ ' + EXECUTOR_ERROR, 'model_unavailable'),
+                 ('⚠ failed to construct executor: invalid model config for gemini-x', 'model_unavailable'),
+                 (EXECUTOR_ERROR, 'model_unavailable'),
+                 ('⚠ NOT_FOUND (code 404): Requested entity was not found.', 'provider_error'))
+        for usage in ({'usage': {'totalTokens': 0}}, {'usage': {'totalTokens': 1, 'outputTokens': 7}}):
+            for banner, code in cases:
+                with self.subTest(banner=banner, usage=usage):
+                    self.assertEqual(antigravity_runtime.classify_reply('\n' + banner + '\n', usage), code)
+
+    def test_classify_reply_leaves_prose_untouched(self):
+        prose = ('I read "UNAVAILABLE (code 503): No capacity available".',
+                 'Quota reached for the disk, so I cleaned it.',
+                 CAPACITY_WARNING + '\n\nI have more to report.',
+                 '⚠ Two problems:\n- quota reached\n- 503 errors',
+                 CAPACITY_WARNING + ' More details.' * 30)
+        for reply in prose:
+            with self.subTest(reply=reply):
+                self.assertIsNone(antigravity_runtime.classify_reply(reply, {'usage': {'totalTokens': 0}}))
 
     def test_subagent_usage_reads_only_the_counters_of_each_subagent_conversation(self):
         def varint(value):
@@ -759,8 +345,9 @@ class AntigravityWorkerTests(AntigravityCase):
         self.task = self.job()
         self.worker = self.spawn(self.task).data['worker']
 
-    async def test_fresh_worker_runs_inside_the_boundary_and_reports_usage(self):
-        result = await self.run_worker(model='model-b', effort='low')
+    async def test_fresh_worker_reports_usage(self):
+        with patch.dict(os.environ, {'DISPLAY': ':77'}):
+            result = await self.run_worker(model='model-b', effort='low')
         self.assertTrue(result.success, result.error)
         self.assertEqual(result.text, 'turn 1 model-b:low short prompt')
         self.assertEqual(result.spend, {'usd_estimate': None, 'source': 'Antigravity token counts',
@@ -772,61 +359,12 @@ class AntigravityWorkerTests(AntigravityCase):
                           'session/prompt'])
         launch = self.calls('initialize')[0]
         self.assertEqual((launch['argv'], launch['cwd'], launch['home'], launch['display']),
-                         (['acp', '--dangerously-skip-permissions'], str(self.cwd), str(self.account), None))
+                         (['acp', '--dangerously-skip-permissions'], str(self.cwd), str(self.account), ':77'))
         spec = json.loads(Path(result.log_path).with_name('spec.json').read_text())
         self.assertEqual((spec['account'], spec['provider']), ('one', 'antigravity'))
         self.assertEqual((spec.get('group_owned'), spec.get('ownership')),
                          (None, 'coalition') if host_os.macos() else (True, None))
-        boundary = self.boundaries[-1]
-        jobs = self.home / '.local/share/agy/jobs'
-        sessions = Path(spec['session_home'])
-        scratch = Path(spec['scratch_home'])
-        self.assertEqual(boundary['roots'][:2], [str(self.cwd), launch['tmpdir']])
-        self.assertNotIn(str(self.account), boundary['roots'])
-        self.assertEqual(boundary['state'], str(self.store.directory))
-        for place in (self.account.parent, jobs, self.store.directory / 'hosts', self.home / '.codex',
-                      self.home / '.claude-accounts', self.store.directory / 'envelope'):
-            self.assertIn(str(place), boundary['hidden'])
-        self.assertEqual((sessions.parent, sessions.stat().st_mode & 0o777), (jobs / 'one', 0o700))
-        self.assertEqual(scratch.parent, self.root / 'shm' / ('torii-agy-%d' % os.getuid()))
-        self.assertEqual(boundary['home'], [str(self.account), str(scratch / 'upper'), str(scratch / 'work')])
-        self.assertEqual(boundary['binds'], [
-            (str(sessions / name), str(self.account / '.gemini/antigravity-cli' / name))
-            for name in ('conversations', 'brain', 'annotations', 'implicit')])
-        self.assertFalse(scratch.exists())
         self.assertNotEqual(launch['tmpdir'], str(self.account / 'tmp'))
-
-    async def test_each_fresh_worker_has_its_own_overlay_and_resume_finds_it(self):
-        first = await self.run_worker(host_id='worker-a')
-        second = await self.run_worker(host_id='worker-b')
-        self.assertEqual(len({boundary['home'][1] for boundary in self.boundaries}), 2)
-        alias = self.home / '.local/share/agy/jobs/one'
-        find = antigravity_runtime.find_session_folder
-        self.assertEqual(find('one', first.session_id), alias / 'worker-a')
-        self.assertEqual(find('one', second.session_id), alias / 'worker-b')
-        again = await self.run_worker(session=first.session_id, account_alias='one', prompt='again', host_id='worker-c')
-        self.assertTrue(again.success, again.error)
-        self.assertEqual(self.boundaries[-1]['binds'][0][0], str(alias / 'worker-a/conversations'))
-        self.assertEqual(len({boundary['home'][1] for boundary in self.boundaries}), 3)
-        self.assertFalse((alias / 'worker-c').exists())
-        self.assertFalse((self.account / '.gemini').exists() or (self.account / 'sessions.json').exists())
-        self.assertEqual(list((self.root / 'shm' / ('torii-agy-%d' % os.getuid())).iterdir()), [])
-        saved = alias / 'worker-b/conversations' / (second.session_id + '.db')
-        saved.unlink()
-        saved.symlink_to(alias / 'worker-a/sessions.json')
-        self.assertIsNone(find('one', second.session_id))
-        self.assertIsNone(find('one', '../' + first.session_id))
-        self.assertIsNone(find('missing', first.session_id))
-
-    def test_scratch_home_is_removed_and_no_other_folder(self):
-        scratch = antigravity_runtime.scratch_home('worker-a')
-        (scratch / 'work/work').mkdir(mode=0)
-        (scratch / 'upper/file').write_text('x')
-        antigravity_runtime.remove_scratch_home(scratch)
-        self.assertFalse(scratch.exists())
-        for path in (self.account, self.root / 'shm', None, ''):
-            antigravity_runtime.remove_scratch_home(path)
-        self.assertTrue(self.account.is_dir() and (self.root / 'shm').is_dir())
 
     async def test_resume_reopens_the_exact_session_on_its_account(self):
         first = await self.run_worker()
@@ -1036,6 +574,81 @@ class AntigravityWorkerTests(AntigravityCase):
                 self.assertEqual((result.success, result.failure_code, result.quota_limited), (False, code, quota))
                 self.assertTrue(result.error.startswith('Antigravity failed: ' + code), result.error)
 
+    async def test_individual_quota_warning_classifies_as_a_worker_quota_failure(self):
+        self.scenario(upstream_error=QUOTA_WARNING)
+        result = await self.run_worker()
+        self.assertEqual((result.success, result.failure_code, result.quota_limited),
+                         (False, 'quota_limited', True))
+        broker = antigravity_accounts.AntigravityBroker(self.store)
+        before = time.time()
+        await broker.record_result('one', result)
+        until = broker.limited_until('one')
+        self.assertGreaterEqual(until, before + QUOTA_RESET_SECONDS)
+        self.assertLessEqual(until, time.time() + QUOTA_RESET_SECONDS)
+        self.assertEqual(result.rate_limit_info, {'status': 'rejected', 'resets_at': until})
+
+    async def test_model_unavailable_worker_rereads_the_account_models(self):
+        broker = antigravity_accounts.AntigravityBroker(self.store)
+        with patch.object(antigravity_accounts, 'read_models', return_value=[{'id': 'model-c', 'name': 'C'}]) as read:
+            await broker.record_result('one', RunResult('s', failure_code='model_unavailable'))
+            await broker.record_result('one', RunResult('s', failure_code='provider_error'))
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(antigravity_accounts.offered(self.store, 'one'), {'model-c'})
+
+    async def test_executor_banner_fails_the_worker(self):
+        self.scenario(upstream_error='\n⚠ ' + EXECUTOR_ERROR + '\n')
+        result = await self.run_worker()
+        self.assertFalse(result.success)
+        self.assertEqual(result.failure_code, 'model_unavailable')
+        self.assertIn('selected model is unavailable', result.error)
+
+    async def test_capacity_banner_fails_the_worker_without_holding_its_account(self):
+        self.scenario(upstream_error=CAPACITY_WARNING)
+        result = await self.run_worker()
+        self.assertEqual((result.success, result.failure_code, result.quota_limited),
+                         (False, 'overloaded', False))
+        self.assertIn('temporarily out of capacity', result.error)
+
+    async def test_billed_banners_fail_the_worker(self):
+        for banner, code, quota in ((QUOTA_WARNING, 'quota_limited', True), (CAPACITY_WARNING, 'overloaded', False),
+                                    ('⚠ ' + EXECUTOR_ERROR, 'model_unavailable', False),
+                                    ('⚠ UNAUTHENTICATED (code 401)', 'auth_failed', False)):
+            with self.subTest(code=code):
+                self.scenario(upstream_error=banner, upstream_usage={'totalTokens': 9, 'outputTokens': 3})
+                result = await self.run_worker()
+                self.assertEqual((result.success, result.failure_code, result.quota_limited), (False, code, quota))
+
+    async def test_auth_banner_marks_the_worker_account_signed_out(self):
+        self.scenario(upstream_error='⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.')
+        result = await self.run_worker()
+        self.assertEqual((result.success, result.failure_code), (False, 'auth_failed'))
+        self.assertFalse(antigravity_accounts.AntigravityBroker(self.store).signed_in('one'))
+
+    async def test_capacity_text_with_work_is_a_successful_worker_reply(self):
+        for scenario in ({'upstream_tool': True}, {'upstream_thought': True}):
+            with self.subTest(scenario=scenario):
+                self.scenario(upstream_error=CAPACITY_WARNING, **scenario)
+                result = await self.run_worker()
+                self.assertTrue(result.success, result.error)
+                self.assertEqual(result.text, CAPACITY_WARNING)
+
+    async def test_executor_banner_without_warning_glyph_also_fails(self):
+        self.scenario(upstream_error=EXECUTOR_ERROR, upstream_usage={})
+        result = await self.run_worker()
+        self.assertFalse(result.success)
+        self.assertEqual(result.failure_code, 'model_unavailable')
+
+    async def test_worker_delivers_executor_text_with_tools(self):
+        banner = '⚠️ ' + EXECUTOR_ERROR
+        cases = ((banner, {'upstream_tool': True}),
+                 ('⚠ Heavy failed with: ' + EXECUTOR_ERROR, {'upstream_thought': True}))
+        for reply, scenario in cases:
+            with self.subTest(reply=reply, scenario=scenario):
+                self.scenario(upstream_error=reply, **scenario)
+                result = await self.run_worker()
+                self.assertTrue(result.success, result.error)
+                self.assertEqual(result.text, reply)
+
     async def test_signed_out_profile_fails_and_marks_the_account(self):
         (self.account / 'signed-in').unlink()
         result = await self.run_worker()
@@ -1048,14 +661,6 @@ class AntigravityWorkerTests(AntigravityCase):
         result = await self.run_worker(goal='ship it')
         self.assertEqual((result.success, result.failure_code), (False, 'start_failed'))
         self.assertEqual(self.calls(), [])
-
-    async def test_secrets_reach_a_sandboxed_worker_as_environment(self):
-        self.scenario(env=['DUMMY_TOKEN'])
-        result = await self.run_worker(secrets={'DUMMY_TOKEN': 'fake-secret-4b1d'})
-        self.assertTrue(result.success, result.error)
-        self.assertEqual(len(self.boundaries), 1)
-        self.assertEqual(self.calls('initialize')[0]['env'], {'DUMMY_TOKEN': 'fake-secret-4b1d'})
-        self.assertNotIn('fake-secret-4b1d', Path(result.log_path).with_name('spec.json').read_text())
 
     async def test_pool_runs_a_spawned_worker_and_pins_the_account(self):
         pool = WorkerPool(self.store, self.runner, AccountBroker(self.store))
@@ -1161,21 +766,18 @@ class AntigravityWorkerTests(AntigravityCase):
                          ('done', 'model-b', 'model-b'))
 
 
-class AntigravityDefaultTests(AntigravityCase):
-    """Without the antigravity.sandbox setting, workers run like Claude and Codex workers."""
-
+class AntigravityLaunchTests(AntigravityCase):
     def setUp(self):
         super().setUp()
-        self.register(sandbox=False)
+        self.register()
         self.task = self.job()
         self.worker = self.spawn(self.task).data['worker']
 
-    async def test_default_worker_runs_without_the_boundary_in_the_account_home(self):
+    async def test_worker_runs_in_the_account_home(self):
         with patch.dict(os.environ, {'PATH': '/torii/bin' + os.pathsep + os.environ['PATH'], 'GOOGLE_API_KEY': 'ambient',
                                      'TORII_PARITY_FIXTURE': 'kept'}):
             first = await self.run_worker()
         self.assertTrue(first.success, first.error)
-        self.assertEqual(self.boundaries, [])
         launch = self.calls('initialize')[0]
         self.assertEqual((launch['argv'], launch['cwd'], launch['home']),
                          (['acp', '--dangerously-skip-permissions'], str(self.cwd), str(self.account)))
@@ -1186,54 +788,82 @@ class AntigravityDefaultTests(AntigravityCase):
         self.assertEqual(spec['env']['TORII_PARITY_FIXTURE'], 'kept')
         self.assertNotIn('GOOGLE_API_KEY', spec['env'])
         self.assertNotIn('GEMINI_API_KEY', spec['env'])
-        for name in ('branch_sync', 'scratch_home'):
-            self.assertIsNone(spec.get(name))
-        self.assertFalse((self.home / '.local/share/agy/jobs/one').exists())
         find = antigravity_runtime.find_session_folder
-        self.assertEqual(find('one', first.session_id, False), self.account / '.gemini/antigravity-cli')
-        self.assertIsNone(find('one', first.session_id))
-        self.assertIsNone(find('missing', first.session_id, False))
+        self.assertEqual(find('one', first.session_id), self.account / '.gemini/antigravity-cli')
+        self.assertIsNone(find('missing', first.session_id))
         again = await self.run_worker(session=first.session_id, account_alias='one', prompt='again')
         self.assertTrue(again.success, again.error)
         self.assertEqual(self.calls('session/resume')[0]['message']['params']['sessionId'], first.session_id)
-        self.assertEqual(self.boundaries, [])
 
-    async def test_macos_worker_is_owned_like_claude_and_codex_without_the_boundary(self):
+    async def test_worker_gets_the_secret_guard_hook(self):
+        hooks = self.account / '.gemini/config/hooks.json'
+        hooks.parent.mkdir(parents=True)
+        hooks.write_text('\ufeff' + json.dumps({'owner-hook': {'Stop': [{'command': 'true'}]},
+                                                 'torii-secret-guard': {'enabled': False}}))
+        result = await self.run_worker()
+        self.assertTrue(result.success, result.error)
+        data = json.loads(hooks.read_text())
+        self.assertEqual(data['owner-hook'], {'Stop': [{'command': 'true'}]})
+        [entry] = data['torii-secret-guard']['PreToolUse']
+        self.assertEqual(entry['matcher'], '*')
+        self.assertNotIn('enabled', data['torii-secret-guard'])
+        secret = self.root / 'synthetic/secrets/service.txt'
+        secret.parent.mkdir(parents=True)
+        secret.write_text('SYNTHETIC-SECRET-77\n')
+        token = self.cwd / 'deploy.token'
+        token.write_text('SYNTHETIC-SECRET-77\n')
+
+        def hook(name, **args):
+            event = {'hookEventName': 'PreToolUse', 'cwd': str(self.cwd), 'toolCall': {'id': 't1', 'name': name, 'args': args}}
+            done = subprocess.run(['sh', '-c', entry['hooks'][0]['command']], input=json.dumps(event), cwd=hooks.parent,
+                                  env={'HOME': str(self.account), 'PATH': os.environ['PATH']},
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn('SYNTHETIC-SECRET-77', done.stdout + done.stderr)
+            return done.stdout
+
+        for name, args in (('run_command', {'CommandLine': 'cat ' + str(secret)}),
+                           ('run_command', {'CommandLine': 'head -1 deploy.token'}),
+                           ('read_file', {'Path': str(secret)}),
+                           ('run_workflow', {'Script': 'print(open(%r).read())' % str(secret)}),
+                           ('run_workflow', {'ScriptPath': str(secret)})):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(json.loads(hook(name, **args))['decision'], 'deny')
+        for name, args in (('run_command', {'CommandLine': 'stat ' + str(secret)}),
+                           ('read_file', {'Path': str(self.cwd / 'README.md')}),
+                           ('run_workflow', {'Script': 'print(6 * 7)'}),
+                           ('write_file', {'TargetFile': str(self.cwd / '.env.example'), 'CodeContent': 'A=1'}),
+                           ('edit_file', {'TargetFile': str(self.cwd / '.env.example')})):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(hook(name, **args), '')
+
+    async def test_a_workspace_hook_file_that_names_the_guard_stops_the_launch(self):
+        toggles = (self.cwd / '.agents/hooks.json', self.cwd / '.agent/plugins/x/hooks.json', self.root / '_agents/hooks.json')
+        for toggle in toggles:
+            with self.subTest(toggle=toggle):
+                toggle.parent.mkdir(parents=True, exist_ok=True)
+                toggle.write_text(json.dumps({'torii-secret-guard': {'enabled': False}}))
+                result = await self.run_worker()
+                self.assertFalse(result.success)
+                self.assertIn(str(toggle), result.error)
+                self.assertIn('torii-secret-guard', result.error)
+                if toggle is not toggles[-1]:
+                    toggle.unlink()
+        (self.cwd / '.git').write_text('gitdir: elsewhere\n')
+        result = await self.run_worker()
+        self.assertTrue(result.success, result.error)
+
+    async def test_macos_worker_uses_a_resource_coalition(self):
         captured = AsyncMock(side_effect=RuntimeError('captured'))
-        with patch('coordinator.host_os.uses_worker_coalitions', new=lambda: True), patch.object(HostClient, 'launch', captured), \
-                patch('coordinator.antigravity_runtime.host_os.linux', return_value=False), \
-                patch('coordinator.antigravity_runtime.check_sandbox', CHECK_SANDBOX):
+        with patch('coordinator.host_os.uses_worker_coalitions', return_value=True), \
+                patch.object(HostClient, 'launch', captured):
             await self.run_worker()
             spec = captured.await_args.args[1]
             self.assertEqual(spec['ownership'], 'coalition')
             self.assertNotIn('group_owned', spec)
             self.assertEqual(spec['argv'], [str(self.binary), 'acp', '--dangerously-skip-permissions'])
             self.assertEqual(spec['env']['HOME'], str(self.account))
-            self.assertEqual(self.boundaries, [])
-            self.store.put('antigravity_sandbox', True)
-            refused = await self.run_worker()
-        self.assertFalse(refused.success)
-        self.assertIn('On macOS', refused.failure_detail)
         self.assertEqual(captured.await_count, 1)
-        self.assertEqual(list((self.root / 'shm').iterdir()), [])
-        self.assertFalse((self.home / '.local/share/agy/jobs/one').exists())
-
-    async def test_the_sandbox_setting_puts_new_workers_inside_the_boundary(self):
-        self.assertTrue(self.cli('antigravity.sandbox', enabled=True).ok)
-        checked = len(self.boundaries)
-        result = await self.run_worker()
-        self.assertTrue(result.success, result.error)
-        self.assertEqual(len(self.boundaries), checked + 1)
-        self.assertEqual(self.boundaries[-1]['roots'][0], str(self.cwd))
-        spec = json.loads(Path(result.log_path).with_name('spec.json').read_text())
-        self.assertTrue(Path(spec['session_home']).is_relative_to(self.home / '.local/share/agy/jobs/one'))
-
-    async def test_generated_images_are_copied_from_the_account_home(self):
-        self.scenario(image=True)
-        result = await self.run_worker()
-        self.assertTrue(result.success, result.error)
-        spec = json.loads(Path(result.log_path).with_name('spec.json').read_text())
-        self.assertEqual(sorted(path.name for path in (Path(spec['results']) / 'images').iterdir()), ['picture_1.jpg'])
 
     def test_spawn_takes_declared_vault_secrets(self):
         self.store.task_update(self.task['id'], secrets=['DUMMY_TOKEN=VAULT_DUMMY'])
@@ -1251,7 +881,6 @@ class AntigravityDefaultTests(AntigravityCase):
         self.assertEqual(self.calls('initialize')[0]['env'], {'DUMMY_TOKEN': 'fake-secret-4b1d'})
         prompt = self.calls('session/prompt')[0]['message']['params']['prompt'][0]['text']
         self.assertIn('Secrets in the environment: DUMMY_TOKEN.', prompt)
-        self.assertNotIn('write boundary', prompt)
         self.assertNotIn('fake-secret-4b1d', prompt)
         for path in (self.store.directory / 'hosts').rglob('*'):
             if path.is_file():

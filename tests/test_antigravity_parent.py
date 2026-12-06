@@ -1,18 +1,22 @@
 """Offline Antigravity chat agent: selection, launch, MCP, resume, usage and fallback against the fake agy."""
 
+import asyncio
 import json
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from coordinator import antigravity_parent, antigravity_runtime, control_api, parent, parent_state
+from coordinator import antigravity_accounts, antigravity_parent, antigravity_runtime, control_api, parent, parent_replies, parent_state
 from coordinator.accounts import AccountBroker
 from coordinator.extension import available
 from coordinator.service import Service
 from coordinator.session import AccountsUnavailable, message_uuid
+from tests.fake_agy import MODELS
 from tests.support import settle, until
-from tests.test_antigravity_runtime import AntigravityCase
+from tests.test_antigravity_runtime import AntigravityCase, CAPACITY_WARNING, EXECUTOR_ERROR, QUOTA_RESET_SECONDS, QUOTA_WARNING
+from tests.test_parent_turns import FAKE as FAKE_CLAUDE
+from tests.test_service import FakeTelegram
 
 
 class ParentCase(AntigravityCase):
@@ -28,6 +32,9 @@ class ParentCase(AntigravityCase):
                 self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,1,?,?,?,1)',
                                       (topic, thread, topic, str(self.cwd)))
         self.parents = []
+
+    def scenario(self, **options):
+        super().scenario(**{'models': [*MODELS, ('model-b-low', 'Model B (Low)')], **options})
 
     async def asyncTearDown(self):
         for session in self.parents:
@@ -73,13 +80,13 @@ class SelectionTests(ParentCase):
         self.assertEqual(parent_state.providers(self.store, 'coordinator:chat'), ['claude', 'codex'])
 
     @unittest.skipUnless(available('routing'), 'route lists name Antigravity')
-    def test_a_chat_reaches_antigravity_only_through_the_general_list_and_plugin_chats_skip_it(self):
+    def test_a_chat_reaches_antigravity_only_through_the_general_list_and_dev_chats_skip_it(self):
         key = 'coordinator:chat'
         self.store.put('routes', {'general': ['codex', 'antigravity/gemini-4-neon-high']})
         self.assertEqual(parent_state.providers(self.store, key), ['claude', 'codex', 'antigravity'])
-        self.store.put('plugin_chats', {'plugin': ['another-chat']})
+        self.store.put('chat_tags:another-chat', ['dev_agent'])
         self.assertEqual(parent_state.providers(self.store, key), ['claude', 'codex', 'antigravity'])
-        self.store.put('plugin_chats', {'plugin': ['chat']})
+        self.store.put('chat_tags:chat', ['dev_agent'])
         self.assertEqual(parent_state.providers(self.store, key), ['claude', 'codex'])
         self.assertTrue(self.pick().ok)
         self.assertEqual(parent_state.providers(self.store, key), ['antigravity', 'codex', 'claude'])
@@ -170,6 +177,39 @@ class SessionTests(ParentCase):
         super().setUp()
         self.assertTrue(self.pick(model='model-b-low').ok)
 
+    async def test_restart_notice_settles_after_the_reattached_turn_completes(self):
+        first = await self.start()
+        await first.stop()
+        old = self.row('Uncertain request covered by the restart notice')
+        self.store.message_sending(old['id'])
+        self.store.messages_uncertain()
+
+        def receipt():
+            return tuple(self.store.db.execute('SELECT delivered,receipt FROM messages WHERE id=?',
+                                               (old['id'],)).fetchone())
+
+        self.scenario(hold=True)
+        service = Service(self.store, None, self.runner, self.cwd)
+        resumed = await service.start_session('chat')
+        self.parents.append(resumed)
+        notice_id = service.restart_messages['chat']
+        await service.feed_once()
+        self.assertEqual(resumed.receipt_rows(resumed.transcript_path, [notice_id]), {notice_id})
+        self.assertEqual(receipt(), ('uncertain', 'service_restarted'))
+
+        await resumed.detach()
+        self.store.messages_uncertain()
+        service = Service(self.store, None, self.runner, self.cwd)
+        reattached = await service.start_session('chat')
+        self.parents.remove(resumed)
+        self.parents.append(reattached)
+        self.assertEqual(reattached.host_id, resumed.host_id)
+        self.assertEqual(receipt(), ('uncertain', 'service_restarted'))
+
+        (self.binary.parent / 'release').touch()
+        await until(reattached.idle)
+        self.assertEqual(receipt(), ('received', 'restart_notice'))
+
     async def test_launch_argv_env_rules_and_mcp_servers(self):
         entry = {'type': 'http', 'url': 'https://example.invalid/chat', 'headers': {'Authorization': 'Bearer chat-only'}}
         other = {'type': 'http', 'url': 'https://example.invalid/home', 'headers': {}}
@@ -212,6 +252,256 @@ class SessionTests(ParentCase):
         self.assertEqual(session.receipt_rows(session.transcript_path, [row['id'], row['id'] + 99]), {row['id']})
         tools = self.store.db.execute('SELECT turn_tools FROM messages WHERE id=?', (row['id'],)).fetchone()[0]
         self.assertGreaterEqual(tools, 1)
+
+    async def test_native_tool_with_empty_reply_stays_quiet(self):
+        self.scenario(upstream_error='', upstream_tool=True)
+        session = await self.start()
+        await self.send(session, self.row('Run a command'))
+        self.assertEqual(self.store.messages_pending(), [])
+        self.assertEqual(len(self.calls('session/prompt')), 1)
+        self.assertEqual(self.store.db.execute("SELECT text FROM outbox WHERE topic='chat'").fetchall(), [])
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM problems WHERE code='parent-turn-failed'").fetchone())
+
+    async def test_executor_error_retries_on_a_new_host_with_the_same_session(self):
+        self.scenario(upstream_error='\n⚠ ' + EXECUTOR_ERROR + '\n')
+        broken = await self.start()
+        service = Service(self.store, None, self.runner, self.cwd)
+        service.sessions['chat'] = broken
+        service.last_turn['chat'] = time.monotonic()
+        row = self.row('Answer after a host restart')
+        await service.feed_once()
+        await settle(broken.wait_closed())
+        self.assertEqual([item['id'] for item in self.store.messages_pending()], [row['id']])
+        self.assertEqual(self.executor_replies(), [])
+        self.assertEqual(self.executor_problems(), 1)
+
+        self.scenario()
+        await service.feed_once()
+        resumed = service.sessions['chat']
+        self.parents.append(resumed)
+        self.assertNotEqual(resumed.host_id, broken.host_id)
+        self.assertEqual(resumed.session_id, broken.session_id)
+        await until(self.executor_replies)
+        self.assertEqual(len(self.calls('session/new')), 1)
+        self.assertEqual(len(self.calls('session/resume')), 1)
+        self.assertIn('turn 1 model-b:low', self.executor_replies()[0])
+
+    async def test_executor_error_replaces_a_poisoned_session_and_retries_the_message(self):
+        self.scenario(upstream_error='⚠️ ' + EXECUTOR_ERROR, upstream_usage={'totalTokens': 0})
+        row = self.row('Answer on a fresh session')
+        broken = await self.start()
+        await self.send(broken, row)
+        await settle(broken.wait_closed())
+        resumed = await self.start()
+        await self.send(resumed, row)
+        await settle(resumed.wait_closed())
+        self.assertEqual(resumed.session_id, broken.session_id)
+        self.assertIsNone(self.store.get(resumed.key + '_session'))
+        self.assertEqual([item['id'] for item in self.store.messages_pending()], [row['id']])
+        self.assertEqual(self.executor_replies(), [])
+        self.assertEqual(self.executor_problems(), 2)
+
+        self.scenario()
+        fresh = await self.start()
+        self.assertNotEqual(fresh.session_id, broken.session_id)
+        await self.send(fresh, row)
+        self.assertEqual(len(self.calls('session/new')), 2)
+        self.assertIn('turn 1 model-b:low', self.executor_replies()[0])
+
+    async def test_executor_error_on_the_replacement_session_stops_the_retry(self):
+        self.scenario(upstream_error='⚠ ' + EXECUTOR_ERROR)
+        row = self.row('Try the configured model')
+        for _ in range(2):
+            attempt = await self.start()
+            await self.send(attempt, row)
+            await settle(attempt.wait_closed())
+        fresh = await self.start()
+        await self.send(fresh, row)
+        self.assertFalse(fresh.closed)
+        self.assertEqual(self.store.messages_pending(), [])
+        self.assertEqual(len(self.calls('session/prompt')), 3)
+        self.assertEqual(self.executor_problems(), 3)
+        replies = self.executor_replies()
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies, [parent_replies.notice('antigravity', 'model_unavailable')])
+        self.assertNotIn(EXECUTOR_ERROR, replies[0])
+        failed = self.store.db.execute("SELECT detail FROM problems WHERE code='parent-turn-failed'").fetchall()
+        self.assertEqual([row[0].split()[:2] for row in failed], [['provider=antigravity', 'code=model_unavailable']])
+
+    async def test_executor_recovery_survives_reattach_before_retiring_the_old_host(self):
+        self.scenario(upstream_error='⚠ ' + EXECUTOR_ERROR)
+        row = self.row('Keep this request through a restart')
+        broken = await self.start()
+        await self.send(broken, row)
+        await settle(broken.wait_closed())
+        resumed = await self.start()
+        with patch.object(resumed, 'relaunch'):
+            await self.send(resumed, row)
+            self.assertIsNone(self.store.get(resumed.key + '_session'))
+            await resumed.detach()
+
+        self.scenario()
+        fresh = await self.start()
+        self.assertNotEqual(fresh.host_id, resumed.host_id)
+        self.assertNotEqual(fresh.session_id, resumed.session_id)
+        self.assertEqual(len(self.calls('session/resume')), 1)
+        self.assertEqual([item['id'] for item in self.store.messages_pending()], [row['id']])
+        await self.send(fresh, row)
+        self.assertEqual(len(self.executor_replies()), 1)
+        self.assertIn('turn 1 model-b:low', self.executor_replies()[0])
+
+    async def test_executor_error_quoted_in_normal_prose_is_delivered(self):
+        replies = ['Heavy failed with: ' + EXECUTOR_ERROR, '⚠ ' + EXECUTOR_ERROR + '\nThis text is from Heavy.']
+        for reply in replies:
+            self.scenario(upstream_error=reply)
+            session = await self.start()
+            await self.send(session, self.row())
+            self.assertFalse(session.rejected)
+            await session.stop()
+        self.assertEqual(self.executor_replies(), replies)
+        self.assertEqual(self.executor_problems(), 0)
+
+    async def capacity_attempt(self, service, session, row):
+        self.assertTrue(await service.feed_once())
+        await settle(service.feed_tasks[row['id']])
+        await until(session.idle)
+        self.assertIs(service.sessions['chat'], session)
+
+    async def capacity_service(self):
+        with self.store.db:
+            self.store.put('group', 1)
+        telegram = FakeTelegram()
+        service = Service(self.store, telegram, self.runner, self.cwd)
+        session = await service.start_session('chat')
+        self.parents.append(session)
+        return service, session, telegram
+
+    async def test_capacity_retry_recovers_on_the_same_host_after_reattach(self):
+        self.scenario(upstream_error=CAPACITY_WARNING, upstream_turns=[1, 2])
+        service, session, telegram = await self.capacity_service()
+        row = self.row()
+        started = time.time()
+        send = session.send
+
+        async def late_receipt(*args, **kwargs):
+            receipt = await send(*args, **kwargs)
+            await until(session.idle)
+            return receipt
+
+        with patch('time.time', return_value=started) as clock, patch.object(session, 'send', late_receipt):
+            await self.capacity_attempt(service, session, row)
+            self.assertEqual([item['id'] for item in self.store.messages_pending()], [row['id']])
+            self.assertFalse(await service.deliver_once())
+            clock.return_value = started + 14
+            self.assertFalse(await service.feed_once())
+
+        host, native_session = session.host_id, session.session_id
+        await session.detach()
+        self.parents.remove(session)
+        service = Service(self.store, telegram, self.runner, self.cwd)
+        with patch('time.time', return_value=started + 14) as clock:
+            resumed = await service.start_session('chat')
+            self.parents.append(resumed)
+            self.assertEqual((resumed.host_id, resumed.session_id), (host, native_session))
+            await until(resumed.idle)
+            self.assertFalse(await service.feed_once())
+            clock.return_value = started + 15
+            await self.capacity_attempt(service, resumed, row)
+            self.assertFalse(await service.deliver_once())
+            clock.return_value = started + 44
+            self.assertFalse(await service.feed_once())
+            with self.store.db:
+                self.store.put('coordinator_account_retry_at', started + 105)
+            sleeping = asyncio.Event()
+            from coordinator.service import pause
+
+            async def observe_pause(wake, seconds):
+                sleeping.set()
+                await pause(wake, seconds)
+
+            with patch('coordinator.service.pause', observe_pause):
+                feed = asyncio.create_task(service.feed())
+                try:
+                    await settle(sleeping.wait())
+                    clock.return_value = started + 45
+                    await until(self.executor_replies)
+                finally:
+                    feed.cancel()
+                    await asyncio.gather(feed, return_exceptions=True)
+            self.assertTrue(await service.deliver_once())
+            self.assertEqual(len(telegram.sent), 1)
+            self.assertIn('turn 3 model-b:low', telegram.sent[0]['text'])
+            self.assertEqual(resumed.capacity_retry(), {})
+            self.assertFalse(any(item['id'] == row['id'] for item in self.store.messages_pending()))
+            self.assertEqual(self.executor_replies(), [telegram.sent[0]['text']])
+            self.assertEqual(len(self.calls('session/new')), 1)
+            self.assertEqual(self.calls('session/resume'), [])
+            prompts = [call['message']['params'] for call in self.calls('session/prompt')
+                       if ('message=%d kind=owner' % row['id']) in call['message']['params']['prompt'][0]['text']]
+            self.assertEqual([prompt['sessionId'] for prompt in prompts], [native_session] * 3)
+
+    async def test_capacity_retry_sends_one_notice_after_four_failures(self):
+        self.scenario(upstream_error=CAPACITY_WARNING)
+        service, session, telegram = await self.capacity_service()
+        row = self.row()
+        started = time.time()
+        with patch('time.time', return_value=started) as clock:
+            await self.capacity_attempt(service, session, row)
+            for before, due in ((14, 15), (44, 45), (104, 105)):
+                self.assertFalse(await service.deliver_once())
+                clock.return_value = started + before
+                self.assertFalse(await service.feed_once())
+                clock.return_value = started + due
+                await self.capacity_attempt(service, session, row)
+            self.assertTrue(await service.deliver_once())
+            self.assertFalse(await service.deliver_once())
+            clock.return_value = started + 1000
+            self.assertFalse(await service.feed_once())
+            self.assertEqual(self.store.messages_pending(), [])
+        self.assertEqual(len(self.calls('session/prompt')), 4)
+        self.assertEqual(len(self.calls('session/new')), 1)
+        self.assertEqual(self.calls('session/resume'), [])
+        self.assertEqual(len(telegram.sent), 1)
+        self.assertEqual(telegram.sent[0]['text'], parent_replies.notice('antigravity', 'overloaded'))
+        diagnostics = self.store.db.execute("SELECT code,detail FROM problems WHERE area='coordinator' "
+                                            "AND code!='antigravity-executor-error' ORDER BY id").fetchall()
+        self.assertEqual([(code, detail.split()[1]) for code, detail in diagnostics],
+                         [('antigravity-capacity-retry', 'attempt=1'), ('parent-turn-failed', 'code=overloaded')])
+
+    async def test_disabling_a_chat_during_a_capacity_failure_keeps_the_retry_quiet(self):
+        self.scenario(upstream_error=CAPACITY_WARNING)
+        service, session, telegram = await self.capacity_service()
+        row = self.row()
+        apply_event = session._apply_event
+
+        def disable_on_completion(event, replay=False):
+            if event['type'] == 'turn.completed':
+                with self.store.db:
+                    self.store.db.execute("UPDATE topics SET enabled=0 WHERE id='chat'")
+            apply_event(event, replay=replay)
+
+        with patch.object(session, '_apply_event', disable_on_completion):
+            await self.capacity_attempt(service, session, row)
+        self.assertFalse(await service.deliver_once())
+        self.assertEqual(telegram.sent, [])
+        self.assertEqual([item['id'] for item in self.store.messages_pending()], [row['id']])
+        self.assertEqual(len(self.calls('session/prompt')), 1)
+
+    async def test_capacity_error_quoted_in_prose_reaches_telegram(self):
+        reply = '⚠ The fetch logged "UNAVAILABLE (code 503): No capacity available" yesterday.'
+        self.scenario(upstream_error=reply, upstream_thought=True)
+        service, session, telegram = await self.capacity_service()
+        await self.capacity_attempt(service, session, self.row())
+        self.assertTrue(await service.deliver_once())
+        self.assertEqual([item['text'] for item in telegram.sent], [reply])
+
+    def executor_replies(self):
+        return [row['text'] for row in self.store.db.execute("SELECT text FROM outbox WHERE topic='chat' "
+                                                          "AND kind='parent-reply' ORDER BY id")]
+
+    def executor_problems(self):
+        return self.store.db.execute("SELECT count(*) FROM problems WHERE area='coordinator' "
+                                     "AND code='antigravity-executor-error'").fetchone()[0]
 
     async def test_owner_image_instructions_name_view_file(self):
         session = await self.start()
@@ -279,6 +569,43 @@ class SessionTests(ParentCase):
         with self.assertRaises(AccountsUnavailable) as raised:
             await self.start()
         self.assertEqual(raised.exception.provider, 'antigravity')
+
+    async def test_billed_quota_banner_holds_the_account_instead_of_echoing(self):
+        self.scenario(upstream_error=QUOTA_WARNING, upstream_usage={'totalTokens': 12, 'outputTokens': 4})
+        session = await self.start()
+        row = self.row('Out of usage with token counts')
+        await self.send(session, row)
+        await settle(session.wait_closed())
+        self.assertGreater(self.store.get('antigravity_account_blocks')['one'], time.time())
+        self.assertEqual(self.executor_replies(), [])
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM problems WHERE code='parent-turn-failed'").fetchone())
+
+    async def test_auth_banner_signs_the_account_out_and_relaunches(self):
+        self.scenario(upstream_error='⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.',
+                      upstream_usage={'totalTokens': 3})
+        session = await self.start()
+        row = self.row('Signed out upstream')
+        await self.send(session, row)
+        await settle(session.wait_closed())
+        self.assertFalse(antigravity_accounts.AntigravityBroker(self.store).signed_in('one'))
+        self.assertEqual(self.executor_replies(), [])
+        with self.assertRaises(AccountsUnavailable):
+            await self.start()
+
+    async def test_executor_error_rereads_the_model_list_once_before_the_next_host(self):
+        self.scenario(upstream_error='⚠ failed to construct executor: invalid model config')
+        broken = await self.start()
+        await self.send(broken, self.row('Use the renamed model'))
+        await settle(broken.wait_closed())
+        self.scenario(models=[('model-a', 'Model A')])
+        read = antigravity_accounts.read_models
+        with patch.object(antigravity_accounts, 'read_models', side_effect=read) as checks:
+            for _ in range(2):
+                with self.assertRaises(AccountsUnavailable):
+                    await self.start()
+        self.assertEqual(checks.call_count, 1)
+        self.assertEqual(antigravity_accounts.offered(self.store, 'one'), {'model-a'})
+        self.assertEqual(self.executor_replies(), [])
 
     async def test_account_switch_starts_a_new_session(self):
         session = await self.start()
@@ -357,6 +684,50 @@ class HomeTests(ParentCase):
         with fake, patch.object(AccountBroker, 'select', return_value='c'):
             session = await parent.start(self.store, self.runner, self.cwd, 'claude-opus-5-5', 'RULES', topic='chat')
         self.assertEqual((session.provider, started), ('claude', ['claude-opus-5-5']))
+
+    async def test_individual_quota_warning_retries_the_owner_message_on_the_next_agent(self):
+        binary = self.root / 'claude'
+        binary.write_text(FAKE_CLAUDE)
+        binary.chmod(0o700)
+        profile = self.root / 'claude-profile'
+        profile.mkdir()
+        before = time.time()
+        self.store.put('accounts', {'c': {'config_dir': str(profile), 'enabled': True}})
+        self.store.put('account_status', {'c': {
+            'identity': {'logged_in': True, 'email': 'claude@example.invalid'}, 'observed_at': before,
+            'usage': {'five_hour': {'utilization': 10}, 'seven_day': {'utilization': 10}}}})
+        self.runner.binaries['claude'] = str(binary)
+        self.assertTrue(self.pick().ok)
+        self.scenario(upstream_error=QUOTA_WARNING)
+        session = await self.start()
+        self.assertEqual(session.provider, 'antigravity')
+        service = Service(self.store, None, self.runner, self.cwd)
+        service.sessions['chat'] = session
+        service.last_turn['chat'] = time.monotonic()
+        row = self.row('Please answer this message')
+        await service.feed_once()
+        await settle(next(iter(service.feed_tasks.values())))
+        await until(lambda: session.rejected or session.idle())
+
+        def replies():
+            return self.store.db.execute(
+                "SELECT text,reply_to FROM outbox WHERE topic='chat' AND kind='parent-reply'").fetchall()
+
+        self.assertEqual([item['text'] for item in replies()], [])
+        await settle(session.wait_closed())
+        reset = antigravity_accounts.AntigravityBroker(self.store).limited_until('one')
+        self.assertGreaterEqual(reset, before + QUOTA_RESET_SECONDS)
+        self.assertLessEqual(reset, time.time() + QUOTA_RESET_SECONDS)
+
+        await service.feed_once()
+        fallback = service.sessions['chat']
+        self.parents.append(fallback)
+        self.assertEqual(fallback.provider, 'claude')
+        await until(replies)
+        reply, = replies()
+        self.assertEqual(reply['reply_to'], row['id'] + 100)
+        self.assertIn(row['text'], reply['text'])
+        self.assertNotIn(QUOTA_WARNING, reply['text'])
 
     async def test_home_pause_says_no_other_agent_can_take_it(self):
         self.assertTrue(self.pick_home().ok)

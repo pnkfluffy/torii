@@ -12,203 +12,14 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from coordinator import control_api, mcp, records
+from coordinator import control_api, mcp, policy, records_journal
 from coordinator.controls import handle_control
 from coordinator.extension import available
 from coordinator.service import Service
 from coordinator.store import Store
 
 
-ORIGIN_MAIN_PARENT_API = [{'params': {'provider': 'codex', 'model': 'gpt-6-luna'},
-  'ok': True,
-  'text': 'Parent chats: codex gpt-6-luna. Active turns and native background tasks settle before a change. '
-          'Worker settings stay unchanged.',
-  'data': {'parent_selection': {'provider': 'codex', 'model': 'gpt-6-luna'}},
-  'state': 'done',
-  'settings': [['parent_selection', '{"provider": "codex", "model": "gpt-6-luna"}'],
-               ['parent_selection_revision', '1']]},
- {'params': {'provider': 'codex'},
-  'ok': False,
-  'text': 'Supply both provider and model, or omit both for automatic parent selection.',
-  'data': None,
-  'state': 'refused',
-  'settings': [['parent_selection', '{"provider": "codex", "model": "gpt-6-luna"}'],
-               ['parent_selection_revision', '1']]},
- {'params': {},
-  'ok': True,
-  'text': 'Parent chats: automatic provider and model selection. Active turns and native background tasks settle '
-          'before a change. Worker settings stay unchanged.',
-  'data': {'parent_selection': None},
-  'state': 'done',
-  'settings': [['parent_selection', 'null'], ['parent_selection_revision', '2']]},
- {'params': {'topic': '1:2', 'provider': 'codex', 'model': 'gpt-6-luna', 'effort': 'low'},
-  'ok': True,
-  'text': 'Chat 1:2 agent: codex gpt-6-luna · low thinking. Active turns and native background tasks settle '
-          'before a change. Worker settings stay unchanged.',
-  'data': {'topic': '1:2',
-           'selection': {'provider': 'codex', 'model': 'gpt-6-luna', 'effort': 'low', 'revision': 1}},
-  'state': 'done',
-  'settings': [['coordinator_selection',
-                '{"provider": "codex", "model": "gpt-6-luna", "effort": "low", "revision": 1}'],
-               ['parent_selection', 'null'],
-               ['parent_selection_revision', '2']]},
- {'params': {'topic': '1:2', 'provider': 'codex', 'model': 'gpt-6-luna', 'effort': 'low'},
-  'ok': True,
-  'text': 'Chat 1:2 agent is already set to this provider, model and thinking.',
-  'data': {'topic': '1:2',
-           'selection': {'provider': 'codex', 'model': 'gpt-6-luna', 'effort': 'low', 'revision': 1}},
-  'state': 'done',
-  'settings': [['coordinator_selection',
-                '{"provider": "codex", "model": "gpt-6-luna", "effort": "low", "revision": 1}'],
-               ['parent_selection', 'null'],
-               ['parent_selection_revision', '2']]},
- {'params': {'topic': '1:2', 'provider': 'claude'},
-  'ok': True,
-  'text': 'Chat 1:2 agent: claude provider default · default thinking. Active turns and native background tasks '
-          'settle before a change. Worker settings stay unchanged.',
-  'data': {'topic': '1:2', 'selection': {'provider': 'claude', 'model': None, 'effort': None, 'revision': 2}},
-  'state': 'done',
-  'settings': [['coordinator_selection', '{"provider": "claude", "model": null, "effort": null, "revision": 2}'],
-               ['parent_selection', 'null'],
-               ['parent_selection_revision', '2']]},
- {'params': {'topic': '1:2', 'effort': 'low'},
-  'ok': False,
-  'text': 'Supply provider with model or effort, or supply topic alone to clear the chat pick.',
-  'data': None,
-  'state': 'refused',
-  'settings': [['coordinator_selection', '{"provider": "claude", "model": null, "effort": null, "revision": 2}'],
-               ['parent_selection', 'null'],
-               ['parent_selection_revision', '2']]},
- {'params': {'topic': '1:2'},
-  'ok': True,
-  'text': 'Chat 1:2 agent: default provider, model and thinking. Active turns and native background tasks settle '
-          'before a change. Worker settings stay unchanged.',
-  'data': {'topic': '1:2', 'selection': None},
-  'state': 'done',
-  'settings': [['coordinator_selection', 'null'],
-               ['coordinator_selection_cleared', 'true'],
-               ['parent_selection', 'null'],
-               ['parent_selection_revision', '2']]}]
-
-
-ORIGIN_MAIN_VALID_PARENT_PICKS = [{'params': {'topic': '1:2', 'provider': 'claude', 'model': 'claude-opus-5-5'},
-  'ok': True,
-  'text': 'Chat 1:2 agent: claude claude-opus-5-5 · default thinking. Active turns and native background '
-          'tasks settle before a change. Worker settings stay unchanged.',
-  'data': {'topic': '1:2',
-           'selection': {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': None, 'revision': 1}},
-  'state': 'done',
-  'settings': [['coordinator_selection',
-                '{"provider": "claude", "model": "claude-opus-5-5", "effort": null, "revision": 1}']],
-  'outbox': [],
-  'requests': []},
- {'params': {'topic': '1:2', 'provider': 'claude', 'model': 'opus'},
-  'ok': True,
-  'text': 'Chat 1:2 agent: claude opus · default thinking. Active turns and native background tasks settle '
-          'before a change. Worker settings stay unchanged.',
-  'data': {'topic': '1:2',
-           'selection': {'provider': 'claude', 'model': 'opus', 'effort': None, 'revision': 2}},
-  'state': 'done',
-  'settings': [['coordinator_selection',
-                '{"provider": "claude", "model": "opus", "effort": null, "revision": 2}']],
-  'outbox': [],
-  'requests': []},
- {'params': {'topic': '1:2', 'provider': 'claude', 'model': 'fable'},
-  'ok': True,
-  'text': 'Chat 1:2 agent: claude fable · default thinking. Active turns and native background tasks settle '
-          'before a change. Worker settings stay unchanged.',
-  'data': {'topic': '1:2',
-           'selection': {'provider': 'claude', 'model': 'fable', 'effort': None, 'revision': 3}},
-  'state': 'done',
-  'settings': [['coordinator_selection',
-                '{"provider": "claude", "model": "fable", "effort": null, "revision": 3}']],
-  'outbox': [],
-  'requests': []},
- {'params': {'topic': '1:2', 'provider': 'codex', 'model': 'gpt-6-luna'},
-  'ok': True,
-  'text': 'Chat 1:2 agent: codex gpt-6-luna · default thinking. Active turns and native background tasks '
-          'settle before a change. Worker settings stay unchanged.',
-  'data': {'topic': '1:2',
-           'selection': {'provider': 'codex', 'model': 'gpt-6-luna', 'effort': None, 'revision': 4}},
-  'state': 'done',
-  'settings': [['coordinator_selection',
-                '{"provider": "codex", "model": "gpt-6-luna", "effort": null, "revision": 4}']],
-  'outbox': [],
-  'requests': []},
- {'params': {'topic': '1:2', 'provider': 'codex'},
-  'ok': True,
-  'text': 'Chat 1:2 agent: codex provider default · default thinking. Active turns and native background '
-          'tasks settle before a change. Worker settings stay unchanged.',
-  'data': {'topic': '1:2', 'selection': {'provider': 'codex', 'model': None, 'effort': None, 'revision': 5}},
-  'state': 'done',
-  'settings': [['coordinator_selection',
-                '{"provider": "codex", "model": null, "effort": null, "revision": 5}']],
-  'outbox': [],
-  'requests': []},
- {'params': {'topic': '1:2'},
-  'ok': True,
-  'text': 'Chat 1:2 agent: default provider, model and thinking. Active turns and native background tasks '
-          'settle before a change. Worker settings stay unchanged.',
-  'data': {'topic': '1:2', 'selection': None},
-  'state': 'done',
-  'settings': [['coordinator_selection', 'null'], ['coordinator_selection_cleared', 'true']],
-  'outbox': [],
-  'requests': []},
- {'params': {'provider': 'claude', 'model': 'claude-opus-5-5'},
-  'ok': True,
-  'text': 'Parent chats: claude claude-opus-5-5. Active turns and native background tasks settle before a '
-          'change. Worker settings stay unchanged.',
-  'data': {'parent_selection': {'provider': 'claude', 'model': 'claude-opus-5-5'}},
-  'state': 'done',
-  'settings': [['coordinator_selection', 'null'],
-               ['coordinator_selection_cleared', 'true'],
-               ['parent_selection', '{"provider": "claude", "model": "claude-opus-5-5"}'],
-               ['parent_selection_revision', '1']],
-  'outbox': [],
-  'requests': []},
- {'params': {},
-  'ok': True,
-  'text': 'Parent chats: automatic provider and model selection. Active turns and native background tasks '
-          'settle before a change. Worker settings stay unchanged.',
-  'data': {'parent_selection': None},
-  'state': 'done',
-  'settings': [['coordinator_selection', 'null'],
-               ['coordinator_selection_cleared', 'true'],
-               ['parent_selection', 'null'],
-               ['parent_selection_revision', '2']],
-  'outbox': [],
-  'requests': []}]
-
-
-ORIGIN_MAIN_CHAT_CONTROL = {
-    ('model.parent', 'set'): {
-        'text': 'Chat 1:3 agent: codex gpt-6-luna · default thinking. Active turns and native background tasks settle before a change. Worker settings stay unchanged.',
-        'data': {'topic': '1:3', 'selection': {'provider': 'codex', 'model': 'gpt-6-luna', 'effort': None, 'revision': 1}},
-        'setting': ('coordinator:1:3_selection', '{"provider": "codex", "model": "gpt-6-luna", "effort": null, "revision": 1}'),
-        'note': None,
-    },
-    ('model.parent', 'clear'): {
-        'text': 'Chat 1:3 agent: default provider, model and thinking. Active turns and native background tasks settle before a change. Worker settings stay unchanged.',
-        'data': {'topic': '1:3', 'selection': None},
-        'setting': ('coordinator:1:3_selection', 'null'),
-        'cleared': ('coordinator:1:3_selection_cleared', 'true'),
-        'note': None,
-    },
-}
-
-
 CLOSING_CHAT_REFUSAL = 'This chat is closing or closed.'
-MCP_WRITE_KEYS = ('id', 'number', 'worktree', 'scratch', 'base_commit', 'outbox', 'worker', 'task', 'request',
-                  'results', 'wait', 'message')
-
-
-def mcp_write_data(data):
-    if not isinstance(data, dict):
-        return {}
-    return {key: data[key] for key in MCP_WRITE_KEYS
-            if key in data and (data[key] is None or isinstance(data[key], (str, int, float)))}
-
-
 class ControlApiTests(unittest.TestCase):
     def test_spawn_refuses_pending_steer(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
@@ -342,57 +153,76 @@ class ControlApiTests(unittest.TestCase):
                             else:
                                 self.assertTrue(result['isError'], result)
                                 self.assertEqual(result['content'][0]['text'], CLOSING_CHAT_REFUSAL + '\n{}')
-                            self.assertEqual(self.store.db.total_changes, changes + (source == 'cli'))
-                            if source == 'cli':
-                                self.assertEqual(tuple(self.store.db.execute(
-                                    'SELECT op,state FROM cli_calls ORDER BY id DESC LIMIT 1').fetchone()),
-                                                 (op, 'refused'))
+                            self.assertEqual(self.store.db.total_changes, changes + (1 if source == 'cli' else 2))
+                            self.assertEqual(tuple(self.store.db.execute(
+                                'SELECT op,state FROM cli_calls ORDER BY id DESC LIMIT 1').fetchone()),
+                                             (op, 'refused'))
                             self.assertEqual([tuple(row) for row in self.store.db.execute(
                                 'SELECT * FROM settings ORDER BY key')], settings)
                             self.assertEqual([dict(row) for row in self.store.db.execute(
                                 'SELECT * FROM outbox ORDER BY id')], outbox)
 
-    def test_c2_disabled_chat_without_lifecycle_keeps_chat_controls(self):
-        self._assert_chat_controls_match_origin(enabled=0)
+    def test_mcp_chat_policy_appends_to_target_from_home_or_project(self):
+        self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:3',1,3,'target',?,1)",
+                              (self.temp.name,))
+        message = self.store.message_save('1:2', 'owner', 'Add a rule to the target chat.')['id']
+        target = policy.chat_path(self.store, '1:3')
+        target.parent.mkdir(parents=True)
+        for home in ('1:2', '1:3'):
+            with self.subTest(home=home):
+                self.store.put('coordinator_home_topic', home)
+                target.write_text('- Existing rule\n')
+                result = self._chat_control_call('mcp', 'policy.chat', {'topic': '1:3', 'append': '- New rule'}, message)
+                self.assertFalse(result['isError'], result)
+                self.assertEqual(target.read_text(), '- Existing rule\n- New rule\n')
+                self.assertFalse(policy.chat_path(self.store, '1:2').exists())
 
-    def test_c3_linked_chat_keeps_chat_controls(self):
-        self._assert_chat_controls_match_origin(enabled=1)
+    def test_mcp_chat_policy_bullets_plain_rules_and_warns_near_the_cap(self):
+        message = self.store.message_save('1:2', 'owner', 'Add rules to this chat.')['id']
+        target = policy.chat_path(self.store, '1:2')
+        target.parent.mkdir(parents=True)
+        target.write_text('# Chat\n')
+        for append in ('Plain rule', '* Starred rule', '## Heading', 'First line\nsecond line'):
+            result = self._chat_control_call('mcp', 'policy.chat', {'topic': '1:2', 'append': append}, message)
+            self.assertFalse(result['isError'], result)
+            self.assertNotIn('Warning', result['content'][0]['text'])
+        self.assertEqual(target.read_text(),
+                         '# Chat\n- Plain rule\n* Starred rule\n## Heading\nFirst line\nsecond line\n')
+        target.write_text('- ' + 'x' * 3190 + '\n')
+        result = self._chat_control_call('mcp', 'policy.chat', {'topic': '1:2', 'append': 'Near cap'}, message)
+        self.assertFalse(result['isError'], result)
+        size = len(target.read_text())
+        self.assertEqual(size, 3204)
+        self.assertIn('Warning: chat rules are at 3204/4000 characters; trim superseded lines before appending more.',
+                      result['content'][0]['text'])
+        result = self._chat_control_call('mcp', 'policy.chat', {'topic': '1:2', 'append': 'y' * 800}, message)
+        self.assertTrue(result['isError'], result)
+        self.assertIn('Keep chat rules to 4000 characters.', result['content'][0]['text'])
+        self.assertEqual(len(target.read_text()), size)
 
-    def _assert_chat_controls_match_origin(self, enabled):
-        self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:3',1,3,'target',?,?)",
-                              (self.temp.name, enabled))
-        message = self.store.message_save('1:2', 'owner', 'Change the target chat setting.')['id']
-        for op in ('model.parent',):
-            for action in ('set', 'clear'):
-                for source in ('cli', 'mcp'):
-                    with self.subTest(enabled=enabled, op=op, action=action, source=source):
-                        params = {'topic': '1:3'}
-                        if action == 'set':
-                            params.update(provider='codex', model='gpt-6-luna')
-                        self._reset_chat_control(op, action)
-                        expected = ORIGIN_MAIN_CHAT_CONTROL[(op, action)]
-                        result = self._chat_control_call(source, op, params, message)
-                        if source == 'cli':
-                            status, payload = result
-                            self.assertEqual(status, 0)
-                            self.assertEqual((payload['ok'], payload['op'], payload['kind'], payload['state'],
-                                              payload['text'], payload['data']),
-                                             (True, op, 'write', 'done', expected['text'], expected['data']))
-                        else:
-                            self.assertFalse(result['isError'], result)
-                            text, data = result['content'][0]['text'].split('\n', 1)
-                            self.assertEqual(text, expected['text'])
-                            self.assertEqual(json.loads(data), mcp_write_data(expected['data']))
-                        expected_settings = [expected['setting']]
-                        if 'cleared' in expected:
-                            expected_settings.append(expected['cleared'])
-                        self.assertEqual([tuple(row) for row in self.store.db.execute(
-                            "SELECT key,value FROM settings WHERE key IN "
-                            "('coordinator:1:3_delegation','coordinator:1:3_selection',"
-                            "'coordinator:1:3_selection_cleared') ORDER BY key")], sorted(expected_settings))
-                        expected_notes = [] if expected['note'] is None else [('1:3', expected['note'], 0)]
-                        self.assertEqual([tuple(row) for row in self.store.db.execute(
-                            'SELECT topic,text,retired FROM outbox ORDER BY id')], expected_notes)
+    def test_mcp_chat_policy_refuses_owner_message_from_target_chat(self):
+        self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:3',1,3,'target',?,1)",
+                              (self.temp.name,))
+        message = self.store.message_save('1:3', 'owner', 'Add a rule to this chat.')['id']
+        result = self._chat_control_call('mcp', 'policy.chat', {'topic': '1:3', 'append': '- New rule'}, message)
+        self.assertTrue(result['isError'], result)
+        self.assertEqual(result['content'][0]['text'], 'The owner message came from another channel.\n{}')
+        self.assertFalse(policy.chat_path(self.store, '1:3').exists())
+
+    def test_mcp_chat_policy_refuses_disabled_unlinked_and_foreign_targets(self):
+        self.store.db.executemany('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,?)', (
+            ('1:3', 1, 3, 'disabled', self.temp.name, 0),
+            ('1:4', 1, 4, 'unlinked', '', 1),
+            ('2:3', 2, 3, 'foreign', self.temp.name, 1),
+        ))
+        message = self.store.message_save('1:2', 'owner', 'Add a rule to the target chat.')['id']
+        for target, error in (('1:3', 'Choose an enabled channel.'), ('1:4', 'Choose a linked channel first.'),
+                              ('2:3', 'Choose a linked channel in the current Telegram group.')):
+            with self.subTest(target=target):
+                result = self._chat_control_call('mcp', 'policy.chat', {'topic': target, 'append': '- New rule'}, message)
+                self.assertTrue(result['isError'], result)
+                self.assertEqual(result['content'][0]['text'], error + '\n{}')
+                self.assertFalse(policy.chat_path(self.store, target).exists())
 
     def _reset_chat_control(self, op, action, queue_existing=False):
         with self.store.db:
@@ -478,33 +308,6 @@ class ControlApiTests(unittest.TestCase):
                          (3, False, 'refused',
                           'Send a Claude model with provider=claude, for example claude-opus-5-5.'))
         self.assertEqual(self.pick_snapshot(), before)
-
-    def test_f2e_valid_parent_picks_match_computed_origin_main(self):
-        self.store.put('coordinator_home_topic', '1:2')
-        message = self.store.message_save('1:2', 'owner', 'Pick then clear the chat agent.')['id']
-        for expected in ORIGIN_MAIN_VALID_PARENT_PICKS:
-            with self.subTest(params=expected['params']):
-                result = self.call('model.parent', expected['params'])
-                actual = dict(params=expected['params'], ok=result.ok, text=result.text, data=result.data,
-                              state=result.state, settings=[list(row) for row in self.store.db.execute(
-                                  "SELECT key,value FROM settings WHERE key LIKE '%selection%' ORDER BY key")],
-                              outbox=[dict(row) for row in self.store.db.execute('SELECT * FROM outbox ORDER BY id')],
-                              requests=[dict(row) for row in self.store.db.execute('SELECT * FROM service_requests ORDER BY id')])
-                self.assertEqual(actual, expected)
-        self.store.db.execute("DELETE FROM settings WHERE key LIKE '%selection%'")
-        for expected in ORIGIN_MAIN_VALID_PARENT_PICKS:
-            if 'topic' not in expected['params']:
-                continue
-            with self.subTest(source='mcp', params=expected['params']):
-                response = mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
-                    'name': 'model_parent', 'arguments': dict(expected['params'], message=message)}}, topic='1:2')
-                self.assertEqual(response['isError'], not expected['ok'])
-                text, data = response['content'][0]['text'].split('\n', 1)
-                self.assertEqual((text, json.loads(data)), (expected['text'], mcp_write_data(expected['data'])))
-                self.assertEqual([list(row) for row in self.store.db.execute(
-                    "SELECT key,value FROM settings WHERE key LIKE '%selection%' ORDER BY key")], expected['settings'])
-                self.assertEqual([dict(row) for row in self.store.db.execute('SELECT * FROM outbox ORDER BY id')], expected['outbox'])
-                self.assertEqual([dict(row) for row in self.store.db.execute('SELECT * FROM service_requests ORDER BY id')], expected['requests'])
 
     def test_claude_model_aliases_and_prefix_are_case_sensitive(self):
         for model in ('opus', 'sonnet', 'haiku', 'fable', 'claude-future-model'):
@@ -597,32 +400,6 @@ class ControlApiTests(unittest.TestCase):
         self.assertEqual(self.store.get('claude_pick_refresh')['topic'], '1:2')
         self.assertEqual(self.store.get('claude_account_pick'), {'fable': 'work', 'other': 'work'})
 
-    def test_p1_mcp_chat_pick_matches_cli_value_revision_and_reply(self):
-        self.store.put('coordinator_home_topic', '1:2')
-        self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:3',1,3,'asking',?,1)",
-                              (self.temp.name,))
-        message = self.store.message_save('1:3', 'owner', 'Pick the agent for these chats.')['id']
-        for target in ('1:2', '1:3'):
-            for provider in ('claude', 'codex'):
-                fields = dict(topic=target, provider=provider,
-                              model='claude-opus-5-5' if provider == 'claude' else 'test-model', effort='low')
-                key = 'coordinator' if target == '1:2' else 'coordinator:' + target
-                self.store.db.execute('DELETE FROM settings WHERE key LIKE ?', (key + '_selection%',))
-                cli = self.call('model.parent', fields)
-                saved = self.store.get(key + '_selection')
-                self.store.db.execute('DELETE FROM settings WHERE key LIKE ?', (key + '_selection%',))
-                response = mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
-                    'name': 'model_parent', 'arguments': dict(fields, message=message)}}, topic='1:3')
-                self.assertFalse(response['isError'], response)
-                self.assertEqual(response['content'][0]['text'].split('\n', 1)[0], cli.text)
-                self.assertEqual(self.store.get(key + '_selection'), saved)
-                self.assertEqual(saved['revision'], 1)
-                again = mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
-                    'name': 'model_parent', 'arguments': dict(fields, message=message)}}, topic='1:3')
-                self.assertFalse(again['isError'], again)
-                self.assertEqual(self.store.get(key + '_selection'), saved)
-                self.store.db.execute('DELETE FROM settings WHERE key LIKE ?', (key + '_selection%',))
-
     def test_p2_mcp_refusals_store_nothing(self):
         self.store.put('coordinator_home_topic', '1:2')
         for target, chat in (('1:3', 1), ('2:4', 2)):
@@ -679,16 +456,6 @@ class ControlApiTests(unittest.TestCase):
                      'Workers are unchanged'):
             self.assertIn(text, tool['description'])
 
-    def test_p5_cli_parent_picks_match_computed_origin_main(self):
-        self.store.put('coordinator_home_topic', '1:2')
-        for expected in ORIGIN_MAIN_PARENT_API:
-            with self.subTest(params=expected['params']):
-                result = self.call('model.parent', dict(expected['params'], message=99999))
-                actual = dict(params=expected['params'], ok=result.ok, text=result.text, data=result.data,
-                              state=result.state, settings=[list(row) for row in self.store.db.execute(
-                                  "SELECT key,value FROM settings WHERE key LIKE '%selection%' ORDER BY key")])
-                self.assertEqual(actual, expected)
-
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.temp.name))
@@ -708,6 +475,17 @@ class ControlApiTests(unittest.TestCase):
         with self.store.db:
             return control_api.call(self.store, op, params or {}, topic='1:2')
 
+    def test_tasks_wait_refuses_removed_worker_fields(self):
+        task = self.store.task_create('1:2', 'Build')
+        for name, value in (('then_provider', 'codex'), ('then_prompt', 'Build'),
+                            ('then_model', 'gpt-6.1-sol'), ('then_effort', 'medium'), ('then_work', 'dev')):
+            with self.subTest(name=name):
+                result = self.call('tasks.wait', {'task': task['id'], 'kind': 'owner', 'ask': 'Continue?', name: value})
+                self.assertFalse(result.ok, result.text)
+                self.assertIn(name, result.text)
+        self.assertEqual(self.store.waits_list(), [])
+        self.assertEqual(self.store.task_get(task['id'])['status'], 'open')
+
     def test_stage_uses_server_time_and_keeps_repeats(self):
         task = self.store.task_create('1:2', 'Measure')
         for now in (100.25, 101.75):
@@ -720,7 +498,7 @@ class ControlApiTests(unittest.TestCase):
 
     def test_tasks_update_note_appends_with_other_fields(self):
         task = self.store.task_create('1:2', 'Measure', notes='a')
-        result = self.call('tasks.update', {'task': task['id'], 'note': ' b ', 'status': 'done', 'summary': 'Closed in test.',
+        result = self.call('tasks.update', {'task': task['id'], 'note': ' b ', 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': [],
                                           'title': 'Measured', 'stage': 'ready'})
         self.assertTrue(result.ok, result.text)
         self.assertEqual((result.data['notes'], result.data['status'], result.data['title']),
@@ -731,7 +509,7 @@ class ControlApiTests(unittest.TestCase):
 
     def test_stage_and_other_fields_commit_together(self):
         task = self.store.task_create('1:2', 'Measure')
-        result = self.call('tasks.update', {'task': task['id'], 'stage': 'ready', 'notes': 'Built', 'status': 'done', 'summary': 'Closed in test.'})
+        result = self.call('tasks.update', {'task': task['id'], 'stage': 'ready', 'notes': 'Built', 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []})
         self.assertTrue(result.ok, result.text)
         self.assertEqual((result.data['notes'], result.data['status']), ('Built', 'done'))
         self.assertEqual(self.store.db.execute('SELECT stage FROM task_stamps').fetchone()[0], 'ready')
@@ -769,9 +547,9 @@ class ControlApiTests(unittest.TestCase):
 
         bounded = self.call('tasks.get', params).data
         notice, tail = bounded['notes'].split('\n', 1)
-        self.assertEqual(notice, f"[{len(older.encode())} bytes of notes omitted. Full journal: {bounded['journal']}]")
+        self.assertEqual(notice, f"[{len(older.encode())} bytes of notes omitted. Use full=true for all notes.]")
         self.assertEqual(tail, recent)
-        self.assertEqual(bounded['journal_parts'], [bounded['journal']])
+        self.assertNotIn('journal', bounded)
         self.assertEqual([entry['text'] for entry in bounded['entries']], [f'Entry {i}' for i in range(2, 32)])
         self.assertEqual(self.call('tasks.get', dict(params, full=False)).data, bounded)
 
@@ -788,7 +566,7 @@ class ControlApiTests(unittest.TestCase):
                 notes = 'x' * size
                 task = self.store.task_create('1:2', 'One line', notes=notes)
                 fetched = self.call('tasks.get', {'task': task['id']}).data
-                expected = notes if size == 8192 else f"[{size} bytes of notes omitted. Full journal: {fetched['journal']}]\n"
+                expected = notes if size == 8192 else f"[{size} bytes of notes omitted. Use full=true for all notes.]\n"
                 self.assertEqual(fetched['notes'], expected)
 
     def test_tasks_get_bounds_entries_on_cli_and_mcp(self):
@@ -796,10 +574,9 @@ class ControlApiTests(unittest.TestCase):
         for notes, retained in (('Short job notes', 4), ('n' * 8192, 3)):
             with self.subTest(retained=retained):
                 task = self.store.task_create('1:2', 'Journal preview', notes=notes)
-                journal = records.journal_path(self.store.directory, task)
                 entries = [dict(at='2000-01-01T00:00:00Z', kind='note', by='test', text=f'{i} ' + 'j' * 1900)
                            for i in range(32)]
-                records.journal_append(self.store, task, entries)
+                records_journal.journal_add(self.store, task['id'], entries)
 
                 output = StringIO()
                 args = Namespace(operation='call', op='tasks.get', topic=None, pairs=[f"task={task['id']}"])
@@ -814,7 +591,8 @@ class ControlApiTests(unittest.TestCase):
                 shown_bytes = len(json.dumps(cli['data']['entries'], separators=(',', ':')))
                 self.assertLessEqual(shown_bytes, 8192)
                 self.assertEqual(cli['data']['entries_notice'],
-                                 f'[{original_bytes - shown_bytes} bytes of journal entries omitted. Full journal: {journal}]')
+                                 f'[{original_bytes - shown_bytes} bytes of journal entries omitted. '
+                                 'Use full=true for the last 30 entries in full.]')
 
                 for full in (False, True):
                     reply = mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
@@ -833,10 +611,9 @@ class ControlApiTests(unittest.TestCase):
         for text, extra in (('quote"🙂\n' * 2000, {}), ('Small text', {'storage': {'kept': 'x' * 9000}})):
             with self.subTest(oversized_metadata=bool(extra)):
                 task = self.store.task_create('1:2', 'Long journal entry')
-                journal = records.journal_path(self.store.directory, task)
                 entries = [dict(kind='note', text='Earlier entry'),
                            dict(at='2000-01-01T00:00:00Z', by='test', kind='result', text=text, **extra)]
-                records.journal_append(self.store, task, entries)
+                records_journal.journal_add(self.store, task['id'], entries)
                 data = self.call('tasks.get', {'task': task['id']}).data
                 self.assertEqual(len(data['entries']), 1)
                 clipped = data['entries'][0]
@@ -849,9 +626,10 @@ class ControlApiTests(unittest.TestCase):
                 original_bytes = len(json.dumps(entries, separators=(',', ':')))
                 shown_bytes = len(json.dumps([dict(clipped, text=prefix)], separators=(',', ':')))
                 self.assertEqual(data['entries_notice'],
-                                 f'[{original_bytes - shown_bytes} bytes of journal entries omitted. Full journal: {journal}]')
+                                 f'[{original_bytes - shown_bytes} bytes of journal entries omitted. '
+                                 'Use full=true for the last 30 entries in full.]')
                 self.assertEqual(self.call('tasks.get', {'task': task['id'], 'full': True}).data['entries'], entries)
-                self.assertEqual(records.journal(journal), entries)
+                self.assertEqual(records_journal.journal(self.store, task['id']), entries)
 
     def test_mcp_stage_enum_and_tool_list(self):
         tools = mcp.dispatch(self.store, {'method': 'tools/list'})['tools']
@@ -866,12 +644,12 @@ class ControlApiTests(unittest.TestCase):
             'account_redeem', 'accounts_claude_auto', 'settings_show', 'topics_list', 'topic_show', 'accounts_list', 'account_current',
             'account_show', 'policy_show', 'projects_list', 'problems_list', 'problems_summary', 'tasks_stale',
             'topic_create', 'topic_close', 'model_parent', 'policy_chat',
-            'tasks_wait', 'tasks_link', 'tasks_note', 'pending_list', 'pending_fire', 'pending_cancel', 'followup_propose', 'followup_ready', 'events_post',
+            'tasks_wait', 'tasks_link', 'tasks_note', 'pending_list', 'pending_fire', 'pending_cancel', 'open_list', 'open_dismiss', 'events_post', 'decisions_search',
             'loadout_show', 'loadout_swap', 'loadout_unswap'}
             | ({'trash_move'} if available('trash_move') else set()))
         listed = next(tool for tool in tools if tool['name'] == 'tasks_list')
         self.assertEqual(listed['inputSchema']['properties']['status'],
-                         {'type': 'string', 'enum': ['open', 'interrupted', 'waiting', 'done', 'dropped', 'proposed', 'expired']})
+                         {'type': 'string', 'enum': ['open', 'interrupted', 'waiting', 'done', 'dropped']})
         waiting = next(tool for tool in tools if tool['name'] == 'tasks_wait')
         self.assertEqual(waiting['inputSchema']['properties']['kind'],
                          {'type': 'string', 'enum': ['owner', 'time', 'job', 'pr', 'torii_update', 'signal']})
@@ -1044,7 +822,7 @@ class ControlApiTests(unittest.TestCase):
                 text = ('An enabled calling chat is required.' if source == 'mcp' else
                         'events.post is available only from the local CLI or coordinator MCP.')
                 self.assertEqual((result.ok, result.state, result.text), (False, 'refused', text))
-        self.assertEqual(len(mcp.tools_list()), 49 + available('trash_move'))
+        self.assertEqual(len(mcp.tools_list()), 50 + available('trash_move'))
         self.assertIn('events_post', {tool['name'] for tool in mcp.tools_list()})
         self.assertTrue(mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
             'name': 'events_post', 'arguments': {'topic': '1:2', 'text': 'Lane stopped.'}}})['isError'])
@@ -1309,7 +1087,7 @@ class ControlApiTests(unittest.TestCase):
         self.assertTrue(created.ok)
         task = created.data
         self.assertEqual((task['topic'], task['number'], task['status']), ('1:2', 1, 'open'))
-        updated = self.call('tasks.update', {'task': task['id'], 'status': 'done', 'summary': 'Closed in test.'})
+        updated = self.call('tasks.update', {'task': task['id'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []})
         self.assertEqual(updated.data['status'], 'done')
         self.assertEqual(self.call('tasks.get', {'task': task['id']}).data['title'], 'Ship unit 2')
         self.assertEqual(len(self.call('tasks.list', {'status': 'done'}).data), 1)
@@ -1322,7 +1100,7 @@ class ControlApiTests(unittest.TestCase):
     def test_owner_job_closes_as_done_without_an_owner_report(self):
         owner = self.store.message_save('1:2', 'owner', 'Do it', telegram_message=50)['id']
         job = self.store.task_create('1:2', 'Owner job', origin=owner)
-        result = self.call('tasks.update', {'task': job['id'], 'status': 'done', 'summary': 'Closed in test.'})
+        result = self.call('tasks.update', {'task': job['id'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []})
         self.assertTrue(result.ok, result.text)
         self.assertEqual(self.store.task_get(job['id'])['status'], 'done')
         self.assertEqual(self.store.task_iterations(job['id'])[-1]['outcome'], 'done')
@@ -1331,18 +1109,18 @@ class ControlApiTests(unittest.TestCase):
     def test_dropped_and_non_owner_jobs_close_without_report(self):
         owner = self.store.message_save('1:2', 'owner', 'Do it', telegram_message=51)['id']
         job = self.store.task_create('1:2', 'Owner job', origin=owner)
-        self.assertFalse(self.call('tasks.update', {'task': job['id'], 'status': 'dropped', 'summary': 'Closed in test.'}).ok)
-        self.assertTrue(self.call('tasks.update', {'task': job['id'], 'status': 'dropped', 'summary': 'Closed in test.', 'note': 'No longer needed'}).ok)
+        self.assertFalse(self.call('tasks.update', {'task': job['id'], 'status': 'dropped', 'delivered': 'Closed in test.', 'decisions': [], 'open': []}).ok)
+        self.assertTrue(self.call('tasks.update', {'task': job['id'], 'status': 'dropped', 'delivered': 'Closed in test.', 'decisions': [], 'open': [], 'note': 'No longer needed'}).ok)
         internal = self.store.task_create('1:2', 'Internal')
-        self.assertTrue(self.call('tasks.update', {'task': internal['id'], 'status': 'done', 'summary': 'Closed in test.'}).ok)
+        self.assertTrue(self.call('tasks.update', {'task': internal['id'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []}).ok)
 
     def test_ledger_report_and_worker_permissions(self):
-        from coordinator import records
+        from coordinator import records_format, records_journal
         owner = self.store.message_save('1:2', 'owner', 'A' * 5000, telegram_message=55)['id']
         job = self.store.task_create('1:2', 'Ledger', origin=owner)
         self.store.task_update(job['id'], worktree=self.temp.name)
         worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work'}).data['worker']
-        refused = control_api.call(self.store, 'tasks.update', {'task': job['id'], 'status': 'done', 'summary': 'Closed in test.'}, source_worker=worker)
+        refused = control_api.call(self.store, 'tasks.update', {'task': job['id'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []}, source_worker=worker)
         self.assertFalse(refused.ok)
         self.assertIn('Workers do not close jobs', refused.text)
         refused = control_api.call(self.store, 'tasks.update', {'task': job['id'], 'secrets': 'API_KEY'}, source_worker=worker)
@@ -1357,42 +1135,69 @@ class ControlApiTests(unittest.TestCase):
         self.assertIn('events.post', refused.text)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], outbox)
         self.store.worker_complete(worker, {'success': True, 'text': 'Worker result'})
-        records.result_entries_in_thread(self.store.directory)
+        records_journal.result_entries_in_thread(self.store.directory)
         sent = self.call('telegram.send', {'task': job['id'], 'text': 'Owner report'})
         self.assertTrue(sent.ok, sent.text)
-        entries = records.journal(records.journal_path(self.store.directory, job))
+        entries = records_journal.journal(self.store, job['id'])
         self.assertEqual([entry['kind'] for entry in entries], ['note', 'result', 'report'])
         self.assertIn('storage', entries[1])
-        data, body = records.project(self.store, self.store.task_get(job['id']))
+        self.store.task_update(job['id'], status='done')
+        data, body = records_format.read(records_journal.path(self.store.directory, job))
         self.assertEqual(body['outcome'], 'Owner report')
         self.assertTrue(body['ask'].endswith('…[+1000 chars]'))
+
+    def test_workers_cannot_restart_the_service_or_message_the_owner(self):
+        owner = self.store.message_save('1:2', 'owner', 'Do it', telegram_message=56)['id']
+        job = self.store.task_create('1:2', 'Refusals', origin=owner)
+        self.store.task_update(job['id'], worktree=self.temp.name)
+        worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work'}).data['worker']
+        requests = self.store.db.execute('SELECT COUNT(*) FROM service_requests').fetchone()[0]
+        outbox = self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0]
+        for op, params, refusal in (
+                ('service.restart', {'reason': 'Load new code'}, 'Workers do not restart the service'),
+                ('telegram.send', {'topic': '1:2', 'text': 'Hi owner'}, 'Workers do not message the owner')):
+            with self.subTest(op=op):
+                refused = control_api.call(self.store, op, params, source_worker=worker)
+                self.assertFalse(refused.ok)
+                self.assertEqual(refused.state, 'refused')
+                self.assertIn(refusal, refused.text)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM service_requests').fetchone()[0], requests)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], outbox)
+        restart = self.call('service.restart', {'reason': 'Load new code'})
+        self.assertTrue(restart.ok, restart.text)
+        self.assertEqual(restart.state, 'queued')
+
+    def test_events_post_description_carries_the_messaging_rules(self):
+        description = control_api.BY_ID['events.post'].description
+        for text in ('events_post MCP tool', '🤖', 'omit --from', 'put --from with their own name right after call'):
+            self.assertIn(text, description)
 
     def test_failed_result_journal_does_not_fail_completion(self):
         job = self.store.task_create('1:2', 'Ledger')
         self.store.task_update(job['id'], worktree=self.temp.name)
         worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work'}).data['worker']
-        from coordinator import records
+        from coordinator import records_journal
         completed = self.store.worker_complete(worker, {'success': True, 'text': 'Done'})
-        with patch('coordinator.records.journal_append', side_effect=OSError('unavailable')):
-            records.result_entries_in_thread(self.store.directory)
+        with patch('coordinator.records_journal.journal_add', side_effect=OSError('unavailable')):
+            records_journal.result_entries_in_thread(self.store.directory)
         self.assertEqual(completed['kind'], 'worker_result')
         self.assertTrue(self.store.db.execute("SELECT 1 FROM problems WHERE area='records' AND code='journal-failed' AND task=?", (job['id'],)).fetchone())
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM worker_ledger_pending').fetchone()[0], 1)
         with self.store.db:
             self.store.db.execute('UPDATE worker_ledger_pending SET attempted=0')
-        records.result_entries_in_thread(self.store.directory)
-        records.result_entries_in_thread(self.store.directory)
-        entries = records.journal(records.journal_path(self.store.directory, job))
+        records_journal.result_entries_in_thread(self.store.directory)
+        records_journal.result_entries_in_thread(self.store.directory)
+        entries = records_journal.journal(self.store, job['id'])
         self.assertEqual([entry['kind'] for entry in entries], ['result'])
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM worker_ledger_pending').fetchone()[0], 0)
 
     def test_system_entry_refuses_an_unavailable_vault(self):
-        from coordinator import records
+        from coordinator import records_journal
         from coordinator.vault import VaultError
         job = self.store.task_create('1:2', 'Ledger')
         with patch('coordinator.store._known_token_scrubber', side_effect=VaultError('unavailable')):
-            self.assertFalse(records.system_entry(self.store, job, 'result', 'sensitive', worker=1))
-        self.assertEqual(records.journal(records.journal_path(self.store.directory, job)), [])
+            self.assertFalse(records_journal.system_entry(self.store, job, 'result', 'sensitive', worker=1))
+        self.assertEqual(records_journal.journal(self.store, job['id']), [])
         self.assertTrue(self.store.db.execute("SELECT 1 FROM problems WHERE area='records' AND code='journal-failed' AND task=?", (job['id'],)).fetchone())
 
     def test_telegram_send_refuses_invalid_buttons_without_queueing(self):
@@ -1429,7 +1234,7 @@ class ControlApiTests(unittest.TestCase):
         result_text = 'Ran ./scripts/verify-local.py: 812 tests OK'
         completed = self.store.worker_complete(worker.data['worker'], {'success': True, 'text': result_text})
         self.assertEqual(completed['kind'], 'worker_result')
-        closed = self.call('tasks.update', {'task': task['id'], 'status': 'done', 'summary': 'Closed in test.'})
+        closed = self.call('tasks.update', {'task': task['id'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []})
         self.assertTrue(closed.ok, closed.text)
         fetched = self.call('tasks.get', {'task': task['id']})
         self.assertTrue(fetched.ok, fetched.text)

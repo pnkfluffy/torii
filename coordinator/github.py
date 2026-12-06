@@ -1,4 +1,4 @@
-"""Bounded GitHub CLI reads shared by wait triggers and optional integrations."""
+"""Bounded GitHub CLI reads for wait triggers."""
 
 import asyncio
 import json

@@ -108,11 +108,14 @@ class TldrTests(TldrTestsSupport, unittest.IsolatedAsyncioTestCase):
         pending = self.store.enqueue_report(self.topic, 'Never delivered')
         self.assertIsNotNone(pending)
         self.sent(23, 'Other topic report', '-10042:5')
-        self.sent(24, 'Old text', kind='status')
-        self.sent(24, 'Edited text', kind='status', edit=24)
+        self.sent(24, 'Old text')
+        self.sent(24, 'Edited text', edit=24)
         with self.store.db:
             self.store.db.execute("INSERT INTO outbox(topic,kind,text,delivered,telegram_message,reply_markup) "
-                                  "VALUES (?, 'status', '', 1, 25, '{}')", (self.topic,))
+                                  "VALUES (?, 'report', '', 1, 25, '{}')", (self.topic,))
+        self.sent(26, 'All chats from /agents', kind='status')
+        self.sent(27, 'Report replaced by a status')
+        self.sent(27, 'Edited command output', kind='status', edit=27)
         self.sent(30, 'Last delivered report')
         self.sent(95, 'Sent after the command')
         self.assertEqual(window(self.store, self.topic, 90),

@@ -13,14 +13,14 @@ import unittest
 import uuid
 from unittest.mock import AsyncMock, Mock, patch
 
-from coordinator import host, parent_state
+from coordinator import host, host_os, parent_state, scope_usage
 from coordinator.host import HostClient, HostDied, alive
 from coordinator.native_protocol import RunControl
 from coordinator.providers import ProviderRunner
 from coordinator.accounts import AccountBroker
 from coordinator.service import Service
 from coordinator.store import Store
-from tests.support import _stop_group, isolate_shared_mcp_home, read_jsonl, stop_test_hosts
+from tests.support import _stop_group, isolate_shared_mcp_home, read_jsonl, stop_test_hosts, stop_worker_storage
 
 
 class FakeTelegram:
@@ -40,6 +40,31 @@ class FakeTelegram:
 
 
 class HostCleanupTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(host_os.linux(), 'requires Linux worker scopes')
+    async def test_killed_host_usage_without_periodic_sample(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / 'hosts' / 'worker-7'
+            directory.mkdir(parents=True)
+            scope = 'torii-w7-j42-0a1b2c3d'
+            usage = {'worker': 7, 'task': 42, 'topic': 'home'}
+            (directory / 'spec.json').write_text(json.dumps({'scope': scope, 'provider': 'codex', 'usage': usage}))
+            process = await asyncio.create_subprocess_exec(sys.executable, '-c', 'import time; time.sleep(60)')
+            (directory / 'pid').write_text(str(process.pid))
+            process.kill()
+            self.assertEqual(await asyncio.wait_for(process.wait(), 5), -signal.SIGKILL)
+            journal = scope_usage.journal_for(directory)
+            with self.assertRaises(HostDied):
+                await HostClient(directory).wait()
+            deadline = time.monotonic() + 5
+            while not read_jsonl(journal) and time.monotonic() < deadline:
+                await asyncio.sleep(.02)
+            [record] = read_jsonl(journal)
+            self.assertIsInstance(record.pop('ts'), float)
+            self.assertEqual(record, {**usage, 'scope': scope, 'provider': 'codex', 'final': 'killed',
+                                      'cpu_usec': None, 'user_usec': None, 'system_usec': None,
+                                      'memory_peak_bytes': None})
+            self.assertFalse((directory / 'exit.json').exists())
+
     async def test_killed_leftover_children_are_logged_once_without_a_problem(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -69,6 +94,9 @@ class HostTestsSupport:
     async def asyncSetUp(self):
         from tests.support import fake_codex_hook_trust
         fake_codex_hook_trust(self)
+        for override in (patch.dict(os.environ, INVOCATION_ID=''), patch.object(host, '_systemd_run', None)):
+            override.start()
+            self.addCleanup(override.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
         self.addCleanup(self.tmp.cleanup)
@@ -120,6 +148,10 @@ else:
 
     async def asyncTearDown(self):
         self.account_store.close()
+
+    async def close_store(self, store):
+        await stop_worker_storage(store)
+        store.close()
 
     def runner(self, binaries=None):
         return ProviderRunner(self.state, binaries=binaries, account_broker=self.broker)
@@ -188,7 +220,7 @@ class HostTests(HostTestsSupport, unittest.IsolatedAsyncioTestCase):
         from coordinator import process_ownership as ownership
         from coordinator.session import CoordinatorSession
         store = Store(self.state)
-        self.addCleanup(store.close)
+        self.addAsyncCleanup(self.close_store, store)
         self.add_named_account(store)
         store.put('coordinator_home_topic', 'home')
         with ExitStack() as guards:
@@ -450,6 +482,19 @@ sys.stdin.read()
             self.assertEqual(json.loads(lines[0])['message']['content'], 'original task')
 
     async def test_service_shutdown_and_restart_reattach_both_hosts(self):
+        scope_commands = self.root / 'scopes'
+        scope_stops = self.root / 'scope-stops'
+        if host.host_os.linux():
+            scope_runner = self.root / 'systemd-run'
+            scope_runner.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "${0%/*}/scopes"\n'
+                                    '[ "$#" = 3 ] && exit 0\nshift 6\nexec "$@"\n')
+            scope_runner.chmod(0o700)
+            systemctl = self.root / 'systemctl'
+            systemctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "${0%/*}/scope-stops"\n')
+            systemctl.chmod(0o700)
+            environment = patch.dict(os.environ, INVOCATION_ID='test', PATH=str(self.root) + ':' + os.environ['PATH'])
+            environment.start()
+            self.addCleanup(environment.stop)
         store = Store(self.state)
         self.add_named_account(store)
         with store.db:
@@ -478,7 +523,7 @@ sys.stdin.read()
             await self.until(lambda: (worker_dir / 'events.jsonl').read_text())
             self.assertTrue(alive(worker_pid))
             self.assertTrue(alive(coordinator_pid))
-            store.close()
+            await self.close_store(store)
             store = Store(self.state)
             runner = ProviderRunner(self.state, binaries={'claude': str(self.binary)})
             resumed = Service(store, FakeTelegram(), runner, self.root)
@@ -488,6 +533,7 @@ sys.stdin.read()
                                  worker_id in resumed.worker_tasks)
                 self.assertEqual(int((coordinator_dir / 'child.pid').read_text()), coordinator_pid)
                 self.assertEqual(int((worker_dir / 'child.pid').read_text()), worker_pid)
+                self.assertFalse(scope_stops.exists())
                 row = store.message_save('home', 'owner', 'after restart')
                 await self.until(lambda: store.db.execute('SELECT delivered FROM messages WHERE id=?',
                     (row['id'],)).fetchone()[0] == 'received')
@@ -500,6 +546,15 @@ sys.stdin.read()
                 result = store.db.execute('SELECT kind FROM messages WHERE source_worker=?',
                                           (worker_id,)).fetchone()
                 self.assertEqual(result['kind'], 'worker_result')
+                if host.host_os.linux():
+                    probe, launch_a, launch_b, restart_probe = scope_commands.read_text().splitlines()
+                    self.assertEqual(probe, '--user --scope true')
+                    self.assertEqual(restart_probe, probe)
+                    units = sorted(launch.split()[4].rsplit('-', 1)[0] for launch in (launch_a, launch_b))
+                    self.assertEqual(units[1], '--unit=torii-w%d-j%d' % (worker_id, task['id']))
+                    self.assertTrue(units[0].startswith('--unit=torii-host-'), units)
+                    scope = json.loads((worker_dir / 'spec.json').read_text())['scope']
+                    self.assertEqual(set(scope_stops.read_text().splitlines()), {'--user stop -- ' + scope + '.scope'})
             finally:
                 second_run.cancel()
                 await asyncio.gather(second_run, return_exceptions=True)
@@ -507,7 +562,7 @@ sys.stdin.read()
             if not first_run.done():
                 first_run.cancel()
                 await asyncio.gather(first_run, return_exceptions=True)
-            store.close()
+            await self.close_store(store)
 
     async def test_restart_adopts_running_worker_without_rerunning_finished_sibling(self):
         store = Store(self.state)
@@ -542,7 +597,7 @@ sys.stdin.read()
             first_run.cancel()
             await asyncio.gather(first_run, return_exceptions=True)
             self.assertTrue(alive(pids[worker_b]))
-            store.close()
+            await self.close_store(store)
             store = Store(self.state)
             runner = ProviderRunner(self.state, binaries={'claude': str(self.binary)})
             resumed = Service(store, FakeTelegram(), runner, self.root)
@@ -575,7 +630,7 @@ sys.stdin.read()
                 if run is not None:
                     run.cancel()
                     await asyncio.gather(run, return_exceptions=True)
-            store.close()
+            await self.close_store(store)
 
     async def test_finished_worker_resume_refuses_live_orphan_for_both_providers(self):
         from coordinator import control_api
@@ -592,7 +647,7 @@ while not (root/('release-'+str(os.getpid()))).exists():
 ''')
         binary.chmod(0o700)
         store = Store(self.state)
-        self.addCleanup(store.close)
+        self.addAsyncCleanup(self.close_store, store)
         self.add_named_account(store)
         with store.db:
             store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
@@ -693,7 +748,7 @@ while not (root/('release-'+str(os.getpid()))).exists():
                 store.put('coordinator_host_seq', 0)
                 store.db.execute("UPDATE messages SET delivered='received',receipt='written' WHERE id=?",
                                  (row['id'],))
-            store.close()
+            await self.close_store(store)
             store = Store(self.state)
             resumed = Service(store, FakeTelegram(),
                               ProviderRunner(self.state, binaries={'claude': str(self.binary)}), self.root)
@@ -710,7 +765,7 @@ while not (root/('release-'+str(os.getpid()))).exists():
             if not first_run.done():
                 first_run.cancel()
                 await asyncio.gather(first_run, return_exceptions=True)
-            store.close()
+            await self.close_store(store)
 
     async def test_service_shutdown_settles_native_handoff_before_detaching(self):
         store = Store(self.state)
@@ -764,7 +819,7 @@ while not (root/('release-'+str(os.getpid()))).exists():
             if not run.done():
                 run.cancel()
             await asyncio.gather(run, return_exceptions=True)
-            store.close()
+            await self.close_store(store)
 
     async def test_host_killed_without_exit_record_is_reaped_and_fails_as_host_died(self):
         runner = self.runner({'claude': str(self.binary)})
@@ -833,6 +888,18 @@ while not (root/('release-'+str(os.getpid()))).exists():
             _stop_group(dead_child, signal.SIGKILL)
             await self.until(lambda: HostClient(dead).state == 'dead' and not alive(host_pid) and not alive(dead_child))
             self.assertFalse((dead / 'exit.json').exists())
+            if host_os.linux():
+                spec_path = dead / 'spec.json'
+                spec = json.loads(spec_path.read_text())
+                scope = 'torii-w%d-j%d-0a1b2c3d' % (ids[1], spec['usage']['task'])
+                spec_path.write_text(json.dumps({**spec, 'scope': scope}))
+                counters = {'cpu_usec': 900, 'user_usec': 600, 'system_usec': 300, 'memory_peak_bytes': 4096}
+                journal = scope_usage.journal_for(dead)
+                old = {'scope': scope, 'final': False, **counters}
+                scope_usage.append(journal, {**old, 'cpu_usec': 500})
+                scope_usage.append(journal, old)
+                journal.rename(journal.with_suffix('.jsonl.1'))
+                scope_usage.append(journal, {**old, 'scope': scope + '-other', 'cpu_usec': 5000})
             service2 = Service(store, FakeTelegram(), runner, self.root)
             await service2.workers_once()
             await self.until(lambda: store.db.execute('SELECT status FROM workers WHERE id=?',
@@ -844,6 +911,12 @@ while not (root/('release-'+str(os.getpid()))).exists():
             dead_row = store.db.execute('SELECT status,session,result FROM workers WHERE id=?', (ids[1],)).fetchone()
             self.assertIn(dead_row['status'], ('queued', 'running'), dead_row['result'])
             self.assertEqual(dead_row['session'], dead_session)
+            if host_os.linux():
+                await self.until(lambda: any(record.get('final') == 'killed' for record in read_jsonl(journal)))
+                [marker] = [record for record in read_jsonl(journal) if record['final'] == 'killed']
+                self.assertGreater(marker.pop('ts'), 0)
+                self.assertEqual(marker, {**spec['usage'], **counters, 'scope': scope, 'final': 'killed',
+                                          'provider': 'claude'})
             third = self.state / 'hosts' / ('worker-' + str(ids[2]))
             self.assertEqual(HostClient(third).state, 'running',
                 json.dumps({'events': (third / 'events.jsonl').read_text(),
@@ -872,7 +945,7 @@ while not (root/('release-'+str(os.getpid()))).exists():
                 for task in service2.worker_tasks.values():
                     task.cancel()
                 await asyncio.gather(*service2.worker_tasks.values(), return_exceptions=True)
-            store.close()
+            await self.close_store(store)
 
 
 class HostShutdownTests(HostTestsSupport, unittest.IsolatedAsyncioTestCase):
@@ -906,7 +979,7 @@ signal.pause()
             if session is not None:
                 session.process.detach()
                 parent_state._active_clients.discard((str((self.state / 'hosts').resolve()), session.key))
-            store.close()
+            await self.close_store(store)
 
     async def test_service_shutdown_bounds_backpressured_handoff(self):
         store, service, run = self.start_service(backpressured=True)

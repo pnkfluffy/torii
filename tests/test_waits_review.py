@@ -11,6 +11,7 @@ from coordinator.telegram import Telegram
 from coordinator.waits import owner_header
 from coordinator.formatting import markdown_to_html
 from tests.test_service import ServiceTestsSupport, TOPIC, owner_update
+from tests.test_waits import BUTTONS, owner_answer
 
 
 class WaitReviewSupport(ServiceTestsSupport):
@@ -119,7 +120,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
     async def test_b2_shared_owner_wait_moves_ask_to_remaining_chat(self):
         other = self.other_topic()
         first, second = self.job(), self.job('Other job', other)
-        wait = self.wait(first, key='owner:shared-account', ask='Choose the account')
+        wait = self.wait(first, key='owner:shared-account', ask='Choose the account', buttons=BUTTONS)
         self.wait(second, key='owner:shared-account', ask='Choose the account')
         await self.deliver_all()
         original_ask = self.outbox(wait['ask_outbox'])
@@ -140,6 +141,19 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                           self.store.task_get(second['id'])['iteration']), ('open', 1))
         self.assertEqual([row['topic'] for row in self.callbacks()], [other])
 
+    async def test_b2_shared_silent_owner_wait_moves_without_posting_an_ask(self):
+        other = self.other_topic()
+        first, second = self.job(), self.job('Other job', other)
+        wait = self.wait(first, key='owner:shared-account', ask='Choose the account')
+        self.wait(second, key='owner:shared-account', ask='Choose the account')
+        await self.close_topic(TOPIC)
+        moved = self.store.wait_get(wait['id'])
+        self.assertEqual((moved['state'], moved['topic'], moved['ask_outbox']), ('armed', other, None))
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='wait-ask'").fetchone()[0], 0)
+        answer = owner_answer(self.store, moved, 'Use account two')
+        self.ok('pending.fire', wait=wait['id'], message=answer['id'])
+        self.assertEqual(self.store.task_get(second['id'])['status'], 'open')
+
     async def test_b2_shared_job_wait_survives_creating_chat_close(self):
         other = self.other_topic()
         deploy = self.job('Deploy', self.other_topic(10, 'Deploys'))
@@ -151,7 +165,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         await self.close_topic(TOPIC)
         self.assertEqual((self.store.wait_get(wait['id'])['state'],
                           self.store.wait_get(wait['id'])['topic']), ('armed', other))
-        self.ok('tasks.update', task=deploy['id'], status='done', summary='Closed in test.')
+        self.ok('tasks.update', task=deploy['id'], status='done', delivered='Closed in test.', decisions='none', open='none')
         self.assertEqual((self.store.task_get(second['id'])['status'],
                           self.store.task_get(second['id'])['iteration']), ('open', 0))
         self.assertEqual([row['topic'] for row in self.callbacks()], [other])
@@ -165,15 +179,15 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         await self.service.waits_once()
         await self.service.waits_once()
         self.assertEqual((self.store.task_get(task['id'])['status'],
-                          self.store.task_get(task['id'])['iteration']), ('open', 1))
+                          self.store.task_get(task['id'])['iteration']), ('open', 0))
         self.assertEqual([row['topic'] for row in self.callbacks()], [other])
-        self.assertEqual(self.store.task_iterations(task['id'])[-1]['origin'], self.callbacks()[0]['id'])
+        self.assertIn('is ready for a next step', self.callbacks()[0]['text'])
 
     async def test_b3_done_and_dropped_retire_blocking_waits_keep_watches(self):
         for status in ('done', 'dropped'):
             with self.subTest(status=status):
                 task = self.job('Round ending ' + status)
-                self.ok('tasks.update', task=task['id'], status='done', summary='Closed in test.')
+                self.ok('tasks.update', task=task['id'], status='done', delivered='Closed in test.', decisions='none', open='none')
                 watch = self.wait(task, kind='time', ask='Watch the delivered result',
                                   at='2030-01-02T00:00:00Z', watch=True)
                 origin = self.store.message_save(TOPIC, 'owner', 'Continue the job')
@@ -183,7 +197,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                     self.store.db.execute("UPDATE workers SET status='done' WHERE id=?", (spawned.data['worker'],))
                 owner = self.wait(task, ask='Approve this round?')
                 timer = self.wait(task, kind='time', ask='Retry this round', at='2030-01-03T00:00:00Z')
-                self.ok('tasks.update', task=task['id'], status=status, **({'summary': 'Closed in test.'} if status in ('done', 'dropped') else {}), **({'note': 'No longer needed'} if status == 'dropped' else {}))
+                self.ok('tasks.update', task=task['id'], status=status, **({'delivered': 'Closed in test.', 'decisions': [], 'open': []} if status in ('done', 'dropped') else {}), **({'note': 'No longer needed'} if status == 'dropped' else {}))
                 self.assertEqual(self.store.task_get(task['id'])['status'], status)
                 self.assertEqual([self.store.wait_get(item['id'])['state'] for item in (owner, timer, watch)],
                                  ['cancelled', 'cancelled', 'armed'])
@@ -199,7 +213,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         owner = self.wait(task, ask='Approve the plan?')
         timer = self.wait(task, kind='time', ask='Check tomorrow', at='1970-01-01T00:33:20Z')
         self.wait(task, kind='job', ask='After the dependency', job=dependency['id'])
-        self.ok('tasks.update', task=dependency['id'], status='done', summary='Closed in test.')
+        self.ok('tasks.update', task=dependency['id'], status='done', delivered='Closed in test.', decisions='none', open='none')
         self.assertEqual([self.store.wait_get(item['id'])['state'] for item in (owner, timer)],
                          ['cancelled', 'cancelled'])
         self.assertEqual(self.store.task_get(task['id'])['status'], 'open')
@@ -214,8 +228,8 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.store.wait_get(old_timer['id'])['state'],
                           self.store.wait_get(current['id'])['state']), ('cancelled', 'armed'))
         self.assertEqual((self.store.task_get(task['id'])['status'],
-                          self.store.task_get(task['id'])['iteration']), ('waiting', 2))
-        self.assertEqual(len(self.store.task_iterations(task['id'])), 3)
+                          self.store.task_get(task['id'])['iteration']), ('waiting', 1))
+        self.assertEqual(len(self.store.task_iterations(task['id'])), 2)
 
     async def test_b3_ending_shared_round_detaches_only_finished_job(self):
         other = self.other_topic()
@@ -224,7 +238,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                 first, second = self.job('Finishing ' + status), self.job('Still waiting ' + status, other)
                 wait = self.wait(first, key='owner:shared-' + status)
                 self.wait(second, key='owner:shared-' + status)
-                self.ok('tasks.update', task=first['id'], status=status, **({'summary': 'Closed in test.'} if status in ('done', 'dropped') else {}), **({'note': 'No longer needed'} if status == 'dropped' else {}))
+                self.ok('tasks.update', task=first['id'], status=status, **({'delivered': 'Closed in test.', 'decisions': [], 'open': []} if status in ('done', 'dropped') else {}), **({'note': 'No longer needed'} if status == 'dropped' else {}))
                 remaining = self.store.wait_get(wait['id'])
                 self.assertEqual((remaining['state'], [link['task'] for link in remaining['jobs']]),
                                  ('armed', [second['id']]))
@@ -254,7 +268,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item['ask'] for item in self.store.waits_list()],
                          ['After the deploy', 'After the deploy', 'Continue once deploy is live'])
         await self.close_topic(TOPIC)
-        self.ok('tasks.update', task=dependency['id'], status='done', summary='Closed in test.')
+        self.ok('tasks.update', task=dependency['id'], status='done', delivered='Closed in test.', decisions='none', open='none')
         self.assertEqual(self.store.task_get(second['id'])['status'], 'open')
         self.assertEqual([row['topic'] for row in self.callbacks()], [other])
         self.assertIn('After the deploy', self.callbacks()[0]['text'])
@@ -391,51 +405,10 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.db.execute('PRAGMA foreign_key_check').fetchall(), [])
         self.assertEqual(self.store.db.execute('SELECT id FROM updates WHERE id=995').fetchone()[0], 995)
 
-    async def test_n3_hook_spawn_errors_record_problem_without_crashing_intake(self):
-        for offset, trigger in enumerate(('reply', 'button', 'secret', 'job', 'manual')):
-            with self.subTest(trigger=trigger):
-                task = self.job('Hook ' + trigger)
-                params = {'then_provider': 'codex', 'then_prompt': 'Continue the check'}
-                dependency = self.job('Dependency') if trigger == 'job' else None
-                if trigger == 'button':
-                    params['buttons'] = [[{'text': 'A', 'callback_data': 'A'}]]
-                if trigger == 'secret':
-                    params['key'] = 'secret:SAMPLE_TOKEN'
-                if dependency:
-                    params['job'] = dependency['id']
-                wait = self.wait(task, kind='job' if dependency else 'owner', **params)
-                await self.deliver_all()
-                ask = self.outbox(wait['ask_outbox']) if wait['ask_outbox'] else None
-                with patch('coordinator.control_api.op_workers_spawn',
-                           side_effect=RuntimeError('Fixture worker start failed')):
-                    if trigger == 'reply':
-                        self.assertEqual(self.store.accept(owner_update(1100 + offset, 'Use A',
-                                                                       reply=ask['telegram_message'])), 'queued')
-                    elif trigger == 'button':
-                        self.assertEqual(self.store.accept(self.callback(wait, ask['telegram_message'],
-                                                                        update_id=1100 + offset)), 'wait_choice_received')
-                    elif trigger == 'secret':
-                        with self.store.transaction():
-                            envelope = self.store.db.execute('''INSERT INTO envelopes
-                                (name,reason,consumer,topic,state,created,expires,updated)
-                                VALUES ('SAMPLE_TOKEN','Test card','test',?,'filled',1,2,1)''', (TOPIC,)).lastrowid
-                            self.store.message_secret_filled(TOPIC, envelope, 'The sample card is filled.')
-                    elif trigger == 'job':
-                        self.ok('tasks.update', task=dependency['id'], status='done', summary='Closed in test.')
-                    else:
-                        answer = self.store.message_save(TOPIC, 'owner', 'Use A')
-                        self.ok('pending.fire', wait=wait['id'], message=answer['id'])
-                self.assertEqual((self.store.wait_get(wait['id'])['state'],
-                                  self.store.task_get(task['id'])['status']), ('fired', 'open'))
-                problems = [dict(row) for row in self.store.db.execute(
-                    'SELECT * FROM problems WHERE task=?', (task['id'],))]
-                self.assertEqual(len(problems), 1)
-                self.assertEqual((problems[0]['area'], problems[0]['code'], problems[0]['topic']),
-                                 ('waits', 'worker-start-failed', TOPIC))
-                self.assertIn('RuntimeError', problems[0]['detail'])
-                self.assertIn('Decide the next step.', self.callbacks()[-1]['text'])
-
     async def test_n3_reply_and_button_hook_errors_preserve_intake_and_allow_retry(self):
+        def trigger_failed(*args, **kwargs):
+            raise RuntimeError('Fixture trigger failed\napi_key=synthetic-wait-secret')
+
         for offset, trigger, code, refused in (
                 (0, 'reply', 'reply-trigger-failed', 'queued'),
                 (1, 'button', 'button-trigger-failed', 'stale_callback')):
@@ -448,7 +421,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                 update = (owner_update(update_id, 'Use A', reply=ask) if trigger == 'reply' else
                           self.callback(wait, ask, update_id=update_id))
                 before = len(self.callbacks())
-                with patch.object(self.store, 'wait_fire', side_effect=RuntimeError('Fixture trigger failed')):
+                with patch.object(self.store, 'wait_fire', side_effect=trigger_failed):
                     self.assertEqual(self.store.accept(update), refused)
                 self.assertEqual(self.store.db.execute('SELECT id FROM updates WHERE id=?',
                                                      (update_id,)).fetchone()[0], update_id)
@@ -456,7 +429,10 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                                   self.store.task_get(task['id'])['status']), ('armed', 'waiting'))
                 self.assertEqual(len(self.callbacks()), before)
                 problem = self.store.db.execute('SELECT area,code,detail FROM problems WHERE code=?', (code,)).fetchone()
-                self.assertEqual(tuple(problem), ('waits', code, 'RuntimeError'))
+                self.assertEqual((problem['area'], problem['code']), ('waits', code))
+                self.assertRegex(problem['detail'], r'^RuntimeError: Fixture trigger failed api_key=\[token\]'
+                                 r' at test_waits_review\.py:\d+ trigger_failed\b')
+                self.assertNotIn('synthetic-wait-secret', problem['detail'])
                 retry_id = 1310 + offset
                 retry = (owner_update(retry_id, 'Use A', reply=ask) if trigger == 'reply' else
                          self.callback(wait, ask, update_id=retry_id))
@@ -465,26 +441,9 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                                   self.store.task_get(task['id'])['status']), ('fired', 'open'))
                 self.assertEqual(len(self.store.task_iterations(task['id'])), 2)
 
-    async def test_n4_declared_worker_error_does_not_block_other_due_waits(self):
-        first, second = self.job('First'), self.job('Second')
-        declared = self.wait(first, kind='time', ask='Run the planned check', at='1970-01-01T00:33:20Z',
-                             then_provider='codex', then_prompt='Check')
-        plain = self.wait(second, kind='time', ask='Plain reminder', at='1970-01-01T00:33:21Z')
-        with patch('coordinator.control_api.op_workers_spawn', side_effect=OSError(28, 'No space left on device')):
-            await self.service.waits_once()
-        self.assertEqual([self.store.wait_get(item['id'])['state'] for item in (declared, plain)], ['fired', 'fired'])
-        self.assertEqual([self.store.task_get(task['id'])['status'] for task in (first, second)], ['open', 'open'])
-        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM workers').fetchone()[0], 0)
-        self.assertEqual(len(self.callbacks(TOPIC)), 2)
-        problem = dict(self.store.db.execute('SELECT * FROM problems').fetchone())
-        self.assertEqual((problem['area'], problem['code'], problem['task']),
-                         ('waits', 'worker-start-failed', first['id']))
-        self.assertIn('OSError', problem['detail'])
-
     async def test_n4_failed_due_wait_does_not_block_other_waits(self):
         first, second = self.job('First'), self.job('Second')
-        bad = self.wait(first, kind='time', ask='Run the planned check', at='1970-01-01T00:33:20Z',
-                        then_provider='codex', then_prompt='Check')
+        bad = self.wait(first, kind='time', ask='Run the planned check', at='1970-01-01T00:33:20Z')
         good = self.wait(second, kind='time', ask='Plain reminder', at='1970-01-01T00:33:21Z')
         original = self.store.wait_fire
 
@@ -525,7 +484,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(remaining['state'], 'armed')
         self.assertEqual([link['task'] for link in remaining['jobs']], [second['id']])
         self.assertEqual(self.callbacks(other), [])
-        answer = self.store.message_save(other, 'owner', 'Use the other account')
+        answer = owner_answer(self.store, wait, 'Use the other account')
         self.ok('pending.fire', wait=wait['id'], message=answer['id'])
         self.assertEqual((self.store.task_get(second['id'])['status'],
                           self.store.task_iterations(second['id'])[-1]['origin']), ('open', answer['id']))
@@ -537,10 +496,10 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.ok('pending.cancel', wait=wait['id'], reason='Not needed')
         await self.service.waits_once()
         self.assertEqual((self.store.task_get(task['id'])['status'],
-                          self.store.task_get(task['id'])['iteration']), ('open', 1))
-        self.assertEqual(len(self.store.task_iterations(task['id'])), 2)
+                          self.store.task_get(task['id'])['iteration']), ('open', 0))
+        self.assertEqual(len(self.store.task_iterations(task['id'])), 1)
         self.assertEqual(len(self.callbacks(TOPIC)), 1)
-        self.assertEqual(self.store.task_iterations(task['id'])[-1]['origin'], self.callbacks()[0]['id'])
+        self.assertIn('is ready for a next step', self.callbacks()[0]['text'])
         self.assertEqual((self.store.wait_get(wait['id'])['state'], self.store.wait_get(wait['id'])['reason']),
                          ('cancelled', 'Not needed'))
 
@@ -548,7 +507,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         for status in ('done', 'dropped'):
             with self.subTest(status=status):
                 task = self.job('Closed ' + status)
-                self.ok('tasks.update', task=task['id'], status=status, **({'summary': 'Closed in test.'} if status in ('done', 'dropped') else {}), **({'note': 'No longer needed'} if status == 'dropped' else {}))
+                self.ok('tasks.update', task=task['id'], status=status, **({'delivered': 'Closed in test.', 'decisions': [], 'open': []} if status in ('done', 'dropped') else {}), **({'note': 'No longer needed'} if status == 'dropped' else {}))
                 previous = self.store.task_iterations(task['id'])[-1]
                 result = self.call('tasks.wait', task=task['id'], kind='time', ask='Try later',
                                    at='1970-01-01T00:33:20Z')
@@ -564,7 +523,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
 
     async def test_n8_slash_reply_keeps_wait_armed(self):
         task = self.job()
-        wait = self.wait(task)
+        wait = self.wait(task, buttons=BUTTONS)
         await self.deliver_all()
         ask = self.outbox(wait['ask_outbox'])['telegram_message']
         self.assertEqual(self.store.accept(owner_update(970, '/waiting', reply=ask)), 'control')
@@ -615,18 +574,11 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.wait_get(wait['id'])['outcome'], 'choice:Hold')
         self.assertEqual(len(self.store.task_iterations(task['id'])), 2)
 
-    async def test_n10_owner_list_uses_names_and_plain_held_copy_text(self):
+    async def test_n10_owner_list_uses_names(self):
         self.wait(self.job())
-        held = self.job('Review the saved result')
-        with self.store.db:
-            self.store.db.execute("UPDATE tasks SET copy='held',copy_reason='Save verification failed' WHERE id=?",
-                                  (held['id'],))
         listed = self.ok('pending.list', owner=True)
         self.assertIn('Torii · Build: Pick A or B', listed.text)
-        self.assertIn('Review the saved result', listed.text)
-        self.assertIn('Save verification failed', listed.text)
         self.assertNotRegex(listed.text, r'\bW\d+\b')
-        self.assertNotIn('copy held', listed.text)
 
     async def test_n11_chat_close_snapshot_and_round_include_waiting_jobs(self):
         other = self.other_topic()

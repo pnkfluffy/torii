@@ -1,6 +1,7 @@
 """Offline OpenCode parent lifecycle, readiness, and recovery contracts."""
 
 import asyncio
+from dataclasses import replace
 import fnmatch
 import json
 import os
@@ -12,10 +13,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from coordinator import mcp, opencode_parent, opencode_runtime, parent, parent_state
+from coordinator import mcp, opencode_parent, opencode_runtime, parent, parent_replies, parent_state
 from coordinator.opencode_parent import OpenCodeParentSession
 from coordinator.policy import chat_policy
-from coordinator.providers import ProviderRunner
+from coordinator.providers import ProviderRunner, RunResult
 from coordinator.service import Service
 from coordinator.session import message_uuid
 from coordinator.store import Store
@@ -99,6 +100,17 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
 
     def persisted(self, row):
         return dict(self.store.db.execute('SELECT * FROM messages WHERE id=?', (row['id'],)).fetchone())
+
+    async def test_idle_host_becomes_movable_when_worker_records_credit_hold(self):
+        self.scenario()
+        session = await self.start()
+        self.assertTrue(session.idle())
+        self.assertFalse(session.movable())
+
+        opencode_runtime.OpenCodeBroker(self.store).record_result(
+            'one', RunResult(None, quota_limited=True, failure_code='out_of_credit'))
+
+        self.assertTrue(session.movable())
 
     async def test_reattach_delivers_changed_rules_with_next_message(self):
         from unittest.mock import AsyncMock
@@ -199,7 +211,7 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         for call in calls:
             server = call['message']['params']['mcpServers'][0]
             self.assertEqual((server['name'], server['command']), ('torii', sys.executable))
-            self.assertEqual(server['args'], ['-m', 'coordinator', '--state-dir', str(self.store.directory), 'mcp', '--topic=chat'])
+            self.assertEqual(server['args'], [str(Path(__file__).resolve().parents[1] / 'scripts' / 'torii-cli.py'), '--state-dir', str(self.store.directory), 'mcp', '--topic=chat'])
             env = {item['name']: item['value'] for item in server['env']}
             self.assertEqual(env['PYTHONPATH'], str(Path(__file__).resolve().parents[1]))
             marker = Path(env['TORII_MCP_READY'])
@@ -312,8 +324,8 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.db.execute("SELECT count(*) FROM problems WHERE area='coordinator' AND code='mcp-unavailable'").fetchone()[0], 1)
 
     async def test_parent_start_uses_own_pin_during_setting_switch(self):
-        paths = {v: install_versioned_opencode(self.root / 'versions', v) for v in ('1.19.0', '1.19.3')}
-        for pin, selected in (('1.19.0', '1.19.3'), ('1.19.3', '1.19.0')):
+        paths = {v: install_versioned_opencode(self.root / 'versions', v) for v in ('1.19.3', '1.19.6')}
+        for pin, selected in (('1.19.3', '1.19.6'), ('1.19.6', '1.19.3')):
             with self.subTest(pin=pin), patch('coordinator.opencode_accounts.PINNED_VERSION', pin):
                 self.binary = paths[pin]
                 self.store.put('opencode_binary', str(paths[selected]))
@@ -328,8 +340,8 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
                 await session.stop()
 
     async def test_setting_switch_keeps_resolved_parent_fingerprint(self):
-        old = install_versioned_opencode(self.root / 'versions', '1.19.0')
-        new = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        old = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        new = install_versioned_opencode(self.root / 'versions', '1.19.6')
         self.store.put('opencode_binary', str(old))
         session = await self.start()
         await session.detach()
@@ -343,20 +355,20 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(attached.protocol.failure)
 
     async def test_pin_change_reattaches_busy_parent_then_loads_same_session(self):
-        old = install_versioned_opencode(self.root / 'versions', '1.19.0')
-        new = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        old = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        new = install_versioned_opencode(self.root / 'versions', '1.19.6')
         self.binary = old
         self.store.put('opencode_binary', str(old))
         release = self.root / 'release'
-        self.scenario(version='1.19.0', release=str(release))
-        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.0'):
+        self.scenario(version='1.19.3', release=str(release))
+        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.3'):
             session = await self.start()
             row = self.row('finish this turn')
             await self.send(session, row)
             await until(lambda: len(self.calls('session/prompt')) == 1)
             await session.detach()
             self.parents.remove(session)
-        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.3'):
+        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.6'):
             attached = await self.start()
             self.assertEqual(attached.host_id, session.host_id)
             self.assertTrue(attached.outdated)
@@ -376,14 +388,14 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(loaded.protocol.failure)
 
     async def test_pin_change_retires_idle_parent_and_loads_same_session(self):
-        old = install_versioned_opencode(self.root / 'versions', '1.19.0')
-        new = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        old = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        new = install_versioned_opencode(self.root / 'versions', '1.19.6')
         self.store.put('opencode_binary', str(old))
-        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.0'):
+        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.3'):
             session = await self.start()
             await session.detach()
             self.parents.remove(session)
-        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.3'):
+        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.6'):
             attached = await self.start()
             self.assertEqual(attached.host_id, session.host_id)
             await attached.wait_closed()
@@ -604,6 +616,47 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(self.persisted(row)['turn_started'])
                 await session.stop()
 
+    async def test_classified_reply_failure_sends_a_plain_notice_instead_of_the_reply(self):
+        self.scenario()
+        session = await self.start()
+        session.protocol.adapter = replace(session.protocol.adapter,
+                                           classify_reply=lambda text, result: 'context_overflow')
+        row = self.row()
+        await self.send(session, row)
+        await until(session.idle)
+        replies = [item['text'] for item in self.store.db.execute(
+            "SELECT text FROM outbox WHERE topic='chat' AND kind='parent-reply'")]
+        self.assertEqual(replies, [parent_replies.notice('opencode', 'context_overflow')])
+        self.assertEqual(self.store.messages_pending(), [])
+        failed = self.store.db.execute("SELECT detail FROM problems WHERE code='parent-turn-failed'").fetchone()
+        self.assertEqual(failed[0], 'provider=opencode code=context_overflow')
+
+    async def test_answer_cut_at_the_output_limit_sends_a_notice_instead_of_the_reply(self):
+        for usage in ({'inputTokens': 9, 'outputTokens': ACCOUNT['output']},
+                      {'inputTokens': 9, 'outputTokens': 96, 'thoughtTokens': ACCOUNT['output'] - 96}):
+            with self.subTest(usage=usage):
+                self.store.db.execute('DELETE FROM outbox')
+                self.scenario(finish='length', chunks=['a truncated ans'], usage=usage)
+                session = await self.start()
+                row = self.row()
+                await self.send(session, row)
+                await until(session.idle)
+                replies = [item['text'] for item in self.store.db.execute(
+                    "SELECT text FROM outbox WHERE topic='chat' AND kind='parent-reply'")]
+                self.assertEqual(replies, [parent_replies.notice('opencode', 'max_tokens')])
+                self.assertEqual(self.store.messages_pending(), [])
+                await session.stop()
+
+    async def test_answer_below_the_output_limit_is_sent(self):
+        self.scenario(finish='stop', chunks=['complete answer'],
+                      usage={'inputTokens': 9, 'outputTokens': ACCOUNT['output']})
+        session = await self.start()
+        await self.send(session, self.row())
+        await until(session.idle)
+        replies = [item['text'] for item in self.store.db.execute(
+            "SELECT text FROM outbox WHERE topic='chat' AND kind='parent-reply'")]
+        self.assertEqual(replies, ['complete answer'])
+
     async def test_receipts_filter_session_role_and_part_type(self):
         session = await self.start()
         wanted = [self.row(str(index)) for index in range(5)]
@@ -767,10 +820,8 @@ class OpenCodeRestartReceiptTests(unittest.IsolatedAsyncioTestCase):
         expected = [owner['id']] + urgent + [row['id'] for row in workers if row['id'] not in urgent]
         try:
             if through_service:
-                for pending in (11, 0):
-                    self.assertTrue(await self.service.feed_once())
-                    await asyncio.gather(*set(self.service.feed_tasks.values()))
-                    self.assertEqual(len(self.chat.store.messages_pending()), pending)
+                self.assertFalse(await self.service.feed_once())
+                self.assertEqual(len(self.chat.store.messages_pending()), 31)
             else:
                 by_id = {row['id']: row for row in workers + [owner]}
                 for message_ids in (expected[:20], expected[20:]):
@@ -783,11 +834,17 @@ class OpenCodeRestartReceiptTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(receipt, 'received')
                     self.chat.store.messages_delivered(message_ids, 'written')
             self.assertEqual(len(self.chat.calls('session/prompt')), 1)
-            self.assertEqual(self.chat.store.message_batch_rows(owner['id']), set(expected[:20]))
-            self.assertEqual(self.chat.store.message_batch_rows(expected[20]), set(expected[20:]))
         finally:
             release.touch()
         await until(session.idle)
+        if through_service:
+            for pending in (11, 0):
+                self.assertTrue(await self.service.feed_once())
+                await asyncio.gather(*set(self.service.feed_tasks.values()))
+                self.assertEqual(len(self.chat.store.messages_pending()), pending)
+                await until(session.idle)
+        self.assertEqual(self.chat.store.message_batch_rows(owner['id']), set(expected[:20]))
+        self.assertEqual(self.chat.store.message_batch_rows(expected[20]), set(expected[20:]))
         calls = [row['message'] for row in self.chat.calls('session/prompt')]
         self.assertEqual(len(calls), 3)
         prompts = [row['params']['prompt'][0]['text'] for row in calls[1:]]
@@ -842,14 +899,16 @@ class OpenCodeRestartReceiptTests(unittest.IsolatedAsyncioTestCase):
         urgent = [workers[number]['id'] for number in (4, 12)]
         expected = [owner['id']] + urgent + [row['id'] for row in workers if row['id'] not in urgent]
         try:
-            self.assertTrue(await self.service.feed_once())
-            await asyncio.gather(*set(self.service.feed_tasks.values()))
+            self.assertFalse(await self.service.feed_once())
             self.assertEqual(len(self.chat.calls('session/prompt')), 1)
-            self.assertEqual(len(self.chat.store.messages_pending()), 11)
-            self.assertEqual(self.chat.store.message_batch_rows(owner['id']), set(expected[:20]))
+            self.assertEqual(len(self.chat.store.messages_pending()), 31)
         finally:
             release.touch()
+        await until(session.idle)
+        self.assertTrue(await self.service.feed_once())
+        await asyncio.gather(*set(self.service.feed_tasks.values()))
         await until(lambda: session.idle() and len(self.chat.calls('session/prompt')) == 2)
+        self.assertEqual(self.chat.store.message_batch_rows(owner['id']), set(expected[:20]))
         first = self.chat.calls('session/prompt')[1]['message']
         first_text = first['params']['prompt'][0]['text']
         self.assertEqual([int(row) for row in re.findall(r'\bmessage=(\d+) kind=', first_text)], expected[:20])
@@ -862,7 +921,7 @@ class OpenCodeRestartReceiptTests(unittest.IsolatedAsyncioTestCase):
             pass
         self.assertTrue(any(row['reply_to'] == owner['id'] + 100 for row in self.service.telegram.sent))
         state = self.chat.persisted(owner)
-        self.assertEqual((state['reaction_desired'], state['turn_started'], state['turn_eyes']), ('👌', None, 0))
+        self.assertEqual((state['reaction_desired'], state['turn_started'], state['turn_eyes']), (None, None, 0))
         self.assertEqual(len(self.chat.store.messages_pending()), 11)
         self.assertTrue(await self.service.feed_once())
         await asyncio.gather(*set(self.service.feed_tasks.values()))

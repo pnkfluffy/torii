@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from coordinator import opencode_accounts, opencode_recovery, opencode_runtime
+from coordinator import opencode_accounts, opencode_recovery, opencode_runtime, parent_replies
 from coordinator.service import Service
 from tests.support import until
 from tests import test_opencode_parent as fixtures
@@ -56,6 +56,46 @@ class OpenCodeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         current = self.recovery()
         current['retry_at'] = 0
         self.store.put(self.key + '_opencode_recovery', current)
+
+    def notices(self):
+        return [item['text'] for item in self.store.db.execute(
+            "SELECT text FROM outbox WHERE topic='chat' AND kind='parent-reply'")]
+
+    async def assert_settled(self, row, code):
+        self.assertFalse(self.recovery())
+        self.assertEqual(self.notices(), [parent_replies.notice('opencode', code)])
+        self.assertNotEqual(self.chat.persisted(row)['delivered'], 'pending')
+        self.assertEqual(self.store.messages_pending(), [])
+        prompts = len(self.chat.calls('session/prompt'))
+        self.chat.scenario(unique_sessions=True, chunks=['next answer'])
+        resumed = await self.start()
+        self.assertIsNotNone(resumed)
+        await self.service.feed_once()
+        resent = [call for call in self.chat.calls('session/prompt')[prompts:]
+                  if 'message=%d kind=owner' % row['id'] in json.dumps(call['message'])]
+        self.assertEqual(resent, [])
+        later = self.chat.row('A later request')
+        await self.chat.send(resumed, later)
+        await until(resumed.idle)
+        self.assertEqual(self.notices()[-1], 'next answer')
+
+    async def test_failed_restart_notice_replays_its_uncertain_owner_row(self):
+        first = await self.start()
+        await first.stop()
+        owner = self.chat.row('Uncertain request covered by the restart notice')
+        self.store.message_sending(owner['id'])
+        self.store.messages_uncertain()
+
+        self.chat.scenario(context_overflow=True)
+        resumed = await self.start()
+        notice_id = self.service.restart_messages['chat']
+        await self.service.feed_once()
+        await resumed.wait_closed()
+
+        self.assertEqual(opencode_runtime.parent_receipts(self.chat.data, resumed.session_id, [notice_id]), {notice_id})
+        self.assertEqual(self.recovery()['code'], 'context_overflow')
+        self.assertEqual(self.recovery()['rows'], [owner['id']])
+        self.assertEqual(self.chat.persisted(owner)['delivered'], 'pending')
 
     async def test_real_overflow_uses_one_bounded_catchup_then_original_rows(self):
         session, owner = await self.failed_turn(context_overflow=True)
@@ -111,14 +151,14 @@ class OpenCodeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.chat.scenario(unique_sessions=True)
         self.assertIsNotNone(await self.start())
 
-    async def test_repeated_failures_back_off_persist_and_do_not_add_notices(self):
+    async def test_transient_failures_back_off_then_settle_with_one_notice_on_the_third(self):
         session, row = await self.failed_turn(crash=True)
         self.assertGreater(self.recovery().get('retry_at', 0), time.time() + 20)
         self.assertIsNone(await self.start())
         before = self.store.db.execute('SELECT count(*) FROM messages').fetchone()[0]
         self.service = Service(self.store, FakeTelegram(), self.chat.runner, self.chat.cwd)
         self.assertIsNone(await self.start())
-        for attempt in range(2, 5):
+        for attempt in (2, 3):
             self.expire()
             resumed = await self.start()
             self.assertIsNotNone(resumed)
@@ -126,16 +166,43 @@ class OpenCodeRecoveryTests(unittest.IsolatedAsyncioTestCase):
             notice = next(item for item in self.store.messages_pending() if item['kind'] == 'callback')
             await self.chat.send(resumed, notice)
             await resumed.wait_closed()
-            self.assertEqual(self.recovery()['attempts'], attempt)
-            self.assertGreater(self.recovery()['retry_at'] - time.time(), min(300, 30 * 2 ** (attempt - 1)) - 2)
             self.assertEqual(self.store.db.execute('SELECT count(*) FROM messages').fetchone()[0], before)
-        wake = self.chat.row('Owner wakes backoff', 'forwarded')
-        self.chat.scenario(unique_sessions=True)
-        resumed = await self.start()
-        self.assertIsNotNone(resumed)
-        await self.chat.send(resumed, wake)
-        await until(resumed.idle)
-        self.assertFalse(self.recovery())
+            if attempt == 2:
+                self.assertEqual(self.recovery()['attempts'], 2)
+                self.assertGreater(self.recovery()['retry_at'] - time.time(), 58)
+                self.assertEqual(self.notices(), [])
+        self.assertEqual(len(self.chat.calls('session/prompt')), 3)
+        await self.assert_settled(row, 'disconnected')
+
+    async def test_refusal_settles_at_once_with_one_notice(self):
+        session, row = await self.failed_turn(stop_reason='refusal')
+        self.assertEqual(session._failure, 'refusal')
+        await self.assert_settled(row, 'refusal')
+
+    async def test_max_tokens_stop_settles_at_once_with_one_notice(self):
+        session, row = await self.failed_turn(stop_reason='max_tokens')
+        self.assertEqual(session._failure, 'max_tokens')
+        await self.assert_settled(row, 'max_tokens')
+
+    async def test_plain_400_overflow_message_starts_the_fresh_catchup(self):
+        message = 'prompt is too long: 210000 tokens > 200000 maximum'
+        session, row = await self.failed_turn(http_error=400, error_message=message, saved_error={
+            'name': 'APIError', 'data': {'statusCode': 400, 'message': message}})
+        self.assertEqual(session._failure, 'context_overflow')
+        self.assertEqual(self.recovery()['phase'], 'fresh')
+        self.assertEqual(self.notices(), [])
+
+    async def test_subscription_401_settles_as_auth_failed_without_an_account_block(self):
+        self.chat.scenario(unique_sessions=True, http_error=401, saved_error={'name': 'APIError', 'data': {
+            'statusCode': 401, 'message': 'Invalid API key provided'}})
+        session = await self.start()
+        row = self.chat.row('Unanswered request')
+        with patch('coordinator.opencode_subscription.is_subscription', return_value=True):
+            await self.chat.send(session, row)
+            await session.wait_closed()
+        self.assertEqual(session._failure, 'auth_failed')
+        self.assertEqual(self.store.get('opencode_account_blocks') or {}, {})
+        await self.assert_settled(row, 'auth_failed')
 
     async def test_legacy_notice_pile_recovers_only_unanswered_originals(self):
         old = self.chat.row('Already answered')
@@ -219,14 +286,20 @@ class OpenCodeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         for status, reason in ((402, 'out_of_credit'), (429, 'rate_limited'), (401, 'auth'), (403, 'auth')):
             with self.subTest(status=status):
                 self.store.put('opencode_account_blocks', {})
+                self.store.db.execute('DELETE FROM outbox')
                 self.chat.row('A new owner request')
                 session, row = await self.failed_turn(context_overflow=True, no_records=True, provider_error={
                     'name': 'ContextOverflowError', 'status': status, 'code': 'synthetic_refusal',
                     'message': 'synthetic refusal'})
-                self.assertEqual(session._failure, reason)
-                self.assertEqual(self.recovery()['phase'], 'retry')
+                self.assertEqual(session._failure, 'auth_failed' if reason == 'auth' else reason)
                 self.assertEqual(self.store.get('opencode_account_blocks')['one']['reason'], reason)
-                self.assertEqual(self.chat.persisted(row)['delivered'], 'pending')
+                if reason == 'auth':
+                    self.assertFalse(self.recovery())
+                    self.assertEqual(self.notices(), [parent_replies.notice('opencode', 'auth_failed')])
+                    self.assertNotEqual(self.chat.persisted(row)['delivered'], 'pending')
+                else:
+                    self.assertEqual(self.recovery()['phase'], 'retry')
+                    self.assertEqual(self.chat.persisted(row)['delivered'], 'pending')
                 self.assertIsNone(await self.start())
                 self.assertEqual(self.store.get(self.key + '_session'), session.session_id)
 
@@ -852,8 +925,7 @@ class RecoveryRestartTests(unittest.IsolatedAsyncioTestCase):
         rows = [self.chat.row('Unfinished %d' % i) for i in range(40)]
         from coordinator import opencode_runtime
         with patch.object(opencode_runtime, 'parent_receipts', return_value={r['id'] for r in rows}):
-            opencode_recovery.failed(self.store, self.key, session.session_id, 'disconnected', 'fake',
-                                     [row['id'] for row in rows])
+            opencode_recovery.failed(session, 'disconnected', 'fake', [row['id'] for row in rows])
         notice = self.store.db.execute('SELECT text FROM messages WHERE id=?',
                                       (self.recovery()['notice'],)).fetchone()[0]
         for row in rows:
@@ -920,6 +992,33 @@ class RecoveryRestartTests(unittest.IsolatedAsyncioTestCase):
         detail = self.store.db.execute("SELECT detail FROM problems WHERE code='start-failed' ORDER BY id DESC").fetchone()[0]
         self.assertIn('RuntimeError: synthetic attach failure', detail)
         self.assertNotIn('UnboundLocalError', detail)
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_parent_and_worker_share_one_vocabulary(self):
+        for error, fallback, code in (
+                ({'status': 401}, 'provider_error', 'auth_failed'),
+                ({'status': 403}, 'provider_error', 'auth_failed'),
+                ({'status': 402}, 'provider_error', 'out_of_credit'),
+                ({'status': 429, 'message': 'too many tokens per minute'}, 'provider_error', 'rate_limited'),
+                ({'code': 'weekly_included_input_token_limit_exceeded', 'status': 429}, 'provider_error', 'usage_limited'),
+                ({'name': 'ContextOverflowError'}, 'provider_error', 'context_overflow'),
+                ({'status': 400, 'message': 'prompt is too long: 210000 tokens > 200000 maximum'}, 'provider_error',
+                 'context_overflow'),
+                ({'status': 400, 'message': "This model's maximum context length is 128000 tokens"}, 'provider_error',
+                 'context_overflow'),
+                ({'status': 400, 'message': 'Input exceeds the context window'}, 'provider_error', 'context_overflow'),
+                ({'status': 400, 'message': 'too many tokens in the request'}, 'provider_error', 'context_overflow'),
+                ({'message': 'Rate limit: too many tokens per minute'}, 'provider_error', 'provider_error'),
+                ({'status': 529}, 'provider_error', 'overloaded'),
+                ({'status': 500, 'message': 'Overloaded'}, 'provider_error', 'overloaded'),
+                ({'status': 404, 'message': 'The model example-model does not exist'}, 'provider_error',
+                 'model_unavailable'),
+                ({'status': 400, 'message': 'invalid request'}, 'provider_error', 'provider_error'),
+                ({}, 'max_tokens', 'max_tokens'),
+                ({}, 'refusal', 'refusal')):
+            with self.subTest(error=error):
+                self.assertEqual(opencode_recovery.classify(error, fallback), code)
 
 
 class RecoveryBoundsTests(unittest.TestCase):

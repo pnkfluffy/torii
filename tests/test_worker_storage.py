@@ -249,8 +249,7 @@ class WorkerStorageTests(StorageSupport, unittest.IsolatedAsyncioTestCase):
             schedule()
             passed.set()
 
-        with self.temp_scope(), patch('coordinator.workspaces.cleanup_closed_copies', AsyncMock(return_value=False)), \
-                patch.object(service.workers.storage, 'schedule', side_effect=scheduled), \
+        with self.temp_scope(), patch.object(service.workers.storage, 'schedule', side_effect=scheduled), \
                 patch.object(worker_storage, '_temp_index', wraps=worker_storage._temp_index) as scan:
             loop = asyncio.create_task(service.worktree_cleanup_loop())
             try:

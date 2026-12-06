@@ -36,7 +36,7 @@ def read():
     return json.loads(sys.stdin.readline())
 sid = %r
 args = sys.argv[1:]
-if len(args) >= 2 and args[0] == '-c' and args[1].startswith('hooks.state.'):
+while len(args) >= 2 and args[0] == '-c' and args[1].startswith(('features.hooks=', 'hooks.')):
     args = args[2:]
 assert args == ['-c', 'model_reasoning_effort=medium', 'app-server', '--listen', 'stdio://']
 request = read()
@@ -93,20 +93,20 @@ class CodexModelTests(unittest.IsolatedAsyncioTestCase):
                 return entry[key]
         raise AssertionError('the fake provider recorded no command line')
 
-    async def test_worker_launches_when_hook_install_or_trust_fails(self):
-        for target in ('install', 'codex_trust_override'):
-            with self.subTest(target=target):
-                store = Store(self.root / ('state-' + target))
-                runner = ProviderRunner(store.directory, binaries={'codex': str(self.binary)})
-                runner.opencode_store = store
-                with patch.object(runner, '_environment', return_value={'HOME': str(self.root), 'CODEX_HOME': str(self.root / 'account'), 'PATH': '/usr/bin:/bin'}):
-                    with patch('coordinator.worker_storage.prepare_temp', new=AsyncMock(return_value=str(self.root))):
-                        with patch('coordinator.worker_hooks.' + target, side_effect=ValueError('invalid')):
-                            for _ in range(2):
-                                result = await runner.run('codex', 'task', self.root, self.sid, fresh=False, worker_id=1)
-                                self.assertTrue(result.success, result.error)
-                self.assertEqual(store.db.execute("SELECT count(*) FROM problems WHERE code='secret-hook-failed'").fetchone()[0], 1)
-                store.close()
+    async def test_worker_does_not_start_when_the_guard_check_fails(self):
+        store = Store(self.root / 'state-guard')
+        runner = ProviderRunner(store.directory, binaries={'codex': str(self.binary)})
+        runner.opencode_store = store
+        with patch.object(runner, '_environment', return_value={'HOME': str(self.root), 'CODEX_HOME': str(self.root / 'account'), 'PATH': '/usr/bin:/bin'}):
+            with patch('coordinator.worker_storage.prepare_temp', new=AsyncMock(return_value=str(self.root))):
+                with patch('coordinator.worker_hooks.codex_guard_flags', side_effect=ValueError('invalid')):
+                    for _ in range(2):
+                        result = await runner.run('codex', 'task', self.root, self.sid, fresh=False, worker_id=1)
+                        self.assertFalse(result.success)
+                        self.assertIn('guard', result.error)
+                        self.assertIsNone(result.log_path)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM problems WHERE code='secret-hook-failed'").fetchone()[0], 1)
+        store.close()
 
     async def test_a_set_codex_model_becomes_the_model_flag(self):
         argv = await self.argv('codex', codex_model=lambda: 'gpt-6-luna')
@@ -166,7 +166,8 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             store = Store(root / 'state')
             binary = root / 'codex'
             binary.write_text((_APP_SERVER % str(uuid.uuid4())).replace(
-                "'app-server',", "'-c', 'skills.include_instructions=false', 'app-server',"))
+                "'app-server',", "'-c', 'skills.include_instructions=false', "
+                "'-c', 'plugins.pstack@pstack-claude.enabled=false', 'app-server',"))
             binary.chmod(0o700)
             with store.db:
                 store.db.execute('''INSERT INTO topics(id,chat,thread,name,cwd,enabled)

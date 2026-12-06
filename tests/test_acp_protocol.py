@@ -1239,7 +1239,7 @@ class AcpProtocolTests(unittest.IsolatedAsyncioTestCase):
             agent.reply(index + 3, {'stopReason': 'end_turn'})
             self.assertEqual(await settle(agent.output.get()),
                              {'type': 'turn.completed', 'messages': [mid], 'usage': {'observed': True},
-                              'text': 'answer ' + str(index), 'turn_id': index + 3})
+                              'text': 'answer ' + str(index), 'turn_id': index + 3, 'used_tools': False})
             self.assertFalse(protocol.terminal)
             self.assertIsNone(protocol.outcome)
         self.assertEqual(len(agent.writes), 5)
@@ -1448,7 +1448,7 @@ class AcpProtocolTests(unittest.IsolatedAsyncioTestCase):
             agent.reply(agent.writes[-1]['id'], result)
             self.assertEqual(await settle(agent.output.get()),
                              {'type': 'turn.completed', 'messages': [mid], 'usage': result.get('usage'),
-                              'text': '', 'turn_id': agent.writes[-1]['id']})
+                              'text': '', 'turn_id': agent.writes[-1]['id'], 'used_tools': False})
         self.assertEqual(protocol.spend, {'input_tokens': 5})
         self.assertEqual(updates, [{'sessionUpdate': 'usage_update', 'cost': 1}, None, None])
         await protocol.cancel()

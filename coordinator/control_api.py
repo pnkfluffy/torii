@@ -23,11 +23,13 @@ import shutil
 import sqlite3
 import tempfile
 import time
+from typing import Optional
 
-from .telegram import MAX_PHOTO_BYTES, MIB, document_limit, photo_path
+from .telegram import MIB, document_limit
 from .attachment_paths import attachment_paths
 from .adapters import CAPS
-from .extension import available, local_ops, optional
+from .extension import active, available, local_ops, optional
+from .host_os import service_running
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +61,6 @@ class Context:
     caller: object = None
 
 
-def wait_context():
-    return Context(source='wait')
-
-
 @dataclass
 class Result:
     ok: bool
@@ -70,10 +68,18 @@ class Result:
     data: object = None
     state: str = 'done'
     op: str = ''
+    upload: Optional[tuple] = None
 
 
 class Refused(Exception):
     """A handler refuses with owner-facing text. No mutation happened."""
+
+
+def spawn_guard(store, task):
+    """Refuse a worker spawn while cleanup judges or moves a folder of the job."""
+    from .workspaces import job_lock
+    with job_lock(store.directory, task, Refused('This job is being cleaned up. Retry the worker spawn shortly.')):
+        pass
 
 
 OPS = (
@@ -87,9 +93,9 @@ OPS = (
        'Show or replace the ordered chat tags. Use tags=dev_agent,project_torii to set or tags= to clear. Local CLI only.',
        handler='policy.op_chat_tags', cli_only=True),
     Op('keep.save', WRITE, {'path': 'image', 'reason': 'text', 'to': 'image?', 'large': 'bool?', 'task': 'int?'},
-       'Save one file for a reason. Supply task as the global job id unless the chat has one open job.', handler='records.op_keep_save'),
-    Op('keep.destination', WRITE, {'to': 'image?'}, 'Show or set the owner\'s destination for this chat.', handler='records.op_keep_destination'),
-    Op('keep.drop', WRITE, {'id': 'text'}, 'Drop a queued keep entry.', handler='records.op_keep_drop'),
+       'Save one file for a reason. Supply task as the global job id unless the chat has one open job.', handler='records_keep.op_keep_save'),
+    Op('keep.destination', WRITE, {'to': 'image?'}, 'Show or set the owner\'s destination for this chat.', handler='records_keep.op_keep_destination'),
+    Op('keep.drop', WRITE, {'id': 'text'}, 'Drop a queued keep entry.', handler='records_keep.op_keep_drop'),
     Op('trash.move', WRITE, {'path': 'text'},
        'Move an absolute path to Trash.',
        handler='trash_move.op_move'),
@@ -101,58 +107,54 @@ OPS = (
        "the chat's name, so the owner sees a 🤖 note. Torii workers, lanes and scripts omit --from: delivery is "
        "silent. Programs outside Torii put --from with their own name right after call. Local CLI only.",
        handler='control_api.op_events_post'),
-    Op('code_requests.setup', WRITE, {'config': 'text'},
-       'Validate and store one code-request configuration JSON document. Local CLI only.',
-       handler='code_requests.op_setup', cli_only=True),
-    Op('code_requests.show', READ, {},
-       'Show code-request configuration and key file presence. Local CLI only.',
-       handler='code_requests.op_show', cli_only=True),
-    Op('code_requests.approve', WRITE, {'task': 'int', 'message': 'int'},
-       'Record the owner message approving a waiting code request. Local CLI only.',
-       handler='code_requests.op_approve', cli_only=True),
     Op('telegram.send', WRITE, {'topic': 'topic', 'text': 'text', 'reply_to': 'int?', 'task': 'int?',
                                 'buttons': 'buttons?', 'image': 'image?', 'as_document': 'bool?'},
        'Report with task=global job ID or chat job number; global ID wins on collision. reply_to overrides task and takes the message=N number from a message tag in the same channel. '
        'as_document=true sends image as a file with its original bytes and name.',
        handler='control_api.op_telegram_send'),
-    Op('tasks.create', WRITE, {'title': 'str', 'message': 'int?', 'topic': 'topic?', 'cross_topic': 'bool?',
+    Op('tasks.create', WRITE, {'title': 'str', 'message': 'int?', 'item': 'int?', 'topic': 'topic?', 'cross_topic': 'bool?',
                                'notes': 'text?', 'secrets': 'secret_names?', 'finish': 'finish?', 'parent': 'int?', 'blocked_by': 'int?'},
-       'Create a job from message=N. A different chat needs cross_topic=true. secrets lists NAME or ENV_NAME=VAULT_NAME. finish chooses merged, live, answered or delivered. parent is the global job ID.',
+       'Create a job from message=N, or promote open item=N to a job of its own job. A different chat needs cross_topic=true. secrets lists NAME or ENV_NAME=VAULT_NAME. finish chooses merged, live, answered or delivered. parent is the global job ID.',
        handler='control_api.op_tasks_create'),
     Op('tasks.update', WRITE, {'task': 'int', 'title': 'str?', 'status': 'status?',
                                'notes': 'text?', 'note': 'text?', 'secrets': 'secret_names?', 'stage': 'stage?', 'pr': 'str?', 'finish': 'finish?',
-                               'summary': 'text?'},
-       'Update a job. An empty secrets value clears the declared names. note appends one line to notes. '
-       'stage stamps ready, reviewed, ci, merged or live. finish can change while the job is open. '
-       'A close needs summary (4,000 characters): outcome, decisions with why, open items.', handler='control_api.op_tasks_update'),
+                               'delivered': 'text?', 'decisions': 'decisions?', 'open': 'open_items?'},
+       'Update a job. Empty secrets clears names. note appends one line to notes. stage stamps progress. '
+       'finish can change while open. Close as done with delivered (outcome and proof, 4,000 chars), '
+       'decisions ({decision, why}) and open (remaining items). Use [] if empty. '
+       'To drop, send note.', handler='control_api.op_tasks_update'),
     Op('tasks.note', WRITE, {'task': 'int', 'text': 'text'},
        'Add one silent note to a job journal: a fact, a PR, a proof path. No message goes out. '
        'At most 2,000 characters; put longer text in results/ and note the path.', handler='control_api.op_tasks_note'),
     Op('tasks.link', WRITE, {'task': 'int', 'kind': 'str', 'to': 'int', 'remove': 'bool?'},
        'Link jobs or remove a link.', handler='control_api.op_tasks_link'),
-    Op('followup.propose', WRITE, {'parent': 'int', 'title': 'str', 'why': 'text', 'blocked_by': 'int?'},
-       'Propose a follow-up for a job. It cannot start a worker until promoted.', handler='records.op_propose'),
-    Op('followup.ready', READ, {'topic': 'topic?', 'project': 'str?'},
-       'List proposed items and open jobs without an open blocker or live worker across chats.', handler='records.op_ready'),
+    Op('open.list', READ, {'topic': 'topic?'},
+       "List the open items of this chat's closed jobs: item, job, age and text. Promote one with tasks.create item=N, "
+       'or dismiss it with open.dismiss.', handler='records_journal.op_open_list'),
+    Op('open.dismiss', WRITE, {'item': 'int', 'why': 'text'},
+       'Dismiss one open item with the reason.', handler='records_journal.op_open_dismiss'),
     Op('tasks.get', READ, {'task': 'int', 'topic': 'topic?', 'full': 'bool?'},
        'Read one job and its rounds. Preview recent complete note lines and up to 30 journal entries. '
        'Each preview has an 8 KiB limit and they share 14 KiB. Use full=true for all notes and the last 30 entries in full. '
        'Labels use N.k after round 0. A channel filter refuses jobs from another channel.',
        handler='control_api.op_tasks_get'),
+    Op('decisions.search', READ, {'query': 'str?', 'topic': 'topic?', 'project': 'str?'},
+       'Search the decisions recorded at job closes, newest first, 30 lines: decision, why, job and date. '
+       'All chats unless topic is given. query matches each word in the decision, the reason or the job title.', handler='records_journal.op_decisions_search'),
     Op('tasks.list', READ, {'topic': 'topic?', 'status': 'job_status?'},
        'List jobs with their rounds. Labels use N.k after round 0. A channel filter returns only jobs from that channel.', handler='control_api.op_tasks_list'),
     Op('tasks.wait', WRITE, {'task': 'int?', 'topic': 'topic?', 'kind': 'wait_kind', 'ask': 'text',
                             'job': 'int?', 'on': 'str?', 'at': 'str?', 'key': 'str?', 'buttons': 'buttons?',
                             'pr': 'str?', 'until': 'str?', 'commit': 'str?', 'signal': 'str?', 'next': 'wait_next?',
-                            'watch': 'bool?', 'then_provider': 'worker_provider?', 'then_prompt': 'brief?',
-                            'then_model': 'model?', 'then_effort': 'effort?', 'then_work': 'work?'},
-       'Wait on an owner answer, time, job, PR, Torii commit or signal. Use a PR URL and until=checks or merged, a full commit, or a signal name. at needs a timezone. Omit task and give topic for a chat wait. A key joins jobs. watch keeps a closed job closed.',
+                            'watch': 'bool?'},
+       'Arm a wait; its trigger wakes you. kind=owner is silent, so ask the owner in your reply; with buttons, Torii posts ask with them. PR: URL, until=checks|merged. Torii: full commit. at: with timezone. Chat wait: topic, no task. key joins jobs; watch: done jobs. Workers: own job, no owner wait.',
        handler='waits.op_tasks_wait'),
     Op('pending.list', READ, {'topic': 'topic?', 'owner': 'bool?'},
        'List armed waits. owner=true shows owner decisions and held copies. Omit topic to show every chat.',
        handler='waits.op_pending_list'),
     Op('pending.fire', WRITE, {'wait': 'int', 'message': 'int', 'choice': 'str?'},
-       'Resolve a wait using an owner message or firing callback and open its next round.', handler='waits.op_pending_fire'),
+       'Resolve a wait using an owner message or firing callback and open its next round. An owner wait needs an owner '
+       'message from its chat sent after its ask card, or after the wait if it has no buttons. choice must be one of the wait buttons. Not for workers.', handler='waits.op_pending_fire'),
     Op('pending.cancel', WRITE, {'wait': 'int', 'reason': 'text'},
        'Cancel an armed wait with a reason.', handler='waits.op_pending_cancel'),
     Op('pending.signal', WRITE, {'name': 'str'},
@@ -181,28 +183,16 @@ OPS = (
     Op('service.restart', WRITE, {'reason': 'text'}, 'Request service restart after outbox delivery.',
        transport=SERVICE),
     Op('cleanup.cow_worktrees', WRITE, {'enabled': 'bool'},
-       'Clone new job trees from a base checkout on the copy-on-write volume mounted at <state>/cow-worktrees. '
+       'Clone new job trees from a base checkout on the copy-on-write root at <state>/cow-worktrees. '
        'Linux only. Off by default. Local CLI only.', handler='controls.op_cleanup_cow_worktrees', cli_only=True),
-    Op('cleanup.idle_trim', WRITE, {'enabled': 'bool', 'hours': 'int?'},
-       'Trim idle jobs after hours (default 24). Off by default. Local CLI only.', handler='controls.op_cleanup_idle_trim', cli_only=True),
     Op('records.sync', WRITE, {'enabled': 'bool', 'remote': 'text?', 'install': 'str?'},
        'Push the local records Git history to branch install/<install> of a private remote with a provider '
        '(GitHub). install is required with remote and fixed after the first push. Push needs gitleaks. '
        'Local commits are always on. Push is off by default. Local CLI only.',
        handler='controls.op_records_sync', cli_only=True),
-    Op('cleanup.close_rules', WRITE, {'discard_names': 'text?', 'keep': 'text?', 'rebuildable': 'text?', 'requeue': 'bool?'},
-       'Set close-save rules and keep task IDs. Lists default empty. rebuildable is a JSON list of '
-       '{project, paths, manifest, prefix, ref, command}: ignored files whose bytes match the sha256 in the manifest at ref '
-       'are not saved, because command fetches them again. Local CLI only.',
-       handler='controls.op_cleanup_close_rules', cli_only=True),
-    Op('cleanup.retry', WRITE, {'task': 'int'}, 'Queue one closed job save unless kept. Local CLI only.',
-       handler='controls.op_cleanup_retry', cli_only=True),
     Op('cleanup.sessions', WRITE, {'enabled': 'bool'},
         'Move finished native sessions older than 14 days to the Trash daily. Off by default. Local CLI only.',
         handler='controls.op_cleanup_sessions', cli_only=True),
-    Op('cleanup.stray_report', WRITE, {'enabled': 'bool?', 'config': 'text?', 'run': 'bool?'},
-       'Configure nightly unowned storage reports or request a scan. Report only. Off by default.',
-       handler='stray_report.op_report'),
     Op('service.updates', WRITE, {'enabled': 'bool'}, 'Enable Telegram updates. Off by default.',
        handler='controls.op_service_updates'),
     Op('service.update_freeze', WRITE, {'enabled': 'bool', 'url': 'str?', 'repo': 'str?', 'secret': 'str?'},
@@ -212,6 +202,8 @@ OPS = (
        handler='controls.op_settings_show'),
     Op('health.show', READ, {}, 'Show running workers, host pressure, and cached subscription availability.',
        handler='health.op_health_show'),
+    Op('health.pstack', READ, {}, 'Check the pinned pstack version for every registered Claude and Codex account.',
+       handler='health.op_pstack', cli_only=True),
     Op('settings.get', READ, {}, 'Read owner settings.', handler='controls.op_settings_get'),
     Op('topics.list', READ, {}, 'List linked channels.', handler='controls.op_topics_list'),
     Op('topic.show', READ, {'topic': 'topic?'}, 'Show one channel.', handler='controls.op_topic_show'),
@@ -251,11 +243,8 @@ OPS = (
     Op('delegation.opencode', WRITE, {'enabled': 'bool'}, 'Set OpenCode delegation. Off by default.',
        handler='controls.op_delegation_opencode'),
     Op('delegation.antigravity', WRITE, {'enabled': 'bool'},
-       'Set Antigravity workers. Off by default. Workers run like Claude and Codex workers; antigravity.sandbox adds a write boundary.',
+       'Set Antigravity workers. Off by default.',
        handler='antigravity_accounts.op_delegation'),
-    Op('antigravity.sandbox', WRITE, {'enabled': 'bool'},
-       'Run new Antigravity workers inside a Linux bubblewrap write boundary. Off by default. Local CLI only.',
-       handler='antigravity_runtime.op_sandbox', cli_only=True),
     Op('routing.show', READ, {}, 'Show the route list of each work kind.', handler='routing.op_show'),
     Op('routing.set', WRITE, {'kind': 'str', 'order': 'text?'},
        'Set the route list of one kind, or kind=all for every text kind, as comma-separated provider/model@effort '
@@ -334,6 +323,9 @@ OPS = (
        'Select by soonest weekly reset; eligible running chats stay put. models=fable or models=other clears one group only.', handler='controls.op_accounts_claude_auto'),
     Op('accounts.codex_auto', WRITE, {'enabled': 'bool'}, 'Turn automatic Codex account switching on or off.',
        handler='controls.op_accounts_codex_auto'),
+    Op('accounts.reset_prime', WRITE, {'enabled': 'bool'}, 'Turn reset priming on or off: one short throwaway '
+       'message starts the weekly clock of an idle Claude or ChatGPT account right after its window resets.',
+       handler='controls.op_accounts_reset_prime'),
     Op('secret.ask', WRITE, {'topic': 'topic', 'name': 'secret_name', 'reason': 'str', 'consumer': 'str',
                              'task': 'int?', 'confirm': 'bool?'},
        'Post an Envelope card that asks the owner for a credential by name. Declare a matching stored name with '
@@ -367,9 +359,6 @@ OPS += (
 )
 
 OPS += local_ops()
-
-if not available('code_requests'):
-    OPS = tuple(op for op in OPS if not op.id.startswith('code_requests.'))
 
 if not available('update_freeze'):
     OPS = tuple(op for op in OPS if op.id != 'service.update_freeze')
@@ -409,7 +398,40 @@ def route_kinds_text():
 WORKER_PROVIDERS = ('claude', 'codex', 'opencode') + (('antigravity',) if available('antigravity_runtime') else ())
 
 TYPES = ('str', 'text', 'brief', 'int', 'number', 'bool', 'path', 'image', 'topic', 'alias', 'model', 'provider', 'parent_provider', 'account_provider', 'worker_provider', 'route_kind', 'effort', 'work', 'project', 'status', 'stage',
-         'buttons', 'secret_name', 'secret_names', 'close_folder', 'finish', 'job_status', 'wait_kind', 'wait_next', 'model_group', 'tag_list')
+         'buttons', 'secret_name', 'secret_names', 'close_folder', 'finish', 'job_status', 'wait_kind', 'wait_next', 'model_group', 'tag_list',
+         'decisions', 'open_items')
+
+
+ITEM_LIMIT = 20
+ITEM_TEXT_LIMIT = 1000
+CLOSE_FORM = ('tasks.update task=N status=done delivered=\'what was delivered, with the PR, commit or proof paths\' '
+              'decisions=\'[{"decision": "...", "why": "..."}]\' open=\'["..."]\'. Use decisions=none and open=none '
+              'when there are none. Each list has at most 20 items; each text is one line of at most 1,000 characters. '
+              'Put longer text in results/ and name the path.')
+
+
+def close_list(kind, value):
+    """A decision list ({decision, why} items) or an open-item list (texts), from JSON, a list, or none."""
+    form = ('a list of {"decision": ..., "why": ...} items, [] or none' if kind == 'decisions'
+            else 'a list of one-line texts, [] or none')
+    if isinstance(value, str):
+        if value.strip().casefold() in ('none', ''):
+            return [], None
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None, form
+    if not isinstance(value, list) or len(value) > ITEM_LIMIT:
+        return None, form + ' (at most %d items)' % ITEM_LIMIT
+    def line(text):
+        return isinstance(text, str) and text.strip() and '\n' not in text.strip() and len(text.strip()) <= ITEM_TEXT_LIMIT
+    if kind == 'open_items':
+        return ([text.strip() for text in value], None) if all(map(line, value)) else (
+            None, form + '; each text one line of at most %d characters' % ITEM_TEXT_LIMIT)
+    if not all(isinstance(item, dict) and set(item) == {'decision', 'why'} and line(item['decision']) and line(item['why'])
+               for item in value):
+        return None, form + '; each item needs both decision and why, one line of at most %d characters each' % ITEM_TEXT_LIMIT
+    return [{'decision': item['decision'].strip(), 'why': item['why'].strip()} for item in value], None
 
 
 def find(op_id):
@@ -442,6 +464,8 @@ def _coerce(store, kind, value):
                 1 <= len(button['callback_data'].encode('utf-8')) <= 64 for button in row) for row in buttons)):
             return None, 'a button list'
         return buttons, None
+    if kind in ('decisions', 'open_items'):
+        return close_list(kind, value)
     if kind == 'secret_names':
         from .envelopes import parse_declarations
         try:
@@ -522,7 +546,7 @@ def _coerce(store, kind, value):
     if kind == 'status':
         return (value, None) if value in ('open', 'done', 'dropped') else (None, 'open, done, or dropped')
     if kind == 'job_status':
-        statuses = ('open', 'interrupted', 'waiting', 'done', 'dropped', 'proposed', 'expired')
+        statuses = ('open', 'interrupted', 'waiting', 'done', 'dropped')
         return (value, None) if value in statuses else (None, ', '.join(statuses))
     if kind == 'wait_kind':
         return (value, None) if value in WAIT_KINDS else (None, ', '.join(WAIT_KINDS))
@@ -552,19 +576,18 @@ def validate(store, op, params, ctx):
         return None, 'Send parameters as name and value pairs.'
     clean = {}
     for name, value in params.items():
+        if op.id == 'tasks.update' and name == 'summary':
+            return None, 'A close takes delivered=, decisions= and open= in place of summary=: ' + CLOSE_FORM
         if name not in op.params:
             return None, '%s does not take a parameter named %s.' % (op.id, name)
         if value is None:
-            continue
-        if op.id == 'cleanup.close_rules' and name in ('discard_names', 'keep', 'rebuildable') and value == '':
-            clean[name] = value
             continue
         kind = op.params[name].rstrip('?')
         coerced, problem = _coerce(store, kind, value)
         if problem:
             return None, 'Send %s for %s.' % (problem, name)
         clean[name] = coerced
-    if (op.id not in ('model.parent', 'policy.chat', 'pending.list', 'loadout.swap', 'loadout.show') and not (op.id == 'tasks.wait' and 'task' in clean)
+    if (op.id not in ('model.parent', 'policy.chat', 'pending.list', 'loadout.swap', 'loadout.show', 'decisions.search') and not (op.id == 'tasks.wait' and 'task' in clean)
             and 'topic' in op.params and 'topic' not in clean and ctx.topic):
         resolved = resolve_topic(store, ctx.topic)
         if resolved:
@@ -584,8 +607,8 @@ def validate(store, op, params, ctx):
             return None, 'The OpenCode model comes from the account that opencode.use selects: %s.' % account.get('model')
     if op.id in ('model.parent', 'topic.create') and clean.get('provider') == 'antigravity' and 'model' in clean:
         from .extension import optional
-        model_refusal = optional('antigravity_accounts').model_refusal
-        refusal = model_refusal(store, clean['model'])
+        accounts = optional('antigravity_accounts')
+        refusal = accounts and accounts.model_refusal(store, clean['model'])
         if refusal:
             return None, refusal
     if op.id in ('model.parent', 'topic.create') and clean.get('provider') in ('claude', 'codex') and 'model' in clean:
@@ -659,7 +682,7 @@ def _call(store, op, params, topic, source, message, from_name, source_worker=No
         except Refused as refusal:
             result = Result(False, str(refusal), state='refused')
         return _record(ctx, op_id, result)
-    if clean.get('topic') and op_id not in ('topic.rename', 'loadout.swap', 'loadout.show'):
+    if clean.get('topic') and op_id not in ('topic.rename', 'loadout.swap', 'loadout.show') and (op_id != 'policy.chat' or source != 'mcp'):
         ctx = Context(ctx.source, clean['topic'], ctx.message, ctx.from_name, ctx.source_worker, ctx.caller)
     try:
         outcome = _handler(found)(store, ctx, **clean)
@@ -795,7 +818,7 @@ def resolve_image(store, image):
             raise Refused('Image must be under a linked project folder, job worktree, or service state directory.')
         size = path.stat().st_size
         documents = document_limit(store)
-        if size > (documents if not photo_path(path, size) else MAX_PHOTO_BYTES):
+        if size > documents:
             raise Refused('Image is too large. Photos may be 10 MB and documents %d MB at most.' % (documents // MIB))
     except FileNotFoundError:
         raise Refused('Image file does not exist.') from None
@@ -858,6 +881,7 @@ def op_telegram_send(store, ctx, topic, text, reply_to=None, buttons=None, image
         raise Refused('as_document needs image.')
     source = resolve_image(store, image) if image else None
     target = None
+    upload = None
     root = store.directory / 'outbox-attachments'
     try:
         if source:
@@ -876,10 +900,14 @@ def op_telegram_send(store, ctx, topic, text, reply_to=None, buttons=None, image
                                           sender=ctx.caller if ctx else None)
             if target:
                 store.db.track_outbox_file(target, root)
+                if active().telegram_upload_timeout() is not None:
+                    receipt = store.db.execute('SELECT id FROM outbox WHERE id<=? AND image=? ORDER BY id DESC LIMIT 1',
+                                               (row_id, image)).fetchone()['id']
+                    store.db.execute("INSERT INTO outbox_uploads(outbox,error) VALUES (?, '')", (receipt,))
+                    upload = (receipt, target.stat().st_size)
             if job_id is not None:
-                from .records import system_entry
+                from .records_journal import system_entry
                 system_entry(store, store.task_get(job_id), 'report', text, outbox=row_id)
-                store.record_mark_stale(job_id)
     except BaseException as error:
         if target:
             from .outbox_files import remove
@@ -888,14 +916,45 @@ def op_telegram_send(store, ctx, topic, text, reply_to=None, buttons=None, image
             raise Refused('Image file does not exist.') from None
         raise
     return Result(True, 'Telegram message queued.' + (' Sent without a quote.' if quote_requested and not quoted else ''),
-                  {'outbox': row_id, 'quoted': quoted})
+                  {'outbox': row_id, 'quoted': quoted}, upload=upload)
 
 
-def op_tasks_create(store, ctx, title, message=None, topic=None, cross_topic=False, notes=None, secrets=None,
+def settle_telegram_upload(store, result):
+    """Wait after commit so the running service can deliver the staged attachment."""
+    if result.upload is None:
+        return result
+    row_id, size = result.upload
+    deadline = time.monotonic() + 120 + size // MIB
+    while True:
+        row = store.db.execute('SELECT o.delivered,o.retired,u.error FROM outbox o LEFT JOIN outbox_uploads u '
+                               'ON u.outbox=o.id WHERE o.id=?', (row_id,)).fetchone()
+        if row is None or row['retired']:
+            return replace(result, ok=False, state='refused',
+                           text=(row and row['error']) or 'Telegram upload was retired before delivery.')
+        if row['delivered']:
+            return replace(result, text=result.text.replace('Telegram message queued.', 'Telegram attachment sent.', 1))
+        if time.monotonic() >= deadline or not service_running(store.directory):
+            with store.db:
+                pending = store.db.execute("UPDATE outbox_uploads SET error='pending' WHERE outbox=? AND EXISTS "
+                                           '(SELECT 1 FROM outbox WHERE id=outbox_uploads.outbox AND retired=0 AND delivered=0)',
+                                           (row_id,)).rowcount
+            if pending:
+                return replace(result, state='queued', text=result.text + ' Attachment delivery is pending.')
+            continue
+        time.sleep(0.2)
+
+
+def op_tasks_create(store, ctx, title, message=None, item=None, topic=None, cross_topic=False, notes=None, secrets=None,
                     finish=None, parent=None, blocked_by=None):
     if ctx.source_worker is not None:
         raise Refused('Workers do not close jobs. Report the result; the coordinator verifies and closes.')
-    if message is not None:
+    from .records_journal import open_count, open_item
+    promoted = open_item(store, ctx, item) if item is not None else None
+    if promoted:
+        if message is not None or parent not in (None, promoted['task']) or topic not in (None, promoted['topic']):
+            raise Refused('item= sets the chat and the parent; pass no message, other parent or other topic.')
+        topic, parent = promoted['topic'], promoted['task']
+    elif message is not None:
         row = store.db.execute('SELECT topic,kind FROM messages WHERE id=?', (message,)).fetchone()
         if not row:
             raise Refused('Unknown message %d. Pass the ID of the message that asked for the job.' % message)
@@ -917,12 +976,20 @@ def op_tasks_create(store, ctx, title, message=None, topic=None, cross_topic=Fal
                                  blocked_by=() if blocked_by is None else (blocked_by,))
     except ValueError as error:
         raise Refused(str(error)) from error
+    if promoted:
+        with store.transaction():
+            store.db.execute("UPDATE close_items SET state='promoted',job=?,settled=? WHERE id=?", (task['id'], time.time(), item))
+        store.task_note(task['id'], 'From open item %d of job %d: %s' % (item, parent, promoted['text']), author(store, ctx))
     if notes and notes.strip():
         store.task_note(task['id'], notes, author(store, ctx))
-        task = store.task_get(task['id'])
-    from .close_saves import scratch
+    task = store.task_get(task['id'])
+    from .workspaces import scratch
     task['scratch'] = str(scratch(store, task['id'], create=True))
-    return Result(True, 'Job %s created.' % job_number(task['number'], task['iteration']), task)
+    text = 'Job %s created.' % job_number(task['number'], task['iteration'])
+    waiting = open_count(store, topic)
+    if waiting:
+        text += '\n%d open items in this chat: open.list' % waiting
+    return Result(True, text, task)
 
 
 def job_number(number, iteration):
@@ -948,12 +1015,6 @@ def op_tasks_note(store, ctx, task, text):
         entry = store.task_note(task, text, author(store, ctx), blob=False)
     except ValueError as error:
         raise Refused(str(error)) from None
-    except OSError as error:
-        from . import problems
-        from .failures import internal_detail
-        problems.record(store, 'records', 'journal-failed', internal_detail(error), task=task)
-        return Result(False, 'The note was not recorded: the job journal could not be written.',
-                      {'task': task, 'error': type(error).__name__}, state='failed')
     text = 'Note added to the journal of job %d.' % task
     if entry['redacted']:
         text += ' %d secret-like values were redacted.' % entry['redacted']
@@ -979,6 +1040,8 @@ def _apply_task_update(store, ctx, task, fields):
         raise Refused('A reason is required to drop a job; pass note=.')
     if fields.get('status') in ('done', 'dropped') and ctx.source != 'telegram':
         close_check(store, task, fields)
+    if 'delivered' in fields:
+        fields['summary'] = fields.pop('delivered')
     try:
         updated = store.task_update(task, author(store, ctx), **fields)
     except ValueError as error:
@@ -989,29 +1052,30 @@ def _apply_task_update(store, ctx, task, fields):
     return Result(True, text, updated)
 
 
-CLOSE_SUMMARY = ('A close needs summary=. Read your notes and the results, then write: what was delivered, each decision '
-                 'with its why, and what is still open. At most 4,000 characters; put longer text in results/ and name the path. '
-                 'The summary is what stays in History.')
-CLOSE_PROOF = ('A %s job needs proof of the change to close. Put one of these in summary=: the PR URL, the full 40-hex commit, '
+CLOSE_PROOF = ('A %s job needs proof of the change to close. Put one of these in delivered=: the PR URL, the full 40-hex commit, '
                'or a line "No PR: <reason>" (for example: the owner decided no PR in message N; it landed in another job\'s PR; '
                'a live-file-only change; already on main). Or close with finish=answered or delivered, or with status=dropped.')
 
 
 def close_check(store, task, fields):
-    """An agent close needs a summary; a merged or live close also needs a PR, a commit or a reason for neither."""
-    from .records import NO_PR, PROOF, refs_in
-    summary = fields.get('summary') or ''
-    if not summary.strip():
-        raise Refused(CLOSE_SUMMARY)
+    """A done close needs delivered, decisions and open; a merged or live close also needs a PR, a commit or a reason for neither."""
+    from .records_journal import NO_PR, PROOF, refs_in
+    delivered = fields.get('delivered') or ''
+    if fields['status'] != 'done':
+        return
+    missing = [name for name in ('delivered', 'decisions', 'open') if name not in fields or name == 'delivered' and not delivered.strip()]
+    if missing:
+        raise Refused('A close needs %s. Read your notes and the results, then send: %s' % (
+            ', '.join(name + '=' for name in missing), CLOSE_FORM))
     job = store.task_get(task)
-    if not job or fields['status'] != 'done':
+    if not job:
         return
     finish = fields.get('finish', job['finish'])
     if finish not in ('merged', 'live'):
         return
-    refs = refs_in(summary) + [job['pr'], fields.get('pr')] + [row[0] for row in store.db.execute(
+    refs = refs_in(delivered) + [job['pr'], fields.get('pr')] + [row[0] for row in store.db.execute(
         'SELECT ref FROM task_refs WHERE task=?', (task,))]
-    if not any(ref and PROOF.fullmatch(ref) for ref in refs) and not NO_PR.search(summary):
+    if not any(ref and PROOF.fullmatch(ref) for ref in refs) and not NO_PR.search(delivered):
         raise Refused(CLOSE_PROOF % finish)
 
 
@@ -1023,19 +1087,12 @@ def stamp(created):
     return datetime.fromtimestamp(created, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
-def copy_hold(store, row):
-    from .workspaces import _workspace_target
-    target = _workspace_target(store.directory, row['id'])
-    subject = 'copy kept' if target.exists() or target.is_symlink() else 'cleanup held'
-    return subject + ' because ' + (row['copy_reason'] or 'its save needs attention')
-
-
 TASK_PREVIEW_SECTION_BYTES = 8 * 1024
 TASK_PREVIEW_TOTAL_BYTES = 14 * 1024
 TASK_JOURNAL_ENTRIES = 30
 
 
-def _task_notes_preview(notes, journal):
+def _task_notes_preview(notes):
     if not notes:
         return notes, 0
     raw = notes.encode('utf-8')
@@ -1043,7 +1100,7 @@ def _task_notes_preview(notes, journal):
         return notes, len(raw)
     boundary = raw.find(b'\n', len(raw) - TASK_PREVIEW_SECTION_BYTES - 1)
     start = boundary + 1 if boundary != -1 else len(raw)
-    return f'[{start} bytes of notes omitted. Full journal: {journal}]\n' + raw[start:].decode('utf-8'), len(raw) - start
+    return f'[{start} bytes of notes omitted. Use full=true for all notes.]\n' + raw[start:].decode('utf-8'), len(raw) - start
 
 
 def _task_entries_size(value):
@@ -1098,7 +1155,7 @@ def op_tasks_get(store, ctx, task, topic=None, full=False):
         raise Refused('Job id %d belongs to channel %s, not %s.' % (task, row['topic'], topic))
     from .worker_storage import results_directory
     row['results'] = results_directory(store, task)
-    from .close_saves import scratch
+    from .workspaces import scratch
     row['scratch'] = str(scratch(store, task))
     row['links'] = [dict(item) for item in store.db.execute(
         'SELECT task,target,kind FROM task_links WHERE task=? OR target=? ORDER BY kind,task,target', (task, task))]
@@ -1106,29 +1163,25 @@ def op_tasks_get(store, ctx, task, topic=None, full=False):
     row['stamps'] = [dict(item) for item in store.db.execute(
         'SELECT * FROM task_stamps WHERE task=? ORDER BY id', (task,))]
     row['iterations'] = store.task_iterations(task)
+    row['close_items'] = [dict(item) for item in store.db.execute(
+        'SELECT id,k,kind,text,why,state,job FROM close_items WHERE task=? ORDER BY id', (task,))]
     row['workers'] = [dict(item) for item in store.db.execute(
         'SELECT id,status,started_at,no_handoff FROM workers WHERE task=? ORDER BY id', (task,))]
     row['waits'] = [item for item in store.waits_list() if any(job['task'] == task for job in item['jobs'])]
-    from .records import journal, journal_parts, journal_path
-    target = journal_path(store.directory, row)
-    row['journal'] = str(target)
-    row['journal_parts'] = [str(part) for part in journal_parts(target)]
-    row['entries'] = journal(target, TASK_JOURNAL_ENTRIES)
+    from .records_journal import journal, log_command
+    row['entries'] = journal(store, task, TASK_JOURNAL_ENTRIES)
     if not full:
-        row['notes'], notes_bytes = _task_notes_preview(row['notes'], target)
+        row['notes'], notes_bytes = _task_notes_preview(row['notes'])
         limit = min(TASK_PREVIEW_SECTION_BYTES, TASK_PREVIEW_TOTAL_BYTES - notes_bytes)
         row['entries'], omitted_bytes = _task_entries_preview(row['entries'], limit)
         if omitted_bytes:
-            row['entries_notice'] = f'[{omitted_bytes} bytes of journal entries omitted. Full journal: {target}]'
-    from .records import log_command
+            row['entries_notice'] = (f'[{omitted_bytes} bytes of journal entries omitted. '
+                                     'Use full=true for the last 30 entries in full.]')
     row['log_command'] = log_command(store, row)
     row['results_size'] = results_size(store, row)
     lines = ['Job %s: %s' % (job_number(row['number'], row['iteration']), row['title'])]
     if row['results_size']:
         lines.append('Results: %.1f GB%s.' % (row['results_size']['gb'], ', over 2 GB' if row['results_size']['over_2gb'] else ''))
-    if row['copy'] == 'held':
-        reason = copy_hold(store, row)
-        lines.append(reason[0].upper() + reason[1:] + '.')
     lines.extend('%s: %s' % (item['stage'], stamp(item['created'])) for item in row['stamps'])
     lines.extend('Waiting for %s: %s' % (item['kind'], item['ask']) for item in row['waits'])
     if row['iteration']:
@@ -1149,7 +1202,7 @@ def op_tasks_list(store, ctx, topic=None, status=None):
         row['waits'] = [item for item in waits if any(job['task'] == row['id'] for job in item['jobs'])]
     return Result(True, '\n'.join('%s job %s: %s (%s)' %
                                   (row['topic'], job_number(row['number'], row['iteration']), row['title'],
-                                   row['status'] + ('; ' + copy_hold(store, row) if row['copy'] == 'held' else ''))
+                                   row['status'])
                                   for row in rows) or 'No jobs.', rows)
 
 
@@ -1212,7 +1265,7 @@ def op_worktree_create(store, ctx, task, base=None):
         raise Refused('The worktree was created, but the job record could not be saved (%s). '
                       'Run worktree.create again to record it.' % error) from error
     text = updated['worktree'] + (ignored if workspace.get('base_ref') == 'HEAD' else '')
-    from .close_saves import scratch
+    from .workspaces import scratch
     data = dict(workspace, results=results)
     data['scratch'] = str(scratch(store, task, create=True))
     return Result(True, text, data)
@@ -1224,12 +1277,12 @@ def op_workers_spawn(store, ctx, task, provider=None, prompt=None, model=None, g
     row = store.task_get(task)
     if not row:
         raise Refused('Unknown job.')
+    if ctx.source == 'mcp' and (ctx.caller or ctx.topic) not in (None, row['topic']):
+        raise Refused('This job belongs to another chat. Create the job in your own chat from your event message.')
     routing = optional('routing')
     origin = store.db.execute('SELECT topic,kind FROM messages WHERE id=?', (message,)).fetchone() if message is not None else None
-    if (routing is not None and ctx.source == 'mcp'
-            and (provider in ('claude', 'codex') or provider is None and model is not None)):
-        if (not origin or origin['kind'] != 'owner' or origin['topic'] != row['topic']
-                or (ctx.caller or ctx.topic) != row['topic']):
+    if routing is not None and ctx.source == 'mcp' and (provider in ('claude', 'codex') or provider is None and model is not None):
+        if not (ctx.caller or ctx.topic) or not origin or origin['kind'] != 'owner' or origin['topic'] != row['topic']:
             raise Refused('Pass kind and let Torii pick, or cite the owner request from this chat with message=N.')
     if kind is not None or provider is None:
         if routing is None:
@@ -1283,17 +1336,16 @@ def op_workers_spawn(store, ctx, task, provider=None, prompt=None, model=None, g
     from .worker_storage import results_directory
     results = results_directory(store, task, create=True)
     now = time.time()
-    from .close_saves import scratch
+    from .workspaces import scratch
     cwd = str(scratch(store, task, create=True)) if scratch_worker else row['worktree']
     workspace = json.dumps({'cwd': cwd, 'isolated': True, **({'scratch': True} if scratch_worker else {}),
                             **({'pending_worktree': True} if pending_worktree else {})})
     with store.transaction():
-        from .idle_trim import mark_worker, spawn_guard
         spawn_guard(store, task)
         if lifecycle(store, row['topic']):
             raise Refused('This chat is closing or closed.')
         current = store.task_get(task)
-        pending_steer = work == 'dev' and ctx.source != 'wait' and store.db.execute('''SELECT 1
+        pending_steer = work == 'dev' and store.db.execute('''SELECT 1
                 FROM service_requests r JOIN workers w ON w.id=json_extract(r.params,'$.worker')
                 WHERE r.op='workers.steer' AND r.state IN ('queued','sending') AND w.task=? AND w.work='dev' LIMIT 1''',
                 (task,)).fetchone()
@@ -1328,12 +1380,11 @@ def op_workers_spawn(store, ctx, task, provider=None, prompt=None, model=None, g
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,(SELECT iteration FROM tasks WHERE id=?),?)''',
                                   (task, row['topic'], provider, prompt, cwd,
                                    workspace, goal, model, effort or 'medium', work, now, now, task, kind))
-        from .records import add_refs, folder_refs
+        from .records_journal import add_refs, folder_refs
         add_refs(store, task, folder_refs(prompt))
         from .worker_storage import handoff_brief
         store.db.execute('UPDATE workers SET handoff=? WHERE id=?',
                          (handoff_brief(store, task), cursor.lastrowid))
-        mark_worker(store, task, cursor.lastrowid)
         holder = None
         if work == 'dev':
             holder = store.db.execute("SELECT id FROM workers WHERE task=? AND work='dev' AND status='running' ORDER BY id LIMIT 1",

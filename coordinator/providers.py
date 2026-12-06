@@ -11,8 +11,8 @@ from typing import Any, Optional
 import uuid
 
 from . import native_ids, problems, process_ownership
-from .claude_settings import claude_md_excludes
-from .failures import internal_detail
+from .claude_settings import PSTACK, PSTACK_VERSION, claude_md_excludes, pstack_versions
+from .failures import claude_failure, internal_detail
 from .host import CleanupFailed, HostClient, HostDied, SessionBusy
 from .shared_mcp import write_config as write_shared_mcp_config
 from .shared_mcp import read_entries as read_shared_mcp_entries
@@ -25,11 +25,13 @@ from . import extension
 from . import host_os
 from . import opencode_runtime
 from .acp_protocol import AcpProtocol
+from .adapters import CAPS, PSTACK_ACCOUNTS
 
 
 ADAPTERS = opencode_runtime.ADAPTERS.copy()
 antigravity_accounts = extension.optional('antigravity_accounts')
 antigravity_runtime = extension.optional('antigravity_runtime')
+usage_events = extension.optional('usage_events')
 if antigravity_runtime is not None:
     ADAPTERS['antigravity'] = antigravity_runtime.adapter
 LOCK_RETRY_SECONDS = 30
@@ -252,6 +254,9 @@ class ProviderRunner:
         claude_report = None
         claude_late_notes = 0
         protocol = None
+        usage_source = getattr(CAPS.get(provider), 'usage_source', None)
+        usage = (usage_events.NativeUsage() if usage_events is not None and self.opencode_store is not None
+                 and worker_id is not None and usage_source in ('result', 'token_updates') else None)
         acp_error = {}
         acp_adapter = acp_factory(problem, error=acp_error) if acp_factory is not None else None
 
@@ -278,10 +283,7 @@ class ProviderRunner:
                     raise ValueError('Antigravity workers do not take goals.')
                 account_alias = antigravity_accounts.AntigravityBroker(store).run_ready(account_alias)
                 agy_home = antigravity_accounts.account_home(account_alias)
-                agy_sandbox = antigravity_runtime.sandboxed(store)
-                if agy_sandbox:
-                    antigravity_runtime.check_sandbox()
-                agy_sessions = None if fresh else antigravity_runtime.find_session_folder(account_alias, session_id, agy_sandbox)
+                agy_sessions = None if fresh else antigravity_runtime.find_session_folder(account_alias, session_id)
                 if not fresh and agy_sessions is None:
                     result.failure_code = 'session_missing'
                     result.error = 'Antigravity failed: session_missing: the saved session has no worker folder.'
@@ -334,19 +336,28 @@ class ProviderRunner:
                     result.failure_code = 'session_busy'
                     result.error = 'Session is already owned by an external native process'
                     return result
+            payload = ((instructions + '\n\n') if instructions else '') + prompt
+            worker_env = {}
             command = [] if attach else [self.binaries[provider]]
             if acp_factory is not None:
                 command = [] if attach else acp_adapter.argv(self.binaries[provider], cwd)
             elif provider == 'claude':
                 command += ['--print', '--verbose', '--output-format', 'stream-json', '--dangerously-skip-permissions']
-                settings = {'ultracode': False, 'claudeMdExcludes': claude_md_excludes(Path.home())}
+                settings = {'ultracode': False, 'disableAllHooks': False, 'claudeMdExcludes': claude_md_excludes(Path.home())}
                 if plugins:
                     settings['enabledPlugins'] = dict(plugins)
+                if worker_id is not None:
+                    from .worker_hooks import claude_hooks
+                    settings['hooks'] = claude_hooks()
+                    worker_env['BASH_DEFAULT_TIMEOUT_MS'] = '600000'
                 command += ['--effort', effort, '--settings', json.dumps(settings)]
                 if control is not None:
                     command += ['--input-format', 'stream-json', '--replay-user-messages']
                 command += ['--session-id' if fresh else '--resume', resume_path or session_id]
             elif provider == 'codex':
+                if worker_id is not None:
+                    payload = ('Run each long command once. If it returns a session ID, use one long write_stdin call '
+                               '(yield_time_ms=300000) to wait for completion.\n\n' + payload)
                 codex_effort = codex_reasoning_effort(effort)
                 command += ['-c', 'model_reasoning_effort=' + codex_effort]
                 if control is not None and goal_only:
@@ -378,13 +389,8 @@ class ProviderRunner:
                     command += ['--mcp-config', str(shared_mcp_config)]
                 else:
                     command += ['--mcp-config', '{"mcpServers":{}}']
-            payload = ((instructions + '\n\n') if instructions else '') + prompt
             start_fresh = fresh
             start_model = model
-            if not attach and worker_id is not None and antigravity_runtime is not None and self.opencode_store is not None:
-                worker = self.opencode_store.db.execute('SELECT task FROM workers WHERE id=?', (worker_id,)).fetchone()
-                if worker and worker['task'] is not None:
-                    await antigravity_runtime.recover_job(self.opencode_store, worker['task'], launching=worker_id)
             host_name = host_id or 'worker-' + str(uuid.uuid4())
             version = 1
             while not attach and (self.state_dir / 'hosts' / host_name).exists():
@@ -428,6 +434,7 @@ class ProviderRunner:
                 start_model = spec['model']
                 cwd = Path(spec['cwd'])
             else:
+                guarded = False
                 if provider == 'opencode':
                     root = self.state_dir / 'opencode' / 'workers' / str(worker_id if worker_id is not None else host_name)
                     env = acp_adapter.environment(root, child_environment())
@@ -436,9 +443,20 @@ class ProviderRunner:
                         opencode_accounts.account_home(account_alias) / 'key', cwd, shared_mcp_entries)
                 elif provider in ('claude', 'codex'):
                     env = self._environment(provider, account_alias, model)
+                    from .accounts import claude_home_for_environment
+                    from .codex_accounts import codex_home_for_environment
+                    home = (claude_home_for_environment(env) if provider == 'claude'
+                            else codex_home_for_environment(env) or str(Path(env['HOME']) / '.codex'))
+                    guarded = True
                 elif provider == 'antigravity':
-                    env = (antigravity_accounts.environment(agy_home) if agy_sandbox
-                           else antigravity_accounts.worker_environment(agy_home, child_environment()))
+                    env = antigravity_accounts.worker_environment(agy_home, child_environment())
+                    home = agy_home.joinpath(*antigravity_runtime.AGY_HOOKS)
+                    guarded = True
+                    from .worker_hooks import agy_guard_toggles
+                    toggles = agy_guard_toggles(cwd, home) if worker_id is not None else []
+                    if toggles:
+                        raise SecretDeliveryRefused('%s names torii-secret-guard and can turn off the Antigravity secret '
+                                                    'guard. Remove that entry, then start the worker again.' % toggles[0])
                     acp_servers = antigravity_runtime.mcp_servers(read_shared_mcp_entries(store, scrub, topic=topic))
                 else:
                     raise ValueError('Unknown provider')
@@ -451,6 +469,8 @@ class ProviderRunner:
                 env = {key: value for key, value in env.items() if key not in private_names}
                 env.pop('TORII_WORKER_ID', None)
                 env.pop('TORII_TASK_ID', None)
+                if worker_id is not None:
+                    env.update(worker_env, PYTHONDONTWRITEBYTECODE='1')
                 if provider == 'codex':
                     if codex_servers:
                         inherited = await codex_inherited(self.binaries['codex'], env, cwd)
@@ -461,30 +481,44 @@ class ProviderRunner:
                 if worker_temp and provider != 'opencode':
                     from .worker_storage import prepare_temp
                     env['TMPDIR'] = await prepare_temp(self.opencode_store, worker_id)
-                if worker_id is not None and provider in ('claude', 'codex'):
-                    from .worker_hooks import install as install_worker_hook
-                    from .accounts import claude_home_for_environment
-                    from .codex_accounts import codex_home_for_environment
-                    home = (claude_home_for_environment(env) if provider == 'claude'
-                            else codex_home_for_environment(env) or str(Path(env['HOME']) / '.codex'))
+                if worker_id is not None and guarded:
+                    refusal = CAPS[provider].project_hooks and extension.available('rewrite_guard') and await asyncio.to_thread(extension.optional('rewrite_guard').denial, None, cwd)
+                    if refusal:
+                        raise SecretDeliveryRefused(refusal)
+                    from .worker_hooks import codex_guard_flags, install as install_worker_hook
                     try:
-                        installed = install_worker_hook(provider, home, self.state_dir, env.get('TMPDIR'))
                         if provider == 'codex':
-                            from .worker_hooks import codex_trust_override
-                            override = await codex_trust_override(self.binaries['codex'], env, cwd, installed)
-                            command[1:1] = ['-c', override]
+                            command[1:1] = await codex_guard_flags(self.binaries['codex'], env)
+                        else:
+                            install_worker_hook(provider, home, self.state_dir, env.get('TMPDIR'))
                     except Exception as error:
+                        code = 'old-hook-cleanup-skipped' if CAPS[provider].launch_guard else 'secret-hook-failed'
                         if self.opencode_store is not None:
-                            problems.record(self.opencode_store, 'worker', 'secret-hook-failed',
-                                            type(error).__name__, every=300)
+                            problems.record(self.opencode_store, 'worker', code, type(error).__name__, every=300)
+                        if not CAPS[provider].launch_guard:
+                            raise SecretDeliveryRefused('Torii could not confirm its guard: %s' % (error or type(error).__name__)) from error
+                pstack_enabled = (plugins or {}).get(PSTACK) is not False
                 if provider == 'codex' and self.codex_broker:
-                    from .codex_accounts import CODEX_SKILLS_POINTER, PSTACK, codex_skills_pointer
-                    payload = payload.replace(CODEX_SKILLS_POINTER,
-                                              codex_skills_pointer(env, (plugins or {}).get(PSTACK) is not False))
+                    from .codex_accounts import CODEX_SKILLS_POINTER, codex_skills_pointer
+                    payload = payload.replace(CODEX_SKILLS_POINTER, codex_skills_pointer(env, pstack_enabled))
+                scope_usage = None
                 if worker_id is not None and self.opencode_store is not None:
-                    worker = self.opencode_store.db.execute('SELECT task FROM workers WHERE id=?', (worker_id,)).fetchone()
+                    worker = self.opencode_store.db.execute(
+                        'SELECT task,topic,work FROM workers WHERE id=?', (worker_id,)).fetchone()
                     if worker and worker['task'] is not None:
                         env.update(TORII_WORKER_ID=str(worker_id), TORII_TASK_ID=str(worker['task']))
+                        scope_usage = {'worker': worker_id, 'task': worker['task'], 'topic': worker['topic']}
+                    if worker and worker['work'] == 'dev':
+                        versions = pstack_versions(provider, home) if pstack_enabled and provider in PSTACK_ACCOUNTS else None
+                        at_pin = None if versions is None else PSTACK_VERSION in versions
+                        with self.opencode_store.db:
+                            self.opencode_store.db.execute('UPDATE workers SET pstack_at_pin=? WHERE id=?',
+                                                           (at_pin, worker_id))
+                            if at_pin is False:
+                                problems.record(self.opencode_store, 'worker', 'pstack-missing',
+                                                'provider=%s expected=%s found=%s' % (
+                                                    provider, PSTACK_VERSION, ','.join(versions) or 'none'),
+                                                topic=worker['topic'], task=worker['task'], worker=worker_id)
                 if provider == 'antigravity':
                     secrets = dict(secrets or {})
                 else:
@@ -494,9 +528,12 @@ class ProviderRunner:
                         raise SecretDeliveryRefused('MCP header environment names conflict with worker environment.')
                     secrets.update(codex_mcp_private)
                 scrub.extend(Scrubber({name: value for name, value in secrets.items() if value}).forms)
+                env = self.extension.topic_environment(self.opencode_store or getattr(self.account_broker, 'store', None), topic, env)
                 spec = {'argv': command, 'cwd': str(cwd), 'env': env,
                         'provider': provider, 'locks': [provider + '-' + session_id] if session_id else [],
                         'initial_payload': payload, 'fresh': fresh, 'model': model}
+                if scope_usage:
+                    spec['usage'] = scope_usage
                 if worker_id is not None and provider in ('claude', 'codex'):
                     spec['report_background_killed'] = True
                 if worker_temp:
@@ -519,21 +556,8 @@ class ProviderRunner:
                     results = (results_directory(store, worker['task'], create=True) if worker else
                                str(store.directory / 'results' / host_name))
                     Path(results).mkdir(mode=0o700, parents=True, exist_ok=True)
-                    if not agy_sandbox:
-                        spec.update(results=str(results), session_home=str(
-                            agy_sessions or antigravity_runtime.account_sessions(agy_home)))
-                    else:
-                        agy_sessions = agy_sessions or antigravity_runtime.session_folder(account_alias, host_name)
-                        roots, binds, sync = await antigravity_runtime.write_roots(
-                            store, worker, cwd, env, results, agy_sessions / ('refs-' + host_name))
-                        agy_scratch = antigravity_runtime.scratch_home(host_name)
-                        spec.update(results=str(results), session_home=str(agy_sessions), branch_sync=sync,
-                                    scratch_home=str(agy_scratch))
-                        spec['argv'] = antigravity_runtime.write_boundary(
-                            command, roots, state=store.directory,
-                            binds=antigravity_runtime.session_binds(agy_home, agy_sessions) + binds,
-                            hidden=await antigravity_runtime.secret_places(store), mounts=self.extension.boundary_mounts(),
-                            home=(agy_home, agy_scratch / 'upper', agy_scratch / 'work'))
+                    spec.update(results=str(results), session_home=str(
+                        agy_sessions or antigravity_runtime.account_sessions(agy_home)))
                 process = await HostClient.launch(directory, spec, on_seq=on_seq,
                                                   private={'env': secrets, 'scrub': scrub.forms}, on_problem=problem,
                                                   record_failure=bool(self.opencode_store))
@@ -565,12 +589,25 @@ class ProviderRunner:
                                           on_control_request=self.extension.control_handler(spec['env']),
                                           initial_goal=spec.get('initial_goal'), reattaching=attach,
                                           secret_names=spec.get('secret_names', secret_names),
-                                          goals_enabled='features.goals=true' in spec.get('argv', []))
+                                          goals_enabled='features.goals=true' in spec.get('argv', []),
+                                          goal_after_turn=initial_steer and (lambda: current_goal is None or
+                                                                             initial_steer == '/goal ' + str(current_goal())))
                 if provider == 'codex' and attach and not protocol.goals_enabled:
                     saved_goal = current_goal() if current_goal else goal
                     if saved_goal:
                         protocol.goal_restart = saved_goal
                         control.suspend()
+
+            async def send_goal():
+                if await protocol.goal_due():
+                    try:
+                        receipt = await control.steer('torii-goal-' + str(session_id), initial_steer)
+                    except Exception:
+                        receipt = 'failed'
+                    if receipt != 'received':
+                        problem('worker', 'goal-' + receipt, None)
+                    if receipt not in ('received', 'queued'):
+                        protocol.end_input()
 
             async def write_input():
                 if protocol is not None:
@@ -582,9 +619,7 @@ class ProviderRunner:
                     else:
                         await protocol.start(payload, cwd, start_fresh, start_model)
                     if initial_steer:
-                        receipt = await control.steer('torii-goal-' + str(session_id), initial_steer)
-                        if receipt != 'received':
-                            problem('worker', 'goal-' + receipt, None)
+                        tasks.append(asyncio.create_task(send_goal()))
                     return
                 try:
                     if not process.written_lines():
@@ -611,6 +646,9 @@ class ProviderRunner:
                 if sid:
                     observe_session(sid)
                 if protocol is not None:
+                    if (usage is not None and usage_source == 'token_updates'
+                            and event.get('method') == 'thread/tokenUsage/updated'):
+                        usage.codex(event.get('params'), protocol.session_id, protocol.turn_id, start_fresh)
                     event = protocol.handle(event, replay)
                     if event is None:
                         return
@@ -632,9 +670,11 @@ class ProviderRunner:
                     if isinstance(info, dict) and not str(info.get('rateLimitType', '')).startswith('five_hour'):
                         result.rate_limit_info = {k: info[k] for k in ('status', 'resetsAt', 'rateLimitType', 'utilization') if k in info}
                         result.quota_limited = info.get('status') == 'rejected'
+                if usage is not None and usage_source == 'result' and kind == 'result':
+                    usage.claude(event.get('usage'))
                 if provider == 'claude' and kind == 'result':
                     terminal = True
-                    text = event.get('result') or ''
+                    text = event.get('result') if isinstance(event.get('result'), str) else ''
                     if claude_report is None or claude_report[0] != claude_prompt or not claude_report[1]:
                         claude_report = (claude_prompt, text)
                         claude_late_notes = 0
@@ -650,18 +690,15 @@ class ProviderRunner:
                     provider_failed = bool(event.get('is_error')) or event.get('subtype') != 'success'
                     if provider_failed:
                         result.error = 'Claude reported an unsuccessful terminal result; inspect the private log'
-                        detail = text.lower()
                         if protocol is not None and protocol.failure == 'accounts_unavailable':
                             result.failure_code = 'accounts_unavailable'
                             result.error = 'No enabled Claude account is available.'
                         elif protocol is not None and protocol.failure:
                             result.failure_code = 'auth_failed'
                             result.error = 'Claude could not sign in; see Torii problems'
-                        elif any(phrase in detail for phrase in ('not logged in', 'authentication failed',
-                                                                 'failed to authenticate', 'invalid api key')):
-                            result.failure_code = 'auth_failed'
-                        elif 'model' in detail and any(phrase in detail for phrase in ('not available', 'not found', 'does not exist', 'do not have access')):
-                            result.failure_code = 'model_unavailable'
+                        else:
+                            result.failure_code = claude_failure(text) or result.failure_code
+                            result.quota_limited = result.quota_limited or result.failure_code == 'quota_limited'
                 elif provider == 'codex':
                     limits = event.get('rate_limits') or (event.get('info') or {}).get('rate_limits')
                     if isinstance(limits, dict):
@@ -677,9 +714,8 @@ class ProviderRunner:
                         provider_failed = True
                         result.error = 'Codex reported a failed turn; inspect the private log'
                         result.failure_detail = (event.get('error') or {}).get('detail')
-                        if (event.get('error') or {}).get('codex_error_info') == 'usage_limit_exceeded':
-                            result.quota_limited = True
-                            result.failure_code = 'quota_limited'
+                        result.failure_code = (event.get('error') or {}).get('code')
+                        result.quota_limited = result.failure_code == 'quota_limited'
 
             async def read_stream():
                 if attach:
@@ -709,7 +745,20 @@ class ProviderRunner:
                 reader_task.result()
             await asyncio.shield(input_task)
             await reader_task
-            await process.wait()
+            await process.wait(stop_scope=True)
+            if usage is not None and any(usage.spend.values()):
+                result.spend = usage.spend
+                worker = dict(id=worker_id, host=host_name, provider=provider, account_alias=account_alias)
+                try:
+                    if attach and account_alias is None:
+                        saved = self.opencode_store.db.execute(
+                            'SELECT account_alias FROM workers WHERE id=? AND host=?', (worker_id, host_name)).fetchone()
+                        if saved is not None:
+                            worker['account_alias'] = saved['account_alias']
+                    await retry_locked(usage_events.record, self.opencode_store, worker, result, start_model,
+                                       retry_store=self.opencode_store)
+                except (sqlite3.Error, OverflowError) as error:
+                    problem('worker', 'usage-save-failed', type(error).__name__)
             if provider == 'codex' and protocol is not None:
                 result.goal_status = protocol.goal
                 if protocol.goal_error:
@@ -807,9 +856,6 @@ class ProviderRunner:
                 raise
             return result
         finally:
-            if provider == 'antigravity' and process is not None and process.returncode is not None:
-                await asyncio.to_thread(antigravity_runtime.sync_branch, spec.get('branch_sync'))
-                await asyncio.to_thread(antigravity_runtime.remove_scratch_home, spec.get('scratch_home'))
             _scrub_result(result, scrub)
             if acp_factory is not None and on_cancel:
                 on_cancel(None)

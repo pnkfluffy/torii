@@ -485,9 +485,6 @@ class PublicRuntimeSnapshotTests(unittest.TestCase):
     def test_export_starts_service_without_private_addons(self):
         self.denylist.write_text('private-fixture-' + os.urandom(16).hex() + '\n')
         self.manifest = json.loads((ROOT / snapshot.MANIFEST).read_text())
-        request_module = (Path('coordinator') / 'code_requests.py').as_posix()
-        reason = self.manifest['keep'].pop(request_module, 'Private task integration.')
-        self.manifest['omit'][request_module] = reason
         self.manifest['omit'].update({'run.sh': 'Fixture launcher.', 'internal.txt': 'Fixture notes.'})
         for name in self.manifest['keep']:
             source = ROOT / name
@@ -514,9 +511,6 @@ class PublicRuntimeSnapshotTests(unittest.TestCase):
             class ExportServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
                 async def test_start(self):
                     self.assertIs(type(self.service.extension), extension.Native)
-                    self.assertIsNone(control_api.find('code_requests.setup'))
-                    self.assertFalse(any(op.id.startswith('code_requests.') for op in control_api.OPS))
-                    self.assertFalse(any(tool['name'].startswith('code_requests_') for tool in mcp.tools_list()))
                     self.assertIsNone(control_api.find('service.update_freeze'))
                     self.assertNotIn('service_update_freeze', [tool['name'] for tool in mcp.tools_list()])
                     self.assertNotIn('update_freeze', LOOP_ESSENTIAL)
@@ -538,7 +532,6 @@ class PublicRuntimeSnapshotTests(unittest.TestCase):
                     with self.store.db:
                         self.assertTrue(migrate(self.store, -20042, -10042))
                     names = [name for name, start in self.service.supervised()]
-                    self.assertFalse(any(name.startswith('code_request_') for name in names))
                     self.assertIn('workers', names)
                     self.assertNotIn('update_freeze', names)
                     started = []

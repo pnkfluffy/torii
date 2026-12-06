@@ -550,21 +550,11 @@ async def _close(service, request, params, progress):
                     WHERE tasks.id=task_iterations.task AND tasks.iteration=task_iterations.k
                         AND tasks.topic=? AND tasks.status IN ('open','waiting'))""", (now, topic))
             store.wait_hook('chat-close-failed', store.wait_close_topic, topic)
-            if store.code_requests is not None:
-                store.code_requests.queue_chat_close(store, topic)
             for job in store.db.execute("SELECT id FROM tasks WHERE topic=? AND status IN ('open','waiting')", (topic,)).fetchall():
                 store.task_row_write(job['id'], {'status': 'dropped', 'updated': now})
-            for job in store.db.execute("SELECT id FROM tasks WHERE topic=? AND status='proposed'", (topic,)).fetchall():
-                reason = 'Expired because the chat closed.'
-                store.task_note(job['id'], reason)
-                store.task_row_write(job['id'], {'status': 'expired', 'updated': now, 'reason': reason})
             for job in store.db.execute('SELECT id FROM tasks WHERE topic=?', (topic,)).fetchall():
                 store.host_logs_changed(task=job['id'])
             _save(store, request, dict(progress, phase='dropped', dropped_jobs=dropped_jobs))
-        from .close_saves import request
-        for job in dropped_jobs:
-            with store.db:
-                request(store, job['id'])
     elif phase == 'dropped':
         async with service.delivery_lock:
             with store.db:
@@ -590,9 +580,6 @@ async def _close(service, request, params, progress):
             with store.db:
                 store.put('topic_lifecycle:' + topic, {'state': outcome, 'request': request['id']})
                 _save(store, request, dict(progress, phase='telegram', outcome=outcome))
-                from .close_saves import request as request_space
-                for job in progress.get('dropped_jobs', []):
-                    request_space(store, job['id'])
     elif phase == 'telegram':
         if progress['choice'] == 'trash':
             snap = progress['snapshot']

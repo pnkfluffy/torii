@@ -330,16 +330,30 @@ class LegacyTopicContractTests(unittest.TestCase):
         from tests.test_control_ui import ControlUITests
         from tests.test_group_setup import GroupSetupTests
 
-        expected = {'test_first_request_moves_to_new_project_topic': '1987b118cff6ccccb5416951d9cc076572f08e5464465a624ac447e50e1ee2e4', 'test_hidden_project_new_still_queues_a_new_topic_in_general': 'bf3875a32f5145b0e5636bf6b99d9c23615584981babede1fbf77f55b3ac7183', 'test_new_project_creates_a_topic_and_redraws_projects': '106145262a6b43506715047fb4a071fd4ba8ff148c5fbf6651519c5f34fabbc5', 'test_new_project_entirely_in_topic_survives_restart': '0c38bd2d1bcaff532a9705c5b7e8aeae792344eb39955e76ebd7f36dbe3b321f', 'test_project_new_in_general_creates_project_topic': '4493adfa2d198372a7ef59611d51bad1ca962e39da6afae9de5b440d77ba1ff2', 'test_project_new_keeps_pending_work_in_existing_project': '1379530dfa924c6728ca38d381bd260f4ccaade2de8eb6da14566afe4b2edbc0', 'test_topics_on_creates_home_and_exact_screens': '538a8a50bf4fb9c79534d4bca7ad809c7197bae0a3616e1ac08c71b7e043d9c9'}
+        expected = {
+            'test_first_request_moves_to_new_project_topic': '1987b118cff6ccccb5416951d9cc076572f08e5464465a624ac447e50e1ee2e4',
+            'test_hidden_project_new_still_queues_a_new_topic_in_general': 'bf3875a32f5145b0e5636bf6b99d9c23615584981babede1fbf77f55b3ac7183',
+            'test_new_project_creates_a_topic_and_redraws_projects': '106145262a6b43506715047fb4a071fd4ba8ff148c5fbf6651519c5f34fabbc5',
+            'test_new_project_entirely_in_topic_survives_restart': '0c38bd2d1bcaff532a9705c5b7e8aeae792344eb39955e76ebd7f36dbe3b321f',
+            'test_project_new_in_general_creates_project_topic': '4493adfa2d198372a7ef59611d51bad1ca962e39da6afae9de5b440d77ba1ff2',
+            'test_project_new_keeps_pending_work_in_existing_project': '1379530dfa924c6728ca38d381bd260f4ccaade2de8eb6da14566afe4b2edbc0',
+            'test_topics_on_creates_home_and_exact_screens': '538a8a50bf4fb9c79534d4bca7ad809c7197bae0a3616e1ac08c71b7e043d9c9',
+        }
         observed = {}
         values = {}
 
         def capture(case):
             volatile = {'created', 'updated', 'next_attempt', 'reaction_retry', 'turn_started'}
+            message_columns = (
+                'id, topic, kind, telegram_message, text, source_worker, images, source_envelope, '
+                'delivered, receipt, reaction_state, reaction_desired, reaction_sent, turn_outbox, '
+                'turn_eyes, turn_tools, reacted_to, reaction_attempts, from_name, reaction_first_failed, batch_id'
+            )
             value = {}
             for table in ('topics', 'tasks', 'workers', 'messages', 'outbox'):
+                columns = message_columns if table == 'messages' else '*'
                 value[table] = [{key: item for key, item in dict(row).items() if key not in volatile}
-                                for row in case.store.db.execute('SELECT * FROM ' + table + ' ORDER BY id')]
+                                for row in case.store.db.execute(f'SELECT {columns} FROM {table} ORDER BY id')]
             for message in value['messages']:
                 self.assertIsNone(message.pop('from_name'))
                 self.assertIsNone(message.pop('batch_id'))

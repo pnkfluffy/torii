@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import time
 
-from . import close_saves, host_os, problems, stray_report, sweeps, worker_storage, workspaces
+from . import host_os, problems, sweeps, worker_storage, workspaces
 from .session_storage import named_lease
 
 GRACE = 3 * 24 * 60 * 60
@@ -87,7 +87,7 @@ def save_usage(root, target, anchor, *, immutable=False):
         messages = list(con.execute(QUERY))
     finally:
         con.close()
-    close_saves.directory(target.parent, anchor)
+    workspaces.directory(target.parent, anchor)
     records = {}
     if target.is_symlink():
         raise ValueError('Unsafe OpenCode usage file')
@@ -124,10 +124,10 @@ def save_usage(root, target, anchor, *, immutable=False):
 
 
 def eligible(db, directory, worker):
-    row = db.execute('''SELECT w.status,t.status AS task_status,t.copy,t.iteration,t.worktree
+    row = db.execute('''SELECT w.status,t.status AS task_status,t.iteration,t.worktree
         FROM workers w JOIN tasks t ON t.id=w.task WHERE w.id=? AND w.task=? AND w.provider='opencode' ''',
                      (worker['id'], worker['task'])).fetchone()
-    if not row or row['status'] not in FINISHED or row['task_status'] not in ('done', 'dropped') or row['copy'] != 'cleared':
+    if not row or row['status'] not in FINISHED or row['task_status'] not in ('done', 'dropped'):
         return None
     paths = (workspaces._workspace_target(directory, worker['task']),
              directory / 'scratch' / ('task-' + str(worker['task'])))
@@ -163,9 +163,9 @@ def remove_home(directory, worker, cutoff):
     root = directory / 'opencode' / 'workers' / str(worker['id'])
     if inventory(root, cutoff) is None:
         return
-    paths = stray_report.process_paths()
-    paths.extend(stray_report.launch_paths((host_os.user_launch_agents(Path(pwd.getpwuid(os.getuid()).pw_dir)),
-                                           host_os.system_launch_agents())))
+    paths = host_os.user_lsof_paths()
+    paths.extend(host_os.launch_agent_paths((host_os.user_launch_agents(Path(pwd.getpwuid(os.getuid()).pw_dir)),
+                                            host_os.system_launch_agents())))
     if in_use(root, paths):
         return
     db = sqlite3.connect(str(directory / 'state.sqlite'), timeout=30)
@@ -180,7 +180,7 @@ def remove_home(directory, worker, cutoff):
         elif usage.resolve() != usage or not usage.is_file():
             raise ValueError('Saved OpenCode usage is unavailable')
         size = inventory(root, cutoff)
-        if size is None or in_use(root, stray_report.process_paths()):
+        if size is None or in_use(root, host_os.user_lsof_paths()):
             return
         db.execute('BEGIN IMMEDIATE')
         row = eligible(db, directory, worker)
@@ -210,7 +210,7 @@ async def sweep(store):
         host_os.move_to_trash, path, name='torii-opencode-worker-' + path.name), key=lambda path: path.name)
     workers = [dict(row) for row in store.db.execute('''SELECT w.* FROM workers w JOIN tasks t ON t.id=w.task
         WHERE w.provider='opencode' AND w.status IN (?,?)
-        AND t.status IN ('done','dropped') AND t.copy='cleared' ''', FINISHED)]
+        AND t.status IN ('done','dropped')''', FINISHED)]
     if not any(os.path.lexists(store.directory / 'opencode' / 'workers' / str(worker['id'])) for worker in workers):
         return
     tasks = [dict(row) for row in store.db.execute("SELECT id,worktree FROM tasks WHERE status NOT IN ('done','dropped')")]

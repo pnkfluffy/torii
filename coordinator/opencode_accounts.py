@@ -12,7 +12,7 @@ from .control_api import Refused
 from .controls import _ALIAS
 
 
-PINNED_VERSION = '1.19.3'
+PINNED_VERSION = '1.19.6'
 MAX_KEY_BYTES = 16384
 
 
@@ -118,6 +118,20 @@ def check_key(alias):
         raise Refused('The OpenCode key file must be non-empty.')
     if info.st_size > MAX_KEY_BYTES:
         raise Refused('The OpenCode key file must be at most %d bytes.' % MAX_KEY_BYTES)
+
+
+def read_key(alias):
+    check_key(alias)
+    with os.fdopen(os.open(account_home(alias) / 'key', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_uid != os.getuid() or not 0 < info.st_size <= MAX_KEY_BYTES):
+            raise Refused('Unsafe key file')
+        data = handle.read(MAX_KEY_BYTES + 1)
+    key = data.decode().strip()
+    if not key or len(data) > MAX_KEY_BYTES or '\r' in key or '\n' in key:
+        raise Refused('Invalid key file')
+    return key
 
 
 def _check_binary(binary):

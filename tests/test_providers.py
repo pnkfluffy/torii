@@ -18,7 +18,7 @@ from coordinator.providers import ProviderRunner, retry_locked
 from coordinator.accounts import AccountBroker
 from coordinator.store import Store
 
-from tests.support import settle, short_host_stop, stop_test_hosts, until, until_exists, until_text
+from tests.support import CODEX_GUARD_FIXTURE, settle, short_host_stop, stop_test_hosts, until, until_exists, until_text
 
 class ProviderTestsSupport:
     def setUp(self):
@@ -55,8 +55,8 @@ class ProviderTestsSupport:
         self.runner = ProviderRunner(self.root / 'state', binaries={'claude': str(self.binary), 'codex': str(self.binary)},
                                      account_broker=self.broker)
         if importlib.util.find_spec('coordinator.worker_hooks'):
-            trust = patch('coordinator.worker_hooks.codex_trust_override', new_callable=AsyncMock,
-                          return_value='hooks.state."fixture".trusted_hash="sha256:fixture"')
+            trust = patch('coordinator.worker_hooks.codex_guard_flags', new_callable=AsyncMock,
+                          return_value=CODEX_GUARD_FIXTURE)
             trust.start()
             self.addCleanup(trust.stop)
 
@@ -99,17 +99,109 @@ print(json.dumps({'type':'result','subtype':'success','session_id':%r,'result':'
 
 
 class ProviderTests(ProviderTestsSupport, unittest.IsolatedAsyncioTestCase):
-    async def test_claude_worker_installs_account_hook_and_keeps_existing(self):
-        settings = self.profile / 'settings.json'
+    async def test_worker_python_does_not_write_bytecode(self):
+        events = {
+            'claude': [{'type': 'result', 'subtype': 'success', 'session_id': self.sid, 'result': 'done'}],
+            'codex': [{'type': 'thread.started', 'thread_id': self.sid},
+                      {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}},
+                      {'type': 'turn.completed'}],
+        }
+        for provider, output in events.items():
+            with self.subTest(provider=provider), patch.dict(os.environ, {'PYTHONDONTWRITEBYTECODE': ''}):
+                self.binary.write_text('''#!/usr/bin/env python3
+import json,os,sys
+sys.stdin.read()
+assert os.environ.get('PYTHONDONTWRITEBYTECODE') == '1'
+assert sys.dont_write_bytecode
+for event in %r:
+    print(json.dumps(event), flush=True)
+''' % output)
+                self.binary.chmod(0o700)
+                result = await asyncio.wait_for(self.run_provider(provider, worker_id=12), 15)
+                self.assertTrue(result.success, result.error)
+
+    async def test_claude_worker_guard_comes_from_launch_settings_on_every_account(self):
+        other = self.root / 'other-profile'
+        other.mkdir()
+        accounts = self.store.get('accounts')
+        self.store.put('accounts', {**accounts, 'other': {'config_dir': str(other), 'enabled': True}})
+        self.store.put('account_status', {**self.store.get('account_status'),
+                                          'other': self.store.get('account_status')['profile']})
         existing = {'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': 'existing-guard'}]}
-        settings.write_text(json.dumps({'hooks': {'PreToolUse': [existing]}}))
+        older_torii = {'matcher': 'Bash|Read|Grep', 'hooks': [{'type': 'command', 'command': 'python3 old --torii-worker-hook'}]}
+        (self.profile / 'settings.json').write_text(json.dumps({'model': 'x', 'hooks': {'PreToolUse': [older_torii, existing]}}))
         self.fake([{'type': 'result', 'subtype': 'success', 'session_id': self.sid, 'result': 'done'}])
-        result = await asyncio.wait_for(self.run_provider(worker_id=12), 15)
+        for alias, home in (('profile', self.profile), ('other', other)):
+            with self.subTest(account=alias):
+                result = await asyncio.wait_for(self.run_provider(worker_id=12, account_alias=alias), 15)
+                self.assertTrue(result.success, result.error)
+                argv = json.loads(Path(result.log_path).read_text().splitlines()[0])['argv']
+                self.assertIn('--resume', argv)
+                flags = json.loads(argv[argv.index('--settings') + 1])
+                self.assertIs(flags['disableAllHooks'], False)
+                [entry] = flags['hooks']['PreToolUse']
+                self.assertEqual(entry['matcher'], '*')
+                self.assertTrue(entry['hooks'][0]['command'].endswith('secret_guard.py --torii-worker-hook'))
+        self.assertEqual(json.loads((self.profile / 'settings.json').read_text()),
+                         {'model': 'x', 'hooks': {'PreToolUse': [existing]}})
+        self.assertFalse((other / 'settings.json').exists())
+
+    async def test_broken_claude_account_settings_do_not_block_the_worker_guard(self):
+        account = self.profile / 'settings.json'
+        account.write_text('{broken')
+        self.fake([{'type': 'result', 'subtype': 'success', 'session_id': self.sid, 'result': 'done'}])
+        with self.store.db:
+            self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('-1:1',-1,1,'Torii',?,1)",
+                                  (str(self.root),))
+            worker = self.store.db.execute(
+                "INSERT INTO workers (topic,provider,prompt,cwd,workspace,created,updated) "
+                "VALUES ('-1:1','claude','go',?,'{}',1,1)", (str(self.root),)).lastrowid
+        self.runner.opencode_store = self.store
+        for _ in range(2):
+            result = await asyncio.wait_for(self.run_provider(worker_id=worker), 15)
+            self.assertTrue(result.success, result.error)
+        self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT area,code,detail FROM problems')],
+                         [('worker', 'old-hook-cleanup-skipped', 'JSONDecodeError')])
+        argv = json.loads(Path(result.log_path).read_text().splitlines()[0])['argv']
+        [entry] = json.loads(argv[argv.index('--settings') + 1])['hooks']['PreToolUse']
+        self.assertTrue(entry['hooks'][0]['command'].endswith('secret_guard.py --torii-worker-hook'))
+        self.assertEqual(account.read_text(), '{broken')
+
+    async def test_codex_worker_turns_hooks_on_with_the_guard_trust(self):
+        self.fake([{'type': 'thread.started', 'thread_id': self.sid},
+                   {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}},
+                   {'type': 'turn.completed'}])
+        result = await asyncio.wait_for(self.run_provider('codex', worker_id=12), 15)
         self.assertTrue(result.success, result.error)
-        hooks = json.loads(settings.read_text())['hooks']['PreToolUse']
-        self.assertEqual(hooks[0], existing)
-        self.assertEqual(hooks[1]['matcher'], 'Bash|Read|Grep' + ('|Write' if available('docs') else ''))
-        self.assertIn('secret_guard.py', hooks[1]['hooks'][0]['command'])
+        argv = json.loads(Path(result.log_path).read_text().splitlines()[0])['argv']
+        self.assertEqual(argv[1:7], CODEX_GUARD_FIXTURE)
+
+    async def test_codex_only_instructs_workers_to_wait_for_long_commands(self):
+        self.fake([{'type': 'thread.started', 'thread_id': self.sid},
+                   {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}},
+                   {'type': 'turn.completed'}])
+        for worker in (None, 12):
+            with self.subTest(worker=worker):
+                result = await self.run_provider('codex', worker_id=worker)
+                self.assertTrue(result.success, result.error)
+                launch = json.loads(Path(result.log_path).read_text().splitlines()[0])
+                self.assertEqual('one long write_stdin call (yield_time_ms=300000)' in launch['input'],
+                                 worker is not None)
+
+    async def test_claude_only_extends_the_bash_default_for_workers(self):
+        self.binary.write_text('''#!/usr/bin/env python3
+import json,os,sys
+sys.stdin.read()
+print(json.dumps({'type':'result', 'subtype':'success', 'session_id':%r,
+    'result':os.environ['BASH_DEFAULT_TIMEOUT_MS']}))
+''' % self.sid)
+        self.binary.chmod(0o700)
+        with patch.dict(os.environ, {'BASH_DEFAULT_TIMEOUT_MS': '120000'}):
+            for worker, expected in ((None, '120000'), (12, '600000')):
+                with self.subTest(worker=worker):
+                    result = await self.run_provider(worker_id=worker)
+                    self.assertTrue(result.success, result.error)
+                    self.assertEqual(result.text, expected)
 
     async def test_retry_rolls_back_stale_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -212,7 +304,7 @@ for event in events:
             with self.subTest(quota=quota):
                 error = {'detail': 'original detail'}
                 if quota:
-                    error['codex_error_info'] = 'usage_limit_exceeded'
+                    error['code'] = 'quota_limited'
                 self.binary.write_text('''#!/usr/bin/env python3
 import json,subprocess,sys
 sys.stdin.read()
@@ -256,7 +348,7 @@ print(json.dumps({'type': 'turn.failed', 'error': %r}), flush=True)
         self.assertNotIn('--fork-session', log)
         argv = json.loads(log.splitlines()[0])['argv']
         self.assertEqual(argv[argv.index('--effort') + 1], 'medium')
-        self.assertEqual(json.loads(argv[argv.index('--settings') + 1]), {'ultracode': False,
+        self.assertEqual(json.loads(argv[argv.index('--settings') + 1]), {'ultracode': False, 'disableAllHooks': False,
             'claudeMdExcludes': [str(parent / name) for parent in Path.home().parents
                                 for name in ('CLAUDE.md', 'CLAUDE.local.md', '.claude/CLAUDE.md')]})
 
@@ -299,7 +391,7 @@ print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':
                 shared_mcp_path = Path(spec['argv'][-1])
                 self.assertEqual(spec['argv'][-2], '--mcp-config')
                 self.assertNotIn('--strict-mcp-config', spec['argv'])
-                self.assertEqual(shared_mcp_path.parent, self.store.directory)
+                self.assertEqual(shared_mcp_path.parent, self.store.directory / 'shared-mcp')
                 for path in host.iterdir():
                     if path.is_file():
                         self.assertNotIn(value, path.read_text(errors='replace'), path.name)
@@ -562,12 +654,35 @@ print(json.dumps({'type':'result','session_id':sid,'subtype':'success','result':
             self.assertFalse(result.success)
             self.assertNotIn('overageStatus', result.rate_limit_info)
 
+    async def test_claude_error_text_maps_to_shared_worker_codes(self):
+        cases = (('API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+                  'overloaded'),
+                 ('API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}',
+                  'overloaded'),
+                 ('Prompt is too long', 'context_overflow'),
+                 ('API Error: 401 {"type":"error","error":{"type":"authentication_error",'
+                  '"message":"OAuth token has expired."}}', 'auth_failed'),
+                 ('Invalid API key · Please run /login', 'auth_failed'),
+                 ('Claude AI usage limit reached|1900000000', 'quota_limited'),
+                 ("You've hit your limit · resets 3pm", 'quota_limited'),
+                 ('There is an issue with the selected model (x). It may not exist or you may not have access to it. '
+                  'model not found', 'model_unavailable'),
+                 ('Something else went wrong', None))
+        for text, code in cases:
+            with self.subTest(text=text):
+                self.fake([{'type': 'result', 'session_id': self.sid, 'is_error': True, 'result': text}])
+                result = await self.run_provider()
+                self.assertFalse(result.success)
+                self.assertEqual((result.failure_code, result.quota_limited), (code, code == 'quota_limited'))
+        self.fake([{'type': 'result', 'session_id': self.sid, 'is_error': True, 'result': {'unexpected': 1}}])
+        self.assertFalse((await self.run_provider()).success)
+
     async def test_codex_quota_requires_usage_limit_discriminator_and_records_reset(self):
         reset = 9999999999
         for payload in ({'rate_limits': {'primary': {'resets_at': reset}}},
                         {'info': {'rate_limits': {'primary': {'resets_at': reset}}}}):
             self.fake([{'type': 'thread.started', 'thread_id': self.sid}, payload,
-                       {'type': 'turn.failed', 'error': {'codex_error_info': 'usage_limit_exceeded'}}])
+                       {'type': 'turn.failed', 'error': {'code': 'quota_limited'}}])
             result = await self.run_provider('codex')
             self.assertTrue(result.quota_limited)
             self.assertEqual(result.failure_code, 'quota_limited')

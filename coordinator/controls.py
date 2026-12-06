@@ -5,11 +5,9 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
-import os
 import logging
 import re
 import shutil
-import sys
 import time
 from pathlib import Path
 
@@ -65,7 +63,7 @@ def _help(store):
     from .health import _codex, _subscription
     from .extension import optional
     antigravity = optional('antigravity_accounts')
-    sections = [_HELP, _subscription(store), _codex(store) or '**ChatGPT left** (week)\nNo accounts',
+    sections = [_HELP, _subscription(store), _codex(store) or '**ChatGPT left**\nNo accounts',
                 antigravity.health(store) if antigravity else None]
     return '\n\n'.join(filter(None, sections))
 
@@ -220,7 +218,7 @@ def codex_heading(store):
 
 
 def _codex_card(store, alias, active=False):
-    from .codex_accounts import CodexBroker
+    from .codex_accounts import WINDOWS, CodexBroker, window_name
     broker = CodexBroker(store)
     snapshot = broker.snapshot(alias)
     identity = _mapping(snapshot.get('identity'))
@@ -231,12 +229,10 @@ def _codex_card(store, alias, active=False):
     if state == 'not signed in':
         lines.append('Sign in from /accounts.')
     usage = _mapping(snapshot.get('usage'))
-    for key, title in (('five_hour', '5-hour'), ('seven_day', 'Weekly')):
-        window = _mapping(usage.get(key))
-        if _number(window.get('utilization')):
-            lines.append(f"{title}: {_meter(window['utilization'])} · resets in {_until(window.get('resets_at'))}")
-    if not any(_number(_mapping(usage.get(key)).get('utilization')) for key in ('five_hour', 'seven_day')):
-        lines.append('Usage: no data')
+    meters = [(key, _mapping(usage.get(key))) for key in WINDOWS]
+    lines.extend([f"{window_name(key, window).capitalize()}: {_meter(window['utilization'])}"
+                  f" · resets in {_until(window.get('resets_at'))}"
+                  for key, window in meters if _number(window.get('utilization'))] or ['Usage: no data'])
     credits = _mapping(snapshot.get('credits'))
     if credits:
         balance = identity_label(credits.get('balance')) or '0'
@@ -277,7 +273,7 @@ def _change(store, setting, value):
 
 def _project_path(store, value):
     """An absolute folder, or the unique name of a folder in the project catalog."""
-    from .onboarding import _catalog, _existing_path
+    from .onboarding import _catalog
     matches = [entry for entry in _catalog(store) if entry['name'].casefold() == value.casefold()]
     if len(matches) > 1:
         raise Refused('Several projects have that name. Send the full folder path.')
@@ -401,12 +397,10 @@ def _status_card(store, topic_id):
     tags = chat_tags(store, topic_id)
     if tags:
         lines.insert(3, 'Tags: ' + ', '.join(tags))
-    proposed = store.db.execute("SELECT COUNT(*) FROM tasks WHERE topic=? AND status='proposed'", (topic_id,)).fetchone()[0]
-    lines.insert(-1, 'Proposed follow-ups: %d' % proposed)
+    from .records_journal import open_count
+    lines.insert(-1, 'Open items: %d' % open_count(store, topic_id))
     queued = store.db.execute('SELECT COUNT(*) FROM keep_queue q JOIN tasks t ON t.id=q.task WHERE t.topic=?', (topic_id,)).fetchone()[0]
     lines.insert(-1, 'Keep queue: %d' % queued)
-    idle_hours = store.get('idle_trim', 0)
-    lines.insert(-1, 'Idle trim: ' + ('off' if not idle_hours else 'after %s hours' % idle_hours))
     if store.get('setup_problem'):
         lines.append('Setup problem: ' + store.get('setup_problem'))
     if store.get('group_owner_changed'):
@@ -510,17 +504,9 @@ def op_service_updates(store, ctx, enabled):
 
 def op_cleanup_cow_worktrees(store, ctx, enabled):
     _change(store, 'cow_worktrees', enabled)
-    from .workspaces import volume_mounted
-    mounted = '' if volume_mounted(store.directory) else ' The volume is not mounted now, so new trees use git worktree add.'
-    return 'Copy-on-write worktrees are ' + ('on.' if enabled else 'off.') + (mounted if enabled else '')
-
-
-def op_cleanup_idle_trim(store, ctx, enabled, hours=None):
-    if hours is not None and hours < 1:
-        raise Refused('Hours must be one or more.')
-    value = (hours or 24) if enabled else 0
-    _change(store, 'idle_trim', value)
-    return 'Idle trimming is ' + ('off.' if not value else 'on after %d hours.' % value)
+    from .workspaces import volume_available
+    fallback = ' The root is unavailable, so new trees use git worktree add.' if enabled and not volume_available(store.directory) else ''
+    return 'Copy-on-write worktrees are ' + ('on.' if enabled else 'off.') + fallback
 
 
 def _records_provider(remote):
@@ -556,72 +542,6 @@ def op_records_sync(store, ctx, enabled, remote=None, install=None):
         store.put('records_sync_install', install)
     return 'Records push is ' + ('on to install/%s.' % install if enabled else 'off.')
 
-def rebuild_rules(text):
-    """Parse and check the JSON list for the close_saves_rebuildable setting; empty text clears it."""
-    try:
-        rules = json.loads(text) if text.strip() else []
-    except ValueError:
-        raise Refused('Send rebuildable as a JSON list.') from None
-    keys = {'project', 'paths', 'manifest', 'ref', 'command'}
-    if not isinstance(rules, list) or not all(
-            isinstance(rule, dict) and keys <= set(rule) and set(rule) <= keys | {'prefix'}
-            and Path(str(rule['project'])).is_absolute() and isinstance(rule['paths'], list) and rule['paths']
-            and all(isinstance(value, str) and value for value in [*rule['paths'], rule['manifest'], rule['ref'],
-                                                                    rule['command'], rule.get('prefix', 'x')])
-            for rule in rules):
-        raise Refused('Each rebuildable rule needs project (absolute), paths (list), manifest, ref and command; prefix is optional.')
-    return rules
-
-
-def op_cleanup_close_rules(store, ctx, discard_names=None, keep=None, rebuildable=None, requeue=None):
-    from . import close_saves
-    changes = {}
-    if discard_names is not None:
-        names = list(dict.fromkeys(name.strip() for name in discard_names.split(',') if name.strip()))
-        if any(name in ('.', '..') or '/' in name or '\\' in name for name in names):
-            raise Refused('Send discard_names as comma-separated folder or file names without paths.')
-        changes['discard_names'] = names
-    if keep is not None:
-        try:
-            ids = list(dict.fromkeys(int(value.strip()) for value in keep.split(',') if value.strip()))
-        except ValueError:
-            raise Refused('Send keep as comma-separated positive task IDs.') from None
-        if any(task_id <= 0 for task_id in ids):
-            raise Refused('Send keep as comma-separated positive task IDs.')
-        changes['keep'] = ids
-    if rebuildable is not None:
-        changes['rebuildable'] = rebuild_rules(rebuildable)
-    prefixes = []
-    with store.transaction():
-        for name, value in changes.items():
-            _change(store, 'close_saves_' + name, value)
-            if value:
-                prefixes.extend(close_saves.RULES.get(name, ()))
-        requeued = 0
-        if requeue is not False and prefixes:
-            candidates = store.db.execute(f"""SELECT id FROM tasks WHERE copy='held'
-                AND status IN ({','.join('?' for _ in close_saves.CLOSED)}) AND (""" +
-                ' OR '.join('copy_reason LIKE ?' for _ in prefixes) + ')',
-                close_saves.CLOSED + tuple(prefix + '%' for prefix in prefixes)).fetchall()
-            for row in candidates:
-                if not close_saves.kept(store, row['id']):
-                    store.db.execute("UPDATE tasks SET copy='saving',copy_reason=NULL WHERE id=?", (row['id'],))
-                    requeued += 1
-    data = {name: store.get(name, []) for name in ('close_saves_discard_names', 'close_saves_keep', 'close_saves_rebuildable')}
-    data['requeued'] = requeued
-    return Result(True, 'Close-save rules updated. Requeued %d held jobs.' % requeued, data)
-
-
-def op_cleanup_retry(store, ctx, task):
-    from . import close_saves
-    if close_saves.kept(store, task):
-        raise Refused('Task %d is in close_saves_keep. Remove it from keep before retrying.' % task)
-    current = store.task_get(task)
-    if not current or current['status'] not in close_saves.CLOSED:
-        raise Refused('Choose an existing closed job for cleanup.retry.')
-    close_saves.request(store, task)
-    return 'Close save queued for task %d.' % task
-
 
 def op_settings_get(store, ctx):
     from .onboarding import configured_root
@@ -633,14 +553,12 @@ def op_settings_get(store, ctx):
                 records_sync=store.get('records_sync', False) is True,
                 records_sync_remote=store.get('records_sync_remote'),
                 records_sync_install=store.get('records_sync_install'),
-                idle_trim=store.get('idle_trim', 0),
-                close_saves_discard_names=store.get('close_saves_discard_names', []),
-                close_saves_keep=store.get('close_saves_keep', []),
                 session_delete=store.get('session_delete', False) is True,
                 normal_model=store.get('worker_model', 'opus'),
                 codex_enabled=store.get('codex_enabled', True),
                 codex_model=store.get('codex_model'),
                 codex_auto_switch=store.get('codex_auto_switch', False) is True,
+                account_reset_prime=store.get('account_reset_prime', False) is True,
                 telegram_updates_enabled=store.get('telegram_updates_enabled', False) is True,
                 codex_active_account=_codex_active_label(store),
                 coordinator_home_topic=store.get('coordinator_home_topic'),
@@ -699,13 +617,15 @@ def op_account_current(store, ctx):
 
 
 def op_policy_show(store, ctx, topic=None):
-    from .policy import join_layers, layers, torii_instructions
+    from .loadout import topic_for_key
+    from .policy import chat_tags, join_layers, layers, torii_instructions
     row = store.topic(topic) if topic else None
     key = session_key(store, row['cwd'], topic) if row else 'coordinator'
     fixed = torii_instructions(store, key, 'coordinator', create_scratch=False)
     rules = layers(store, key, 'coordinator')
     sizes = '\n'.join('%s: %d bytes' % (name, len(text.encode())) for name, text in [('Torii.md', fixed)] + rules)
-    return sizes + '\n\n' + fixed + '\n\n' + join_layers(rules)
+    tags = ', '.join(chat_tags(store, topic_for_key(store, key))) or 'none'
+    return 'Tags: ' + tags + '\n' + sizes + '\n\n' + fixed + '\n\n' + join_layers(rules)
 
 
 def op_topic_bind(store, ctx, topic, cwd, name, provider=None, session=None, enable=None, source_pid=None):
@@ -903,6 +823,8 @@ def op_policy_chat(store, ctx, topic, message=None, append=None):
         raise Refused('Choose a linked channel first.')
     if topics.lifecycle(store, topic):
         raise Refused('This chat is closing or closed.')
+    if ctx.source == 'mcp' and not row['enabled']:
+        raise Refused('Choose an enabled channel.')
     if message is None:
         raise Refused('Pass message=N for the owner message that asked.')
     topics._asking(store, ctx, message)
@@ -911,13 +833,17 @@ def op_policy_chat(store, ctx, topic, message=None, append=None):
     append = append.strip()
     if not append:
         raise Refused('Supply a chat rule.')
+    if '\n' not in append and not append.startswith(('- ', '* ', '#')):
+        append = '- ' + append
     path = chat_path(store, topic)
     current = path.read_text() if path.exists() else ''
     updated = current.rstrip() + ('\n' if current.strip() else '') + append + '\n'
-    if len(_clean(updated)) > 4000:
+    size = len(_clean(updated))
+    if size > 4000:
         raise Refused('Keep chat rules to 4000 characters. HTML comments do not count.')
     atomic_rule_write(path, updated)
-    return 'Chat rules saved. The agent loads them with its next message.'
+    warning = ' Warning: chat rules are at %d/4000 characters; trim superseded lines before appending more.' % size
+    return 'Chat rules saved. The agent loads them with its next message.' + (warning if size >= 3200 else '')
 
 
 def op_policy_set(store, ctx, text):
@@ -1144,6 +1070,14 @@ def op_account_redeem(store, ctx, message=None):
     return _redeem_codex_account(store, ctx, alias, True)
 
 
+def op_accounts_reset_prime(store, ctx, enabled):
+    _change(store, 'account_reset_prime', enabled is True)
+    if enabled is True:
+        return ('Reset priming is on. When a Claude or ChatGPT account resets its weekly window and sits idle, '
+                'Torii sends one short throwaway message on it, so its next weekly clock starts at once.')
+    return 'Reset priming is off. Idle accounts start their weekly clock at their next real message.'
+
+
 def op_accounts_codex_auto_redeem(store, ctx, accounts=None):
     if ctx.source_worker is not None:
         raise Refused('Codex automatic reset redemption is an owner setting on the local CLI.')
@@ -1212,7 +1146,7 @@ def _grammar(store, topic_id, command, args, text):
     return None
 
 
-def handle_control(store, topic_id: str, message_id: int, text: str, in_place: bool = False) -> bool:
+def handle_control(store, topic_id: str, message_id: int, text: str) -> bool:
     """Handle recognized controls without starting a provider or committing the caller."""
     from . import control_api
     from .control_ui import control_report
@@ -1243,5 +1177,5 @@ def handle_control(store, topic_id: str, message_id: int, text: str, in_place: b
                                  message=message_id).text
     else:
         reply = matched if isinstance(matched, str) else 'Usage: ' + _USAGE[command]
-    control_report(store, topic_id, reply, command, args, message_id, in_place)
+    control_report(store, topic_id, reply, command, args, message_id)
     return True

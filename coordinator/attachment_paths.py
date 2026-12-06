@@ -82,7 +82,7 @@ def attachment_paths(store=None, token_file=None):
             if isinstance(accounts, dict):
                 directories += [Path(profile['config_dir']) for profile in accounts.values()
                                 if isinstance(profile, dict) and profile.get('config_dir')]
-    directories += [state / 'envelope' for state in states]
+    directories += [state / name for state in states for name in ('envelope', 'shared-mcp')]
     files += [state / ('state.sqlite' + suffix) for state in states for suffix in ('', '-wal', '-shm', '-journal')]
     for state in states:
         if state.is_dir():

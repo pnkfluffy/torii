@@ -66,6 +66,7 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.service = Service(self.store, None, self.runner, self.root)
         self.service.workers = self.pool
         self.requests = []
+        self.credit_requests = []
         self.request_headers = []
         self.http_status = 200
         self.response_headers = []
@@ -77,6 +78,11 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         test = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                test.credit_requests.append((self.path, self.headers.get('Authorization'), body))
+                self.do_GET()
+
             def do_GET(self):
                 test.requests.append((self.path, self.headers.get('Authorization')))
                 test.request_headers.append(self.headers)
@@ -248,7 +254,7 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker['status'], 'done')
         result = json.loads(worker['result'])
         self.assertFalse(result['success'])
-        self.assertEqual(result['failure_code'], 'auth')
+        self.assertEqual(result['failure_code'], 'auth_failed')
         self.assertIn(opencode_subscription.ERRORS['subscription_required'], result['error'])
         self.assertFalse(result['quota_limited'])
         self.assertEqual(self.store.get('opencode_account_blocks', {}), {})
@@ -452,6 +458,41 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(used, ['second'])
         self.assertEqual(self.requests, [])
 
+    async def test_credit_probe_requires_a_completion_and_backs_off_to_six_hours(self):
+        host, port = self.server.server_address
+        self.assertTrue(self.call('opencode.account', alias='host', **dict(
+            GENERIC, base_url='http://%s:%d/v1' % (host, port))).ok)
+        key = self.home / '.opencode-accounts/host/key'
+        key.write_text('offline-host-placeholder')
+        key.chmod(0o600)
+        self.assertTrue(self.call('opencode.use', alias='host').ok)
+        broker = self.pool.broker('opencode')
+        now = time.time()
+        with patch('coordinator.opencode_subscription.time.time', return_value=now):
+            broker.record_result('host', RunResult(None, quota_limited=True, failure_code='out_of_credit'))
+        for count, (delay, status, payload) in enumerate((
+                (300, 402, {'error': 'empty'}),
+                (900, 200, {'error': 'empty'}),
+                (3600, 503, {}),
+                (21600, 200, {'choices': []}),
+                (21600, 200, {'choices': [{'message': {'role': 'assistant', 'content': 'OK'}}]}))):
+            self.http_status, self.payload = status, payload
+            self.assertEqual(broker.earliest_reset('host'), now + delay)
+            with patch('coordinator.opencode_subscription.time.time', return_value=now + delay - 1):
+                await opencode_subscription.probe_credit_due(self.store)
+                self.assertEqual(len(self.credit_requests), count)
+            now += delay
+            with patch('coordinator.opencode_subscription.time.time', return_value=now):
+                self.assertFalse(broker.capacity(None))
+                opencode_runtime.record_parent_block(self.store, 'host', 'out_of_credit')
+                await opencode_subscription.probe_credit_due(self.store)
+            self.assertEqual(len(self.credit_requests), count + 1)
+        self.assertTrue(broker.capacity(None))
+        self.assertIsNone(broker.earliest_reset('host'))
+        path, auth, body = self.credit_requests[-1]
+        self.assertEqual((path, auth, body['model'], body['max_tokens']),
+                         ('/v1/chat/completions', 'Bearer offline-host-placeholder', 'example-model', 1))
+
     async def test_usage_reset_and_documented_subscription_limit_text_without_retry_header(self):
         self.scenario(http_error=429, response_body={'error': {'type': 'GoUsageLimitError'}})
         wid = self.spawn()
@@ -607,7 +648,7 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('offline-go-placeholder', worker['result'])
                 if status in (401, 403):
                     self.assertEqual(worker['status'], 'done')
-                    self.assertEqual(result['failure_code'], 'auth')
+                    self.assertEqual(result['failure_code'], 'auth_failed')
                     self.assertIn(expected, result['error'].lower())
                     self.assertEqual(result['error'], 'OpenCode subscription failed: ' + opencode_subscription.ERRORS[
                         'key_invalid' if status == 401 else 'subscription_required'])
@@ -763,5 +804,5 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*self.service.worker_tasks.values())
         worker = self.pool.get(wid)
         self.assertEqual(worker['status'], 'done')
-        self.assertEqual(json.loads(worker['result'])['failure_code'], 'auth')
+        self.assertEqual(json.loads(worker['result'])['failure_code'], 'auth_failed')
         self.assertEqual(self.calls(), [])

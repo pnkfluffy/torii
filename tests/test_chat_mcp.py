@@ -1,14 +1,13 @@
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from coordinator.chat_mcp import migrate, op_chat_mcp, op_tag_mcp, selection, settings_text
+from coordinator.chat_mcp import op_chat_mcp, op_tag_mcp, selection, settings_text
 from coordinator.control_api import Context, Refused, call
 from coordinator.shared_mcp import codex_inherited, codex_launch, codex_selected, read_entries
 from coordinator.store import Store
@@ -73,16 +72,6 @@ class ChatMcpTests(unittest.TestCase):
         result = call(self.store, 'chat.mcp', {'topic': '1:2'})
         self.assertTrue(result.ok, result.text)
         self.assertEqual(result.data['mcp_servers'], ['personal'])
-
-    def test_migration_is_once_and_preserves_existing_settings(self):
-        self.store.put('chat_config:1:2', {'other': 'keep'})
-        self.store.put('chat_config:1:3', {'mcp_servers': [], 'other': 'keep'})
-        migrate(self.store, {'1:2': ['personal'], '1:3': ['work']})
-        self.assertEqual(self.store.get('chat_config:1:2'), {'other': 'keep', 'mcp_servers': ['personal']})
-        self.assertEqual(self.store.get('chat_config:1:3'), {'other': 'keep', 'mcp_servers': []})
-        self.store.put('chat_config:1:2', {'mcp_servers': []})
-        migrate(self.store, {'1:2': ['personal']})
-        self.assertEqual(selection(self.store, '1:2'), [])
 
     def test_chats_inherit_tag_defaults_unless_they_override(self):
         self.store.put('chat_tags:1:2', ['personal_agent'])
@@ -184,66 +173,3 @@ class CodexInheritedTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError) as error:
                 await codex_inherited('codex', {}, '.')
         self.assertNotIn('DUMMY-SECRET', str(error.exception))
-
-
-class SharedMcpUpgradeTests(unittest.TestCase):
-    """A Torii 2.0 install shared local-overrides.json shared_mcp_servers with every chat."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.home = self.root / 'home'
-        self.home.mkdir()
-        env = patch.dict(os.environ, {'HOME': str(self.home)})
-        env.start()
-        self.addCleanup(env.stop)
-        self.overrides = self.root / 'local-overrides.json'
-        path = patch('coordinator.accounts.LOCAL_OVERRIDES_PATH', self.overrides)
-        path.start()
-        self.addCleanup(path.stop)
-        self.entry = {'type': 'http', 'url': 'https://example.invalid/mcp', 'headers': {'Authorization': 'DUMMY'}}
-        (self.home / '.claude.json').write_text(json.dumps({'mcpServers': {'example-mcp': self.entry}}))
-
-    def version_2_0(self, name, *settings):
-        directory = self.root / name
-        directory.mkdir()
-        db = sqlite3.connect(directory / 'state.sqlite')
-        db.executescript((Path(__file__).parent / 'fixtures/store-2.0.sql').read_text())
-        db.executemany('INSERT INTO settings(key,value) VALUES (?,?)', settings)
-        db.commit()
-        db.close()
-        return directory
-
-    def open(self, directory):
-        store = Store(directory)
-        self.addCleanup(store.close)
-        return store
-
-    def test_upgrade_keeps_the_shared_servers_in_every_existing_chat(self):
-        self.overrides.write_text(json.dumps({'shared_mcp_servers': ['example-mcp', 'torii'],
-                                              'account_switch_thresholds': {}}))
-        directory = self.version_2_0('state')
-        store = self.open(directory)
-        for topic in ('-1001073001:2', '-1001073001:7'):
-            self.assertEqual(selection(store, topic), ['example-mcp'])
-            self.assertEqual(read_entries(store, topic=topic), {'example-mcp': self.entry})
-        op_chat_mcp(store, Context(), '-1001073001:7', '[]')
-        store.close()
-        store = self.open(directory)
-        self.assertEqual(selection(store, '-1001073001:7'), [])
-        self.assertEqual(selection(store, '-1001073001:2'), ['example-mcp'])
-
-    def test_upgrade_without_shared_servers_selects_nothing(self):
-        for index, content in enumerate((None, '{}', '{"shared_mcp_servers": "example-mcp"}', 'not json')):
-            with self.subTest(content=content):
-                if content is not None:
-                    self.overrides.write_text(content)
-                store = self.open(self.version_2_0('state-' + str(index)))
-                self.assertEqual(selection(store, '-1001073001:2'), [])
-                self.assertIsNone(store.get('chat_mcp_initial_v1'))
-
-    def test_an_install_that_already_migrated_keeps_its_selections(self):
-        self.overrides.write_text(json.dumps({'shared_mcp_servers': ['example-mcp']}))
-        store = self.open(self.version_2_0('state', ('chat_mcp_initial_v1', 'true')))
-        self.assertEqual(selection(store, '-1001073001:2'), [])

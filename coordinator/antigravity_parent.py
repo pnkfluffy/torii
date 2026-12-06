@@ -1,6 +1,6 @@
 """A persistent Antigravity chat agent with Torii tools on agy's ACP server.
 
-The chat agent runs like an Antigravity worker without the write boundary: the official
+The chat agent runs like an Antigravity worker: the official
 `agy acp --dangerously-skip-permissions` in the account home. Torii's rules go in as the
 session's system prompt. The Torii MCP server and the chat's MCP servers go in as ACP mcpServers.
 """
@@ -14,7 +14,7 @@ import re
 import time
 import uuid
 
-from . import antigravity_accounts, antigravity_runtime, native_ids, parent_state, reactions
+from . import antigravity_accounts, antigravity_runtime, native_ids, parent_replies, parent_state, problems, reactions
 from .acp_protocol import AcpProtocol
 from .native_protocol import RunControl
 from .opencode_parent import AcpParentSession, mcp_servers as torii_servers, ready_path, wait_mcp_ready
@@ -28,6 +28,8 @@ from .scrub import Scrubber
 ROW = re.compile(r'\bmessage=(\d+) kind=')
 TOOL = re.compile(r'Run mcp_torii_([A-Za-z0-9_]+)\Z')
 QUOTA_FAILURES = ('quota_limited', 'refusal')
+SIGNED_OUT = ('login_required', 'auth_failed')
+CAPACITY_RETRY_DELAYS = (15, 30, 60)
 
 
 def account(store, key, model):
@@ -57,7 +59,7 @@ def pick_problem(store):
     return None
 
 
-def journal_rows(lines):
+def journal_rows(lines, retry=None):
     """The message rows whose envelopes went out in a journaled prompt."""
     rows = set()
     for line in lines:
@@ -68,7 +70,10 @@ def journal_rows(lines):
         if isinstance(event, dict) and event.get('method') == 'session/prompt':
             for part in (event.get('params') or {}).get('prompt') or []:
                 if isinstance(part, dict) and isinstance(part.get('text'), str):
-                    rows.update(int(row) for row in ROW.findall(part['text']))
+                    sent = {int(row) for row in ROW.findall(part['text'])}
+                    if retry and event['id'] <= retry['turn']:
+                        sent.difference_update(retry['rows'])
+                    rows.update(sent)
     return rows
 
 
@@ -109,10 +114,6 @@ def parent_root(store, key):
     return root
 
 
-def quota_text(text):
-    return text.lstrip().startswith('⚠') and any(marker in text.lower() for marker in antigravity_runtime.QUOTA_MARKERS)
-
-
 class AntigravityParentSession(AcpParentSession):
     provider = 'antigravity'
 
@@ -128,7 +129,8 @@ class AntigravityParentSession(AcpParentSession):
         self._monitor_task = self._stop_task = None
         self.closed = self.rejected = self.busy = self.turn_open = self.switched = False
         self.stale = self.outdated = self.resume_failed = self._stopping = False
-        self._parent_retiring = self._recovery_uncertain = self._quota = False
+        self._parent_retiring = self._recovery_uncertain = False
+        self._quota_hold = None
         self.switch = self._failure = None
         self._turn_rows, self._unreplayed, self._lost, self._relaunch_rows = set(), set(), set(), set()
         self._rows = {}
@@ -151,6 +153,11 @@ class AntigravityParentSession(AcpParentSession):
             raise BlockingIOError('Coordinator already has an attached client')
         session = cls(store, runner, on_turn, receipt_timeout, key)
         agent = parent_state.effective_agent(store, key, 'antigravity')
+        recovery = store.get(key + '_antigravity_executor_retry') or {}
+        if recovery.get('stage') == 'host' and not recovery.get('checked'):
+            await antigravity_accounts.refresh_models(store, recovery['account'])
+            with store.db:
+                store.put(key + '_antigravity_executor_retry', dict(recovery, checked=True))
         alias = account(store, key, agent['model'])
         binary = antigravity_accounts.binary(store)
         prompt = instructions + '\nCurrent usage policy:\n' + chat_policy(store, key)
@@ -167,6 +174,11 @@ class AntigravityParentSession(AcpParentSession):
         attached = None
         try:
             attached = await parent_state.attach(session, saved_host, digest)
+            if attached and recovery.get('host') == session.host_id:
+                await session._close_attempt()
+                with store.db:
+                    store.put(key + '_host', None)
+                attached = None
             if attached:
                 session.usage_policy = None
             for attempt in range(2):
@@ -177,11 +189,14 @@ class AntigravityParentSession(AcpParentSession):
                     ready = ready_path(servers)
                     healthy = ready is not None and ready.is_file()
                     session._turn_rows = set(store.get(key + '_turn') or [])
-                    session._rows = {str(anchor): members for anchor, members in
-                                     message_row_groups(store, session._turn_rows).items()}
-                    queued = session._turn_rows - journal_rows(session.process.written_lines())
+                    retry = session.capacity_retry()
+                    sent = journal_rows(session.process.written_lines(),
+                                        retry if retry.get('host') == session.host_id else None)
+                    queued = session._turn_rows - sent
                     store.requeue_messages(queued)
                     session._track(session._turn_rows - queued)
+                    session._rows = {str(anchor): members for anchor, members in
+                                     message_row_groups(store, session._turn_rows).items()}
                     fresh = request is not None and request['method'] == 'session/new'
                 else:
                     if reattach_only:
@@ -223,6 +238,8 @@ class AntigravityParentSession(AcpParentSession):
                     session._monitor_task = asyncio.create_task(session._monitor())
                     effort = saved_host.get('effort') if attached else agent['effort']
                     await session.protocol.start('', cwd, fresh, session.model, thread_options={'effort': effort})
+                    if session.rejected and session.stale:
+                        return session
                     if session.protocol.terminal:
                         session.resume_failed = session.protocol.failure == 'session_missing'
                         if session.resume_failed:
@@ -278,6 +295,52 @@ class AntigravityParentSession(AcpParentSession):
                 tokens[name] = tokens.get(name, 0) + value
         self.store.put(self.key + '_antigravity', dict(saved, tokens=tokens))
 
+    def _retry_executor(self, rows):
+        key = self.key + '_antigravity_executor_retry'
+        saved = self.store.get(key) or {}
+        same_model = (saved.get('account'), saved.get('model')) == (self.account_alias, self.model)
+        stage = {'host': 'session', 'session': 'exhausted'}.get(saved.get('stage') if same_model else None, 'host')
+        enabled = bool(rows) and parent_state.topic_enabled(self.store, self.key)
+        with self.store.db:
+            problems.record(self.store, 'coordinator', 'antigravity-executor-error',
+                            'model=%s recovery=%s' % (self.model, stage), every=300,
+                            topic=parent_state.key_topic(self.store, self.key), scope=(self.key, stage))
+            if not enabled or stage == 'exhausted':
+                return False
+            self.store.put(key, {'host': self.host_id, 'account': self.account_alias,
+                                 'model': self.model, 'stage': stage})
+            if stage == 'session':
+                self.store.put(self.key + '_session', None)
+            self._turn_rows -= rows
+            self.store.put(self.key + '_turn', sorted(self._turn_rows))
+            self.store.requeue_messages(rows)
+        self.stale = True
+        return True
+
+    def capacity_retry(self):
+        saved = self.store.get(self.key + '_antigravity_capacity_retry') or {}
+        return saved if saved.get('model') == self.model else {}
+
+    def _retry_capacity(self, turn, rows):
+        saved = self.capacity_retry()
+        attempts = saved['attempts'] if rows.intersection(saved.get('rows', ())) else 0
+        if attempts >= len(CAPACITY_RETRY_DELAYS):
+            return False
+        delay = CAPACITY_RETRY_DELAYS[attempts]
+        tracked = self._turn_rows - rows
+        with self.store.transaction():
+            problems.record(self.store, 'coordinator', 'antigravity-capacity-retry',
+                            'model=%s attempt=%d delay=%ds' % (self.model, attempts + 1, delay), every=300,
+                            topic=parent_state.key_topic(self.store, self.key), scope=self.key)
+            self.store.put(self.key + '_antigravity_capacity_retry', {
+                'host': self.host_id, 'turn': turn, 'model': self.model, 'rows': sorted(rows),
+                'attempts': attempts + 1, 'retry_after': time.time() + delay})
+            self.store.put(self.key + '_turn', sorted(tracked))
+            self.store.requeue_messages(rows)
+            parent_replies.abandoned(self, turn)
+        self._turn_rows = tracked
+        return True
+
     def _apply_event(self, event, replay=False):
         kind = event.get('type')
         if kind == 'activity' and not replay:
@@ -287,34 +350,62 @@ class AntigravityParentSession(AcpParentSession):
                     reactions.parent_tools(self.store, self._prompt_rows(),
                         [{'type': 'tool_use', 'name': 'mcp__torii__' + match[1]}])
         elif kind == 'turn.completed':
-            rows = {row for wire in event['messages'] for row in self._rows.get(wire, ())}
+            turn, wires = event['turn_id'], event['messages']
+            rows = {row for wire in wires for row in self._rows.get(wire, ())}
+            saved = self.capacity_retry()
+            if saved.get('host') == self.host_id and turn <= saved['turn']:
+                rows.difference_update(saved['rows'])
             text = event.get('text') or ''
-            billed = any(value for name, value in (event.get('usage') or {}).items() if name.endswith('_tokens'))
-            limited = not replay and not billed and quota_text(text)
+            failure = event.get('failure')
+            executor = failure == 'model_unavailable'
+            capacity = failure == 'overloaded'
+            active = not replay and not self._stopping
+            retry = executor and active and self._retry_executor(rows)
+            capacity_retry = capacity and active and bool(rows) and self._retry_capacity(turn, rows)
+            if capacity_retry:
+                for wire in wires:
+                    self.control.forget_receipt(wire)
+            limited = failure in QUOTA_FAILURES + SIGNED_OUT
+            if capacity and active and rows and not capacity_retry:
+                self.store.messages_confirm(rows, 'received', settle_notices=False)
             with self.store.db:
-                if not replay and not limited:
-                    if not self._stopping:
-                        from .parent_replies import completed
-                        completed(self, event['turn_id'], rows, text)
+                if not (limited or executor or capacity):
+                    self.store.settle_restart_notices(rows)
+                if not (replay or limited or retry or capacity_retry):
+                    if active and rows.intersection(saved.get('rows', ())):
+                        self.store.put(self.key + '_antigravity_capacity_retry', None)
+                    if active and failure:
+                        parent_replies.failed(self, turn, rows, failure, 'model=%s' % self.model)
+                    elif active:
+                        parent_replies.completed(self, turn, rows, text, used_tools=event['used_tools'])
+                        if self.store.get(self.key + '_antigravity_executor_retry'):
+                            self.store.put(self.key + '_antigravity_executor_retry', None)
                     reactions.finish_turn(self.store, rows)
                 if not replay:
                     self._count(event.get('usage'))
-                self._track(self._turn_rows - rows)
+                if not (retry or capacity_retry):
+                    self._track(self._turn_rows - rows)
             self._rows = {wire: members for wire, members in self._rows.items() if members.isdisjoint(rows)}
             self.busy = self.turn_open = bool(self._turn_rows)
             self._recovery_uncertain = False
             self.last_turn_at = time.monotonic()
-            if limited:
-                self._quota = True
-                self._failure = 'quota_limited'
-                asyncio.create_task(self._hold())
+            if retry:
+                self.relaunch()
+            elif limited and not replay:
+                self._failure = failure
+                self.error['message'] = text
+                if failure in SIGNED_OUT:
+                    antigravity_accounts.record_signed_out(self.store, self.account_alias)
+                else:
+                    self._quota_hold = asyncio.create_task(self._hold())
                 self.relaunch(rows)
 
     async def _hold(self):
         """Hold the account until its usage resets, as a refused worker run does."""
         try:
             await antigravity_accounts.AntigravityBroker(self.store).record_result(
-                self.account_alias, RunResult(self.session_id, quota_limited=True))
+                self.account_alias, RunResult(self.session_id, quota_limited=True,
+                                              failure_detail=str(self.error.get('message') or '')))
         except Exception as error:
             self._problem('accounts', 'antigravity-usage-failed', type(error).__name__)
 
@@ -341,8 +432,9 @@ class AntigravityParentSession(AcpParentSession):
                 self._failure = self._failure or 'disconnected'
             if self.protocol.failure not in (None, 'owner_stopped', 'disconnected'):
                 self._failure = self.protocol.failure
-            if self._failure in QUOTA_FAILURES and not self._quota:
-                self._quota = True
+            if self._quota_hold is not None:
+                await self._quota_hold
+            elif self._failure in QUOTA_FAILURES:
                 await self._hold()
 
     async def _monitor(self):
@@ -373,6 +465,8 @@ class AntigravityParentSession(AcpParentSession):
             return await self.control.steer(wire, text)
         finally:
             self._sending -= 1
+            if self.stale and self.idle():
+                self.relaunch()
 
     def movable(self):
         return (parent_state.selection_changed(self) or self.stale or self.outdated or

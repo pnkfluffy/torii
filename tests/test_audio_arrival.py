@@ -84,9 +84,11 @@ class AudioArrivalTests(unittest.IsolatedAsyncioTestCase):
         return await settle(self.started.get())
 
     async def drain(self):
-        await self.service.feed_once()
-        await settle(asyncio.gather(*self.service.feed_tasks.values()))
-        await self.service.feed_once()
+        async def feed_pending():
+            while await self.service.feed_once() or self.service.feed_tasks:
+                await asyncio.gather(*set(self.service.feed_tasks.values()))
+
+        await settle(feed_pending())
 
     async def test_accept_starts_transcription_before_feed_and_deduplicates(self):
         request = await self.accept(2)

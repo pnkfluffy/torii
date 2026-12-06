@@ -30,10 +30,26 @@ BOT = 'torii_test_bot'
 FAKE = '''#!/usr/bin/python3
 import json
 import os
+from pathlib import Path
 import sys
 
 home = os.environ['CLAUDE_CONFIG_DIR']
 marker = os.path.join(home, 'fake-login')
+if sys.argv[1:3] == ['plugin', 'marketplace']:
+    Path(home, 'pstack-ref').write_text(sys.argv[4].rsplit('#v', 1)[1])
+    print('{}')
+    sys.exit(0)
+if sys.argv[1:3] == ['plugin', 'install']:
+    plugins = Path(home, 'plugins')
+    install = plugins / 'pstack'
+    skill = install / 'skills/poteto-mode/SKILL.md'
+    skill.parent.mkdir(parents=True)
+    skill.touch()
+    (plugins / 'installed_plugins.json').write_text(json.dumps({'plugins': {sys.argv[3]: [
+        {'scope': sys.argv[5], 'version': Path(home, 'pstack-ref').read_text(), 'installPath': str(install)}
+    ]}}))
+    print('{}')
+    sys.exit(0)
 if sys.argv[1:] == ['auth', 'status']:
     status = {'loggedIn': os.path.exists(marker)}
     if os.environ.get('FAKE_EMAIL'):
@@ -205,6 +221,8 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
         folder = Path(self.calls()[0]['home'])
         self.assertEqual(folder.parent, self.accounts)
         self.assertTrue(folder.name.startswith('.torii-'))
+        from coordinator.claude_settings import PSTACK_VERSION, pstack_versions
+        self.assertEqual(pstack_versions('claude', folder), [PSTACK_VERSION])
         self.assertEqual(self.store.get('accounts')['Jane-Doe-work'], {'config_dir': str(folder), 'enabled': True})
         from coordinator.accounts import account_label
         self.assertEqual(account_label(self.store, 'Jane-Doe-work'), EMAIL)
@@ -350,13 +368,13 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get('accounts')['other']['config_dir'], str(self.accounts / 'other'))
         self.assertTrue(old.is_dir())
 
-    def test_registered_empty_claude_folder_is_never_removed(self):
+    async def test_registered_empty_claude_folder_is_never_removed(self):
         old = self.register_profile()
         record = self.add('Jane')
         directory = Path(record['config_dir'])
         directory.mkdir()
-        driver = SignIns(self.store)
-        driver.succeed(dict(record, created=True), {'email': EMAIL})
+        driver = SignIns(self.store, str(self.fake))
+        await driver.succeed(dict(record, created=True), {'email': EMAIL})
         self.assertFalse(driver.remove_folder(dict(record, created=True)))
         self.assertTrue(directory.is_dir())
         self.assertTrue(old.is_dir())
@@ -377,15 +395,15 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
                          'You signed in as %s, not carol@example.com. Torii added %s as a new account. '
                          'carol@example.com is still signed out.' % (EMAIL, EMAIL))
 
-    def test_different_signed_in_claude_email_discards_empty_new_folder(self):
+    async def test_different_signed_in_claude_email_discards_empty_new_folder(self):
         self.register_profile(email='carol@example.com')
         self.register_profile('other', logged_in=True)
         original = self.store.get('accounts')
         record = self.add('Jane')
         directory = Path(record['config_dir'])
         directory.mkdir()
-        self.driver = SignIns(self.store)
-        self.driver.succeed(dict(record, created=True), {'email': EMAIL})
+        self.driver = SignIns(self.store, str(self.fake))
+        await self.driver.succeed(dict(record, created=True), {'email': EMAIL})
         self.assertEqual(self.store.get('accounts'), original)
         self.assertFalse(directory.exists())
         self.assertIsNone(self.store.get(KEY))

@@ -4,19 +4,16 @@ import asyncio
 import contextlib
 import fcntl
 import hashlib
-import json
 import logging
 import os
 from pathlib import Path
 import shutil
 import signal
-import stat
 import subprocess
 import tempfile
 import time
-import uuid
 
-from . import extension, host_os, scan_process
+from . import extension, host_os
 from .host_os import delete_tree_background as delete_tree
 from .host_os import move_to_trash, trash_directory
 
@@ -27,7 +24,6 @@ DEFAULT_BRANCH_TTL = 300
 _DEFAULT_BRANCHES = {}
 GIT_TIMEOUT = 30
 CLEANUP_INTERVAL = 60 * 60
-LOCK_TURN = 0.1
 COW_FOLDER = 'cow-worktrees'
 COW_MIN_FREE = 5 * 1024 ** 3
 COW_MIN_SHARE = 0.10
@@ -37,13 +33,13 @@ WORKTREE_OPERATIONS = ('rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PIC
                        'REVERT_HEAD', 'BISECT_LOG', 'BISECT_START', 'sequencer')
 
 
-def _cleanup_problem(store, code, detail, level=logging.WARNING):
+def _cleanup_problem(store, code, detail):
     from . import problems
     try:
         if store is None:
             logger.warning('worktree cleanup problem code=%s detail=%s', code, detail)
         else:
-            problems.record(store, 'workspaces', code, detail, level=level, every=CLEANUP_INTERVAL)
+            problems.record(store, 'workspaces', code, detail, every=CLEANUP_INTERVAL)
     except Exception as error:
         try:
             logger.warning('worktree cleanup problem reporting failed code=%s type=%s', code, type(error).__name__)
@@ -158,21 +154,20 @@ def _resolved_git_dir(cwd, value):
     return (path if path.is_absolute() else Path(cwd) / path).resolve()
 
 
-async def _validate_existing(source_root, target, branch, *, timeout=None):
+async def _validate_existing(source_root, target, branch):
     if not target.is_dir():
         raise RuntimeError(f'Workspace path collision: {target}')
-    code, root_text = await _git(target, 'rev-parse', '--show-toplevel', check=False, timeout=timeout)
+    code, root_text = await _git(target, 'rev-parse', '--show-toplevel', check=False)
     if code or Path(root_text).resolve() != target.resolve():
         raise RuntimeError(f'Workspace path collision: {target}')
-    _, source_common = await _git(source_root, 'rev-parse', '--git-common-dir', timeout=timeout)
-    _, target_common = await _git(target, 'rev-parse', '--git-common-dir', timeout=timeout)
+    _, source_common = await _git(source_root, 'rev-parse', '--git-common-dir')
+    _, target_common = await _git(target, 'rev-parse', '--git-common-dir')
     if _resolved_git_dir(source_root, source_common) != _resolved_git_dir(target, target_common):
         raise RuntimeError(f'Workspace belongs to another repository: {target}')
-    code, current_branch = await _git(target, 'symbolic-ref', '--quiet', '--short', 'HEAD',
-                                     check=False, timeout=timeout)
+    code, current_branch = await _git(target, 'symbolic-ref', '--quiet', '--short', 'HEAD', check=False)
     if code or current_branch != branch:
         raise RuntimeError(f'Workspace branch collision: expected {branch}')
-    _, head = await _git(target, 'rev-parse', 'HEAD', timeout=timeout)
+    _, head = await _git(target, 'rev-parse', 'HEAD')
     return head
 
 
@@ -310,12 +305,9 @@ def cow_root(state_dir):
     return Path(state_dir).resolve() / COW_FOLDER
 
 
-def _mounted(path):
-    return host_os.mount_point(path)
-
-
-def volume_mounted(state_dir):
-    return _mounted(cow_root(state_dir))
+def volume_available(state_dir):
+    volume = extension.optional('cow_volume')
+    return volume is not None and volume.prepare(cow_root(state_dir))
 
 
 def on_volume(state_dir, path):
@@ -323,14 +315,9 @@ def on_volume(state_dir, path):
 
 
 def check_volume(state_dir, path):
-    """Refuse work on a volume tree while the volume is absent, so an empty mount point never reads as a cleared copy."""
-    if on_volume(state_dir, path) and not volume_mounted(state_dir):
-        raise ValueError('the copy-on-write worktree volume is not mounted')
-
-
-def volume_side(state_dir, path, name):
-    """Return the folder that holds moved data of path on path's own filesystem."""
-    return cow_root(state_dir) / ('.' + name) if on_volume(state_dir, path) else Path(state_dir) / name
+    """Keep worktree data and registrations while the prepared root is unavailable."""
+    if on_volume(state_dir, path) and not volume_available(state_dir):
+        raise ValueError('the copy-on-write worktree root is unavailable')
 
 
 def trash_for(state_dir, path):
@@ -352,14 +339,48 @@ def _workspace_target(state_dir, task_id, saved_cwd=None):
     return cow if os.path.lexists(cow) else plain
 
 
-def staged_copy(stage, record):
-    return Path(record['copy']) if 'copy' in record else stage / 'copy'
+def directory(path, anchor):
+    """Make path and each missing folder between it and anchor, refusing a symbolic link on the way."""
+    path, anchor = Path(path), Path(anchor).resolve()
+    current = anchor
+    for part in path.relative_to(anchor).parts:
+        if part in ('.', '..'):
+            raise ValueError('Unsafe saved path')
+        current = current / part
+        current.mkdir(mode=0o700, exist_ok=True)
+        if current.is_symlink() or not current.is_dir():
+            raise ValueError('Symbolic link in owned folder')
+    return path
 
 
-def stage_fields(state_dir, target, stage):
-    if not on_volume(state_dir, target):
-        return {}
-    return {'copy': str(cow_root(state_dir) / '.worktree-deletions' / stage.name / 'copy')}
+@contextlib.contextmanager
+def job_lock(state_dir, task_id, busy):
+    """Hold the job's spawn lock without waiting, so cleanup never judges a job folder while a worker spawns.
+    Raise busy when the other side holds it."""
+    folder = Path(state_dir) / 'locks'
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(str(folder / ('job-%d.lock' % task_id)), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise busy from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def scratch(store, task_id=None, topic=None, create=False):
+    """The scratch folder of a job, or of a chat when task_id is None. A job folder is made under the spawn lock."""
+    path = store.directory / 'scratch' / ('task-' + str(task_id) if task_id is not None else 'topic-' + str(topic))
+    if '/' in path.name or path.parent != store.directory / 'scratch':
+        raise ValueError('Invalid scratch path')
+    if create:
+        from .control_api import Refused
+        with job_lock(store.directory, task_id, Refused('This job is being cleaned up. Retry shortly.')) \
+                if task_id is not None else contextlib.nullcontext():
+            directory(path, store.directory)
+    return path
 
 
 def _cow_space(state_dir):
@@ -383,14 +404,14 @@ async def _plain_worktree(project_root, target, commit, branch, new_branch):
     return target
 
 
-async def _new_tree_target(state_dir, task_id, store):
-    """A new job's tree is on the copy-on-write volume only while the volume is mounted and has room."""
+async def _new_tree_target(state_dir, task_id):
+    """Use the prepared copy-on-write root while it has free space."""
     plain, cow = _workspace_targets(state_dir, task_id)
-    if not volume_mounted(state_dir):
+    if not volume_available(state_dir):
         return plain
     reason = await asyncio.to_thread(_cow_space, state_dir)
     if reason:
-        _cleanup_problem(store, 'cow-worktree-fallback', reason)
+        logger.info('cow-worktree-fallback: %s', reason)
         return plain
     return cow
 
@@ -411,23 +432,6 @@ async def _clear_failed_tree(state_dir, project_root, target, commit, branch, ne
         await _git(project_root, 'update-ref', '-d', 'refs/heads/' + branch, commit, check=False, timeout=GIT_TIMEOUT)
 
 
-async def _make_detached_worktree(store, repository, target, commit):
-    """Try the job tree maker while the caller holds the repository lock."""
-    state_dir = store.directory
-    if store.get('cow_worktrees', False) is not True and not on_volume(state_dir, target):
-        return False
-    maker = extension.optional('tree_maker')
-    if maker is None:
-        return False
-    records = await _worktree_records(repository, timeout=GIT_TIMEOUT)
-    if any(Path(record['worktree']) == target for record in records):
-        return False
-    made = await maker.make(state_dir, repository, target, commit, None, False, store, lock_held=True)
-    if made is None:
-        await _clear_failed_tree(state_dir, repository, target, commit, None, False)
-    return made is not None
-
-
 def _saved_workspace_relative(target, saved_cwd):
     saved = Path(saved_cwd)
     if not saved.is_absolute() or saved.resolve() != saved:
@@ -438,16 +442,15 @@ def _saved_workspace_relative(target, saved_cwd):
         raise ValueError('The saved job worktree is not its original task folder.') from error
 
 
-async def _finish_workspace(store, task_id, project_root, identity, target, branch, rebuilt, rebuild_started, start):
+async def _finish_workspace(store, task_id, project_root, target, branch, rebuilt, rebuild_started, start):
     commit = await _validate_existing(project_root, target, branch)
-    if store is not None:
-        from .close_saves import restore
-        restored = await restore(store, task_id, target, Path(identity['project_key']))
-        if rebuilt or restored:
-            start['rebuilt'] = True
-            with store.db:
-                store.db.execute('UPDATE task_iterations SET rebuild_seconds=? WHERE task=? AND k=(SELECT iteration FROM tasks WHERE id=?)',
-                                 (time.monotonic() - rebuild_started, task_id, task_id))
+    if store is not None and rebuilt:
+        from . import cleanup
+        await cleanup.restore(store, task_id, target)
+        start['rebuilt'] = True
+        with store.db:
+            store.db.execute('UPDATE task_iterations SET rebuild_seconds=? WHERE task=? AND k=(SELECT iteration FROM tasks WHERE id=?)',
+                             (time.monotonic() - rebuild_started, task_id, task_id))
     return commit
 
 
@@ -482,18 +485,14 @@ async def prepare_task_workspace(project_cwd: Path, state_dir: Path, task_id: in
         project_root = Path(identity['project_root'])
         relative_cwd = (relative_saved if relative_saved is not None else
                         Path(identity['cwd']).relative_to(project_root))
-        await _async_recover_staged_registrations(state_dir, identity['project_key'], store=store)
         start = {'base_ref': 'HEAD', 'fetched': False}
         if saved_cwd is not None and target.is_symlink():
             raise RuntimeError(f'Workspace path collision: {target}')
-        if store is not None and saved_cwd is not None:
-            from .close_saves import rebuild_branch
-            saved_branch, restored = await rebuild_branch(store, task_id, target, Path(identity['project_key']))
-            if saved_branch:
-                branch = saved_branch
-                rebuilt = restored
         if not target.exists():
             rebuilt = saved_cwd is not None
+            if rebuilt:
+                from . import cleanup
+                branch = await asyncio.to_thread(cleanup.saved_branch, task_id, project_root) or branch
             records = await _worktree_records(project_root, check=saved_cwd is not None)
             for record in records:
                 existing = Path(record['worktree'])
@@ -503,7 +502,7 @@ async def prepare_task_workspace(project_cwd: Path, state_dir: Path, task_id: in
             if saved_cwd is None:
                 start = await _start_point(project_root, base)
                 if cow:
-                    target, pending = await _new_tree_target(state_dir, task_id, store), start['base_commit']
+                    target, pending = await _new_tree_target(state_dir, task_id), start['base_commit']
                 else:
                     await _plain_worktree(project_root, target, start['base_commit'], branch, True)
             else:
@@ -523,18 +522,20 @@ async def prepare_task_workspace(project_cwd: Path, state_dir: Path, task_id: in
                 else:
                     await _plain_worktree(project_root, target, None, branch, False)
         if pending is None:
-            start['base_commit'] = await _finish_workspace(store, task_id, project_root, identity, target, branch,
+            start['base_commit'] = await _finish_workspace(store, task_id, project_root, target, branch,
                                                            rebuilt, rebuild_started, start)
     if pending is not None:
         new_branch = saved_cwd is None
+        check_volume(state_dir, target)
         made = None if maker is None else await maker.make(state_dir, project_root, target, pending, branch, new_branch, store)
         async with _repository_lock(state_dir, lock_key):
+            check_volume(state_dir, target)
             if made is None:
                 await _clear_failed_tree(state_dir, project_root, target, pending, branch, new_branch)
                 if new_branch:
                     target = Path(state_dir).resolve() / 'worktrees' / target.name
                 await _plain_worktree(project_root, target, pending, branch, new_branch)
-            start['base_commit'] = await _finish_workspace(store, task_id, project_root, identity, target, branch,
+            start['base_commit'] = await _finish_workspace(store, task_id, project_root, target, branch,
                                                            rebuilt, rebuild_started, start)
     workspace_cwd = target / relative_cwd
     workspace_cwd.mkdir(parents=True, exist_ok=True)
@@ -579,396 +580,3 @@ async def _registered_git_directory(repository, target, *, timeout=None):
 def _workspace_operation(git_dir):
     return next((name for name in WORKTREE_OPERATIONS
                  if (git_dir / name).exists() or (git_dir / name).is_symlink()), None)
-
-
-def _save_deletion(stage, record):
-    temporary = stage / 'record.tmp'
-    with temporary.open('w') as handle:
-        json.dump(record, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    temporary.replace(stage / 'record.json')
-    fd = os.open(str(stage), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-async def _save_deletion_bounded(store, stage, record):
-    try:
-        await scan_process.run_async(_save_deletion, stage, record)
-    except Exception as error:
-        _cleanup_problem(store, 'closed-copy-record-write-failed', type(error).__name__)
-        raise scan_process.ScanError('worktree deletion record write failed') from error
-
-
-def _prepare_deletion_stage(state_dir, stage, record):
-    root = Path(state_dir) / 'worktree-deletions'
-    preparing = Path(state_dir) / 'worktree-deletion-preparing'
-    if stage.parent != root or root.is_symlink() or preparing.is_symlink():
-        raise ValueError('Unsafe deletion stage path')
-    root.mkdir(mode=0o700, exist_ok=True)
-    preparing.mkdir(mode=0o700, exist_ok=True)
-    temporary = preparing / (stage.name + '-' + uuid.uuid4().hex)
-    temporary.mkdir(mode=0o700)
-    _save_deletion(temporary, record)
-    if stage.exists() or stage.is_symlink():
-        raise ValueError('Deletion stage already exists')
-    if 'copy' in record:
-        copy = Path(record['copy'])
-        if copy != cow_root(state_dir) / '.worktree-deletions' / stage.name / 'copy':
-            raise ValueError('Unsafe volume deletion stage path')
-        copy.parent.parent.mkdir(mode=0o700, exist_ok=True)
-        if copy.parent.parent.is_symlink():
-            raise ValueError('Unsafe volume deletion stage path')
-        copy.parent.mkdir(mode=0o700)
-    temporary.rename(stage)
-    for directory in (preparing, root):
-        fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    return stage
-
-
-async def async_prepare_deletion_stage(store, stage, record):
-    check_volume(store.directory, record.get('copy'))
-    try:
-        return await scan_process.run_async(_prepare_deletion_stage, store.directory, Path(stage), record)
-    except Exception as error:
-        _cleanup_problem(store, 'closed-copy-record-write-failed', type(error).__name__)
-        raise scan_process.ScanError('worktree deletion stage preparation failed') from error
-
-
-def _check_finalization_stage(stage):
-    if not stat.S_ISDIR(stage.lstat().st_mode):
-        raise ValueError('Deletion finalization stage is not a directory')
-    with os.scandir(stage) as entries:
-        for entry in entries:
-            if entry.name not in ('record.json', 'record.tmp') or not entry.is_file(follow_symlinks=False):
-                raise ValueError('Deletion finalization stage contains unexpected data')
-
-
-def _move_finalization_stage(state_dir, stage):
-    root = Path(state_dir) / 'worktree-deletion-finalizing'
-    if stage.parent != Path(state_dir) / 'worktree-deletions' or root.is_symlink():
-        raise ValueError('Unsafe deletion finalization path')
-    _check_finalization_stage(stage)
-    root.mkdir(mode=0o700, exist_ok=True)
-    destination = root / stage.name
-    if destination.exists() or destination.is_symlink():
-        raise ValueError('Deletion finalization stage already exists')
-    stage.rename(destination)
-    return destination
-
-
-def _scan_finalization_stages(state_dir):
-    root = Path(state_dir) / 'worktree-deletion-finalizing'
-    try:
-        info = root.lstat()
-    except FileNotFoundError:
-        return []
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError('Deletion finalization folder is not a directory')
-    stages = sorted(root.iterdir())
-    for stage in stages:
-        _check_finalization_stage(stage)
-    return stages
-
-
-def _remove_volume_stage(record):
-    folder = Path(record['copy']).parent
-    if os.path.lexists(folder / 'copy'):
-        raise ValueError('Staged volume copy still exists')
-    with contextlib.suppress(FileNotFoundError):
-        folder.rmdir()
-
-
-async def _finish_stage(store, stage, options, record):
-    if 'copy' in record:
-        _require_mount(record)
-        await scan_process.run_async(_remove_volume_stage, record)
-    moved = await scan_process.run_async(_move_finalization_stage, store.directory, stage)
-    await delete_tree(moved, **options)
-    with store.db:
-        store.db.execute('DELETE FROM settings WHERE key=?', ('closed_copy_finalized:' + stage.name,))
-
-
-async def _recover_finalization_stages(store):
-    """Finish each half-deleted stage. True once none is left waiting after a failure."""
-    from . import sweeps
-
-    async def finish(stage):
-        await delete_tree(stage)
-        with store.db:
-            store.db.execute('DELETE FROM settings WHERE key=?', ('closed_copy_finalized:' + stage.name,))
-    try:
-        stages = await scan_process.run_async(_scan_finalization_stages, store.directory)
-    except Exception as error:
-        _cleanup_problem(store, 'closed-copy-finalization-failed', sweeps.describe(error))
-        return False
-    await sweeps.arun(store, 'closed-copy-finalization', stages, finish, area='workspaces', key=lambda stage: stage.name)
-    return not any(sweeps.waiting(store, 'closed-copy-finalization', stage.name) for stage in stages)
-
-
-async def _account_completed_stage(store, stage, record):
-    from . import close_saves
-    key = 'closed_copy_finalized:' + stage.name
-    if store.db.execute('SELECT 1 FROM settings WHERE key=?', (key,)).fetchone():
-        return True
-    if 'space_k' in record:
-        task = {'id': record['task'], 'iteration': record['space_k']}
-        stamp = close_saves.checkpoint_stamp(store, task)
-        phase, saved = await close_saves.async_load(store, task)
-        saved.setdefault('freed', dict.fromkeys(('copy', 'deps', 'extras', 'prune'), 0))
-        saved['freed']['copy'] += record['removed']['bytes'] - saved['freed']['deps']
-        encoded = await close_saves.async_encode_checkpoint(store, saved)
-    with store.db:
-        if not store.db.in_transaction:
-            store.db.execute('BEGIN IMMEDIATE')
-        if store.db.execute('SELECT 1 FROM settings WHERE key=?', (key,)).fetchone():
-            return True
-        if 'space_k' in record:
-            if not close_saves.references_current(store, stamp):
-                return False
-            store.db.execute('UPDATE task_iterations SET bytes_freed=COALESCE(bytes_freed,0)+? WHERE task=? AND k=?',
-                             (record['removed']['bytes'], record['task'], record['space_k']))
-            close_saves.checkpoint_encoded(store, task, phase, encoded)
-        else:
-            store.put('closed_copy_state:' + str(record['task']), {'state': 'gone', 'reason': ''})
-        store.put(key, True)
-    return True
-
-
-def _deletion_stages(state_dir, on_error=None):
-    root = Path(state_dir) / 'worktree-deletions'
-    try:
-        try:
-            root_info = root.lstat()
-        except FileNotFoundError:
-            return
-        if not stat.S_ISDIR(root_info.st_mode):
-            raise ValueError('Deletion staging folder is not a directory')
-        stages = sorted(root.iterdir())
-    except (OSError, ValueError) as error:
-        if on_error:
-            on_error(root, error)
-        return
-    for stage in stages:
-        try:
-            info = stage.lstat()
-            if not stat.S_ISDIR(info.st_mode):
-                raise ValueError('Deletion stage is not a directory')
-            pathname = stage / 'record.json'
-            fd = os.open(str(pathname), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd) as handle:
-                info = os.fstat(handle.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError('Deletion stage record is not a regular file')
-                record = json.load(handle)
-            if (not isinstance(record, dict)
-                    or any(type(record.get(key)) is not int for key in ('task', 'number'))
-                    or any(not isinstance(record.get(key), str) for key in ('target', 'repository', 'git_dir', 'branch'))
-                    or type(record.get('detached')) is not bool
-                    or not isinstance(record.get('git_inode'), list) or len(record['git_inode']) != 2
-                    or any(type(value) is not int for value in record['git_inode'])
-                    or not isinstance(record.get('ignored'), list)
-                    or any(not isinstance(value, str) for value in record['ignored'])
-                    or not isinstance(record.get('removed'), dict)
-                    or any(type(record['removed'].get(key)) is not int or record['removed'][key] < 0
-                           for key in ('bytes', 'files'))):
-                raise ValueError('Staged deletion record is incomplete')
-            targets = _workspace_targets(state_dir, record['task'])
-            if Path(record['target']) not in targets:
-                raise ValueError('Staged deletion has an unsafe task path')
-            if (('copy' in record) != (Path(record['target']) == targets[1]) or 'copy' in record
-                    and record['copy'] != str(cow_root(state_dir) / '.worktree-deletions' / stage.name / 'copy')):
-                raise ValueError('Staged deletion has an unsafe copy path')
-            git_dir = Path(record['git_dir'])
-            if git_dir.parent != Path(record['repository']) / 'worktrees':
-                raise ValueError('Staged deletion has an unsafe Git data path')
-            yield stage, record
-        except FileNotFoundError as error:
-            if stage.exists() or stage.is_symlink():
-                if on_error:
-                    on_error(stage, error)
-        except Exception as error:
-            if on_error:
-                on_error(stage, error)
-
-
-def _scan_deletion_stages(state_dir):
-    invalid = [None, 0]
-    def record_error(stage, error):
-        if invalid[0] is None:
-            invalid[0] = (stage, type(error).__name__, str(error)[:500])
-        invalid[1] += 1
-    return list(_deletion_stages(state_dir, on_error=record_error)), invalid
-
-
-async def _async_deletion_stages(state_dir, store=None):
-    try:
-        stages, invalid = await scan_process.run_async(_scan_deletion_stages, Path(state_dir))
-    except Exception as error:
-        _cleanup_problem(store, 'closed-copy-scan-failed', type(error).__name__)
-        raise scan_process.ScanError('worktree deletion scan failed') from error
-    representative, count = invalid
-    if representative is not None:
-        stage, kind, detail = representative
-        _cleanup_problem(store, 'closed-copy-record-invalid',
-                         str(stage) + ': ' + detail + ' invalid_records=' + str(count))
-        raise scan_process.ScanError('worktree deletion record is invalid')
-    if store is not None:
-        stages = [(stage, record) for stage, record in stages
-                  if not store.get('closed_copy_retired:' + stage.name, False)]
-    return stages
-
-
-async def async_deletion_stages(store):
-    return await _async_deletion_stages(store.directory, store)
-
-
-def _require_mount(record):
-    if 'copy' in record and not _mounted(Path(record['copy']).parents[2]):
-        raise ValueError('the copy-on-write worktree volume is not mounted')
-
-
-def _detach_staged(stage, record):
-    if record['detached'] or not staged_copy(stage, record).is_dir():
-        return
-    git_dir = Path(record['git_dir'])
-    if not (stage / 'git').exists():
-        try:
-            info = git_dir.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            if (info.st_dev, info.st_ino) != tuple(record['git_inode']) or not stat.S_ISDIR(info.st_mode):
-                raise ValueError('Staged deletion Git data folder changed')
-            if (git_dir / 'gitdir').read_text().strip() != str(Path(record['target']) / '.git'):
-                raise ValueError('Staged deletion Git registration changed')
-            git_dir.rename(stage / 'git')
-    record['detached'] = True
-    _save_deletion(stage, record)
-
-
-def _detach_scan_stage(stage, record):
-    _detach_staged(stage, record)
-    return stage, record
-
-
-async def _async_detach_staged(stage, record, store=None):
-    try:
-        _, updated = await scan_process.run_async(_detach_scan_stage, stage, record)
-        return updated
-    except Exception as error:
-        _cleanup_problem(store, 'closed-copy-recovery-failed', type(error).__name__)
-        raise scan_process.ScanError('worktree registration recovery failed') from error
-
-
-async def async_detach_staged(store, stage, record):
-    return await _async_detach_staged(stage, record, store)
-
-
-async def _async_recover_staged_registrations(state_dir, repository, store=None):
-    stages = await _async_deletion_stages(state_dir, store)
-    recovered = []
-    for stage, record in stages:
-        if record['repository'] != str(repository):
-            continue
-        if record.get('restoring'):
-            _cleanup_problem(store, 'closed-copy-recovery-failed', 'restoration is incomplete')
-            raise scan_process.ScanError('worktree restoration is incomplete')
-        if record['detached']:
-            continue
-        recovered.append((stage, await _async_detach_staged(stage, record, store)))
-    return recovered
-
-
-async def async_recover_staged_registrations(store, repository):
-    return await _async_recover_staged_registrations(store.directory, repository, store)
-
-
-async def _delete_stage(store, stage, record):
-    """Delete one staged copy. A failure keeps its reason on the stage and on the job, then goes to the sweep."""
-    from . import close_saves
-    try:
-        if store.db.execute('SELECT 1 FROM settings WHERE key=?', ('closed_copy_finalized:' + stage.name,)).fetchone():
-            await _finish_stage(store, stage, {}, record)
-            return
-        async with _repository_lock(store.directory, record['repository']):
-            record = await async_detach_staged(store, stage, record)
-        if not record['detached']:
-            await _finish_stage(store, stage, {}, record)
-            return
-        options = {'paced': True} if 'space_k' in record else {}
-        async with _repository_lock(store.directory, record['repository']):
-            if not await close_saves.verify_staged(store, stage, record):
-                return
-        await delete_tree(staged_copy(stage, record), progress=record['removed'], **options)
-        if 'space_k' in record:
-            await delete_tree(stage / 'git', progress=record['removed'], **options)
-        else:
-            await delete_tree(stage / 'git')
-        await _save_deletion_bounded(store, stage, record)
-        if not await _account_completed_stage(store, stage, record):
-            return
-        await _finish_stage(store, stage, options, record)
-    except Exception as error:
-        reason = ' '.join(str(error).splitlines()) or type(error).__name__
-        record['error'] = reason
-        if stage.exists():
-            await _save_deletion_bounded(store, stage, record)
-        if isinstance(error, close_saves.ParkInUse):
-            task = store.task_get(record['task'])
-            if task and task['iteration'] == record['space_k']:
-                close_saves.hold(store, task, error)
-            raise
-        with store.db:
-            if not store.db.execute('SELECT 1 FROM settings WHERE key=?',
-                                    ('closed_copy_finalized:' + stage.name,)).fetchone():
-                store.put('closed_copy_state:' + str(record['task']),
-                          {'state': 'staged', 'reason': reason, 'stage': str(stage)})
-        raise
-    logger.info('worktree cleanup deleted job=%s folder=%s bytes=%s files=%s ignored=%s',
-                record['number'], record['target'], record['removed']['bytes'],
-                record['removed']['files'], json.dumps(record['ignored']))
-
-
-async def cleanup_closed_copies(store, *, sweep=False, retry_failed=True):
-    """One service consumer drains durable events and crash leftovers without an age limit."""
-    from . import close_saves, sweeps
-
-    async with _repository_lock(store.directory, 'closed-copy-deletion'):
-        if not await _recover_finalization_stages(store):
-            return False
-        try:
-            await async_deletion_stages(store)
-        except scan_process.ScanError:
-            return False
-        if sweep:
-            await close_saves.retry_holds(store)
-        deadline = time.monotonic() + close_saves.DRAIN_SECONDS
-        more = await close_saves.drain(store)
-    while more and time.monotonic() < deadline:
-        await asyncio.sleep(LOCK_TURN)
-        async with _repository_lock(store.directory, 'closed-copy-deletion'):
-            more = await close_saves.drain(store)
-    if more:
-        logger.info('close save drain paused at its %s s budget; the rest waits for the next pass',
-                    close_saves.DRAIN_SECONDS)
-    async with _repository_lock(store.directory, 'closed-copy-deletion'):
-        store.db.commit()
-        try:
-            stages = await async_deletion_stages(store)
-        except scan_process.ScanError:
-            return False
-        await sweeps.arun(store, 'closed-copy-delete', [
-            (stage, record) for stage, record in stages
-            if 'space_k' in record or not record.get('error') or sweep and retry_failed],
-            lambda item: _delete_stage(store, *item), area='workspaces', key=lambda item: item[0].name,
-            refs=lambda item: {'task': item[1]['task']})
-        await close_saves.finish(store)
-        return more and close_saves.pending(store)

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from coordinator import control_api, mcp, updates
+from coordinator import control_api, github, mcp, updates
 from tests.test_service import TOPIC
 from tests.test_waits_review import WaitReviewSupport
 
@@ -23,6 +23,7 @@ PR = 'https://github.com/example/widget/pull/12'
 
 def pull_request(number=12, state='OPEN', checks='PENDING', auto_merge=False):
     return {'number': number, 'url': 'https://github.com/example/widget/pull/%d' % number,
+            'isCrossRepository': False,
             'state': state, 'title': 'Sample change', 'mergedAt': '2026-10-01T00:00:00Z' if state == 'MERGED' else None,
             'mergeCommit': {'oid': SHA} if state == 'MERGED' else None,
             'autoMergeRequest': {'enabledAt': '2026-10-01T00:00:00Z'} if auto_merge else None,
@@ -38,11 +39,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.now = 10000
         self.responses = {12: pull_request()}
         self.github = AsyncMock(side_effect=self.github_reply)
-        runner = self.store.code_requests
-        if runner is None:
-            from coordinator import github
-            runner = github
-        self.github_patch = patch.object(runner, 'run_github', self.github)
+        self.github_patch = patch.object(github, 'run_github', self.github)
         self.github_patch.start()
         self.addCleanup(self.github_patch.stop)
 
@@ -61,46 +58,46 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                              pr='https://github.com/example/widget/pull/%d' % number, until=until, **params)
         return task, wait
 
+    def merged_pr(self, task, number=12, **params):
+        return dict(pull_request(number, state='MERGED', **params), headRefName='torii/task-%d' % task['id'])
+
     async def poll(self, now=None):
         with patch('coordinator.waits.time.time', return_value=self.now if now is None else now):
             await self.service.waits_once()
 
-    def assert_opened(self, task, wait, outcome, text):
+    def assert_ready(self, task, wait, outcome, text):
         self.assertEqual((self.store.wait_get(wait['id'])['state'], self.store.wait_get(wait['id'])['outcome']),
                          ('fired', outcome))
         current = self.store.task_get(task['id'])
-        self.assertEqual((current['status'], current['iteration']), ('open', 1))
-        iteration = self.store.task_iterations(task['id'])[-1]
-        callback = self.store.db.execute('SELECT * FROM messages WHERE id=?', (iteration['origin'],)).fetchone()
-        self.assertEqual((iteration['opened_by'], iteration['wait'], callback['kind']), ('wait', wait['id'], 'callback'))
-        self.assertIn('Job %d.1 opened: %s' % (task['number'], text), callback['text'])
+        self.assertEqual((current['status'], current['iteration']), ('open', 0))
+        fired = self.store.wait_get(wait['id'])
+        callback = self.store.db.execute('SELECT * FROM messages WHERE id=?', (fired['fired_by'],)).fetchone()
+        self.assertEqual(callback['kind'], 'callback')
+        self.assertIn('Job %d is ready: %s' % (task['number'], text), callback['text'])
 
     async def test_green_opens_and_wakes_once(self):
         task, wait = self.arm_pr()
         self.responses[12] = pull_request(checks='SUCCESS')
         await self.poll()
         await self.poll()
-        self.assert_opened(task, wait, 'green', 'PR #12 checks passed')
+        self.assert_ready(task, wait, 'green', 'PR #12 checks passed')
         self.assertEqual(len(self.callbacks()), 1)
         self.assertTrue(self.service.wake('feed').is_set())
         self.assertEqual(self.github.await_count, 1)
 
-    async def test_red_opens_and_queues_declared_worker(self):
-        task, wait = self.arm_pr(then_provider='codex', then_prompt='Fix CI', then_model='gpt-6.1-sol',
-                                 then_effort='max', then_work='research')
+    async def test_red_opens_and_wakes_coordinator(self):
+        task, wait = self.arm_pr()
         self.responses[12] = pull_request(checks='FAILURE')
         await self.poll()
-        self.assert_opened(task, wait, 'red', 'PR #12 CI failed (check lint)')
-        workers = [dict(row) for row in self.store.db.execute('SELECT * FROM workers')]
-        self.assertEqual([(row['status'], row['iteration'], row['prompt']) for row in workers], [('queued', 1, 'Fix CI')])
-        self.assertIn('Worker %d queued.' % workers[0]['id'], self.callbacks()[0]['text'])
+        self.assert_ready(task, wait, 'red', 'PR #12 CI failed (check lint)')
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM workers').fetchone()[0], 0)
+        self.assertIn('Decide the next step.', self.callbacks()[0]['text'])
 
     async def test_until_merged_queue_failure_keeps_merge_ask_armed(self):
         task = self.job()
         ask = '#12 merged by the queue: note the merge sha, close job'
         with patch('coordinator.waits.time.time', return_value=self.now):
-            wait = self.wait(task, kind='pr', pr=PR, until='merged', ask=ask,
-                             then_provider='codex', then_prompt='Record the merge')
+            wait = self.wait(task, kind='pr', pr=PR, until='merged', ask=ask)
         reply = pull_request(checks='FAILURE')
         reply['commits']['nodes'][0]['commit']['statusCheckRollup']['contexts']['nodes'] = [
             {'__typename': 'StatusContext', 'context': 'queue/status', 'state': 'FAILURE'}]
@@ -139,7 +136,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         task, wait = self.arm_pr(task, until='merged', next={'kind': 'torii_update'})
         self.responses[12] = pull_request(checks='FAILURE')
         await self.poll()
-        self.responses[12] = pull_request(state='MERGED', checks='FAILURE')
+        self.responses[12] = self.merged_pr(task, checks='FAILURE')
         await self.poll(self.now + 60)
         current = self.store.wait_get(wait['id'])
         self.assertEqual((current['state'], current['outcome']), ('fired', 'merged'))
@@ -151,7 +148,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
 
     async def test_merged_settles_merged_finish_with_round_proof(self):
         task, wait = self.arm_pr(until='merged')
-        self.responses[12] = pull_request(state='MERGED')
+        self.responses[12] = self.merged_pr(task)
         await self.poll()
         await self.poll()
         current = self.store.task_get(task['id'])
@@ -164,11 +161,88 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         proof = self.store.wait_get(wait['id'])['detail']['proof']
         self.assertEqual((proof['url'], proof['mergeCommit']['oid']), (PR, SHA))
 
+    async def test_merge_closes_job_for_its_own_branch(self):
+        for number, branch in ((12, 'torii/task-{id}/kit'), (13, 'torii/ci-{id}-checks'), (14, 'legacy/task-{id}-fix')):
+            with self.subTest(branch=branch):
+                task, wait = self.arm_pr(number=number, until='merged')
+                self.responses[number] = dict(pull_request(number, state='MERGED'),
+                                              headRefName=branch.format(id=task['id']))
+                await self.poll()
+                self.assertEqual(self.store.task_get(task['id'])['status'], 'done')
+                self.assertEqual(self.store.wait_get(wait['id'])['outcome'], 'merged')
+
+    async def test_merge_of_another_job_branch_wakes_without_stamping(self):
+        self.store.task_update(self.job('PR owner')['id'], pr=PR)
+        for number, until in ((12, 'checks'), (13, 'merged')):
+            with self.subTest(until=until):
+                task, wait = self.arm_pr(number=number, until=until)
+                self.responses[number] = dict(pull_request(number, state='MERGED'),
+                                              headRefName='torii/task-9112-revert-2256')
+                await self.poll()
+                self.assert_ready(task, wait, 'merged', 'PR #%d merged' % number)
+                self.assertIsNone(self.store.task_get(task['id'])['pr'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_stamps').fetchone()[0], 0)
+
+    async def test_merge_on_an_unclaimed_branch_resumes_the_job_without_claiming_the_pr(self):
+        task, wait = self.arm_pr(until='merged')
+        self.responses[12] = dict(pull_request(state='MERGED'), headRefName='fix/dependency')
+        await self.poll()
+        self.assert_ready(task, wait, 'merged', 'PR #12 merged')
+        self.assertIsNone(self.store.task_get(task['id'])['pr'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_stamps').fetchone()[0], 0)
+
+    async def test_declared_pr_owns_an_ordinary_branch(self):
+        task = self.job()
+        result = self.call('tasks.update', task=task['id'], pr='https://github.com/Example/Widget/pull/12')
+        self.assertTrue(result.ok, result.text)
+        task, wait = self.arm_pr(task, until='merged')
+        self.responses[12] = dict(pull_request(state='MERGED'), headRefName='fix/ordinary')
+        await self.poll()
+        self.assertEqual(self.store.task_get(task['id'])['status'], 'done')
+        self.assertEqual(self.store.wait_get(wait['id'])['outcome'], 'merged')
+
+    async def test_fork_branch_name_cannot_claim_a_job(self):
+        task, wait = self.arm_pr(until='merged')
+        self.responses[12] = dict(self.merged_pr(task), isCrossRepository=True)
+        await self.poll()
+        self.assert_ready(task, wait, 'merged', 'PR #12 merged')
+        self.assertIsNone(self.store.task_get(task['id'])['pr'])
+
+    async def test_an_old_wait_pr_link_is_not_ownership(self):
+        task = self.job()
+        with self.store.transaction():
+            self.store.task_row_write(task['id'], {'pr': PR})
+        task, wait = self.arm_pr(task, until='merged')
+        self.responses[12] = dict(pull_request(state='MERGED'), headRefName='fix/dependency')
+        await self.poll()
+        self.assert_ready(task, wait, 'merged', 'PR #12 merged')
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_stamps').fetchone()[0], 0)
+
+    async def test_dependency_ci_branch_reopens_watcher_even_if_it_names_the_pr(self):
+        owner = self.job('PR owner')
+        task = self.job('Dependency watcher')
+        self.store.task_update(task['id'], pr=PR)
+        task, wait = self.arm_pr(task, until='merged')
+        self.responses[12] = dict(pull_request(state='MERGED'), headRefName='torii/ci-%d-dependency' % owner['id'])
+        await self.poll()
+        self.assert_ready(task, wait, 'merged', 'PR #12 merged')
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_stamps').fetchone()[0], 0)
+
+    async def test_a_second_pr_claim_cannot_close_an_ordinary_branch_wait(self):
+        task = self.job()
+        self.store.task_update(task['id'], pr=PR)
+        task, wait = self.arm_pr(task, until='merged')
+        self.store.task_update(self.job('Ambiguous claim')['id'], pr='https://github.com/Example/Widget/pull/12')
+        self.responses[12] = dict(pull_request(state='MERGED'), headRefName='fix/ordinary')
+        await self.poll()
+        self.assert_ready(task, wait, 'merged', 'PR #12 merged')
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_stamps').fetchone()[0], 0)
+
     async def test_verified_merge_close_gets_no_finish_reminder(self):
         task = self.job()
         self.store.task_update(task['id'], finish='merged')
         task, wait = self.arm_pr(task, until='merged')
-        self.responses[12] = pull_request(state='MERGED')
+        self.responses[12] = self.merged_pr(task)
         await self.poll()
         self.assertEqual(self.store.task_get(task['id'])['status'], 'done')
         self.assertEqual(self.service.jobs.finish_reminders(TOPIC), 0)
@@ -178,7 +252,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         task = self.job()
         self.store.task_update(task['id'], finish='live')
         task, wait = self.arm_pr(task, until='merged', next={'kind': 'torii_update'})
-        self.responses[12] = pull_request(state='MERGED')
+        self.responses[12] = self.merged_pr(task)
         await self.poll()
         self.assertEqual((self.store.task_get(task['id'])['status'], self.store.task_get(task['id'])['iteration']), ('waiting', 0))
         armed = self.store.waits_list()
@@ -196,13 +270,13 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                 task, wait = self.arm_pr(task, until='merged')
                 self.responses[12] = pull_request(state='MERGED')
                 await self.poll()
-                self.assert_opened(task, wait, 'merged', 'PR #12 merged')
+                self.assert_ready(task, wait, 'merged', 'PR #12 merged')
 
     async def test_closed_unmerged_opens_without_a_merge_stamp(self):
         task, wait = self.arm_pr(until='merged')
         self.responses[12] = pull_request(state='CLOSED')
         await self.poll()
-        self.assert_opened(task, wait, 'closed_unmerged', 'PR #12 closed without merging')
+        self.assert_ready(task, wait, 'closed_unmerged', 'PR #12 closed without merging')
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_stamps').fetchone()[0], 0)
 
     async def test_pending_three_hours_gives_checks_stuck(self):
@@ -211,7 +285,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         await self.poll(self.now + 3 * 3600 - 1)
         self.assertEqual(self.store.wait_get(wait['id'])['state'], 'armed')
         await self.poll(self.now + 3 * 3600 + 300)
-        self.assert_opened(task, wait, 'checks_stuck', 'PR #12 checks have been pending for 3 hours')
+        self.assert_ready(task, wait, 'checks_stuck', 'PR #12 checks have been pending for 3 hours')
 
     async def test_failure_backs_off_fifteen_minutes_without_firing(self):
         task, wait = self.arm_pr()
@@ -264,7 +338,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         await self.poll()
         self.assertEqual([self.store.wait_get(item['id'])['state'] for item in (merged, checks)], ['armed', 'armed'])
         self.assertEqual(self.callbacks(), [])
-        self.responses[13] = pull_request(13, state='MERGED')
+        self.responses[13] = self.merged_pr(second, 13)
         await self.poll(self.now + 60)
         self.assertEqual(self.store.task_get(second['id'])['status'], 'done')
         self.assertEqual(self.store.task_get(first['id'])['status'], 'waiting')
@@ -338,7 +412,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         with patch('coordinator.__main__.calling_app', return_value='Fixture program'), redirect_stdout(output):
             self.assertEqual(ctl(args, self.store), 0)
         self.assertEqual(json.loads(output.getvalue())['data']['fired'], [wait['id']])
-        self.assert_opened(task, wait, 'seen', 'Signal sample.deploy received')
+        self.assert_ready(task, wait, 'seen', 'Signal sample.deploy received')
         self.assertTrue(control_api.call(self.store, 'pending.signal', {'name': 'sample.deploy'}).ok)
         self.assertEqual(len(self.callbacks()), 1)
 
@@ -361,23 +435,23 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.wait_get(bad['id'])['state'], 'armed')
         self.assertEqual(self.store.task_get(first['id'])['status'], 'waiting')
         self.assertEqual(len(self.store.task_iterations(first['id'])), 1)
-        self.assert_opened(second, good, 'green', 'PR #13 checks passed')
+        self.assert_ready(second, good, 'green', 'PR #13 checks passed')
         self.assertEqual(len(self.callbacks()), 1)
         self.assertEqual(self.store.wait_get(bad['id'])['next_check'], self.now + 900)
 
-    async def test_shared_pr_wait_settles_each_finish_without_an_extra_round(self):
+    async def test_shared_pr_wait_settles_only_the_owner_and_resumes_the_other_job(self):
         merged = self.job('Merge finish')
         live = self.job('Live finish')
         self.store.task_update(live['id'], finish='live')
         merged, first = self.arm_pr(merged, until='merged', next={'kind': 'torii_update'}, key='shared-pr')
         live, joined = self.arm_pr(live, until='merged', next={'kind': 'torii_update'}, key='shared-pr')
         self.assertEqual(first['id'], joined['id'])
-        self.responses[12] = pull_request(state='MERGED')
+        self.responses[12] = self.merged_pr(merged)
         await self.poll()
         self.assertEqual(self.github.await_count, 1)
-        self.assertEqual([self.store.task_get(task['id'])['status'] for task in (merged, live)], ['done', 'waiting'])
-        self.assertEqual([self.store.task_get(task['id'])['iteration'] for task in (merged, live)], [0, 0])
-        self.assertEqual([(item['kind'], len(item['jobs'])) for item in self.store.waits_list()], [('torii_update', 1)])
+        self.assertEqual(self.store.task_get(merged['id'])['status'], 'done')
+        self.assert_ready(live, joined, 'merged', 'PR #12 merged')
+        self.assertEqual(self.store.waits_list(), [])
 
     async def test_each_wait_has_its_own_due_time_in_a_repository_batch(self):
         first, older = self.arm_pr()
@@ -409,6 +483,9 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.github.await_count, 2)
         self.assertEqual([self.store.wait_get(item['id'])['state'] for item in (a, b)], ['armed', 'armed'])
         self.assertTrue(all(call.args[0][:3] == ['gh', 'api', 'graphql'] for call in self.github.await_args_list))
+        for call in self.github.await_args_list:
+            query = next(arg[6:] for arg in call.args[0] if arg.startswith('query='))
+            self.assertIn('headRefName', query)
 
     async def test_incomplete_merge_proof_never_settles(self):
         task, wait = self.arm_pr(until='merged')
@@ -428,20 +505,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
             {'__typename': 'StatusContext', 'context': 'legacy-ci', 'state': 'ERROR'}]
         self.responses[12] = reply
         await self.poll()
-        self.assert_opened(task, wait, 'red', 'PR #12 CI failed (check legacy-ci)')
-
-    async def test_update_declared_live_check_opens_and_queues_worker(self):
-        task = self.job('Live check')
-        self.store.task_update(task['id'], finish='live')
-        wait = self.wait(task, kind='torii_update', commit=SHA,
-                         then_provider='codex', then_prompt='Check the running release')
-        self.service.updater.commit = RUNNING
-        with patch('coordinator.updates.git', return_value=''):
-            await self.service.waits_started()
-        self.assert_opened(task, wait, 'landed', 'Torii update containing %s is running' % SHA[:12])
-        worker = self.store.db.execute('SELECT status,iteration FROM workers').fetchone()
-        self.assertEqual(tuple(worker), ('queued', 1))
-        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_stamps').fetchone()[0], 0)
+        self.assert_ready(task, wait, 'red', 'PR #12 CI failed (check legacy-ci)')
 
     async def test_update_hook_also_fires_after_recovered_success(self):
         self.service.updater.commit = RUNNING
@@ -499,28 +563,39 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.wait_get(wait['id'])['outcome'], 'seen')
         self.assertEqual(self.store.db.execute('SELECT state FROM service_requests WHERE id=?', (request,)).fetchone()[0], 'done')
 
-    async def test_public_waits_use_the_same_bounded_github_helper(self):
-        from coordinator import github
+    async def test_poll_uses_bounded_github_helper(self):
         task, wait = self.arm_pr()
         self.responses[12] = pull_request(checks='SUCCESS')
-        with patch.object(self.store, 'code_requests', None), patch.object(github, 'run_github', self.github):
-            await self.poll()
+        await self.poll()
         self.assertEqual(self.github.await_count, 1)
-        self.assert_opened(task, wait, 'green', 'PR #12 checks passed')
+        self.assert_ready(task, wait, 'green', 'PR #12 checks passed')
 
     async def test_merge_of_replaced_pr_opens_without_settling_the_current_pr(self):
-        task, wait = self.arm_pr(until='merged')
-        self.assertEqual(self.store.task_get(task['id'])['pr'], PR)
+        task = self.job()
+        self.store.task_update(task['id'], pr=PR)
+        task, wait = self.arm_pr(task, until='merged')
         current = 'https://github.com/example/widget/pull/13'
         self.store.task_update(task['id'], pr=current)
+        self.responses[12] = self.merged_pr(task)
+        await self.poll()
+        self.assert_ready(task, wait, 'merged', 'PR #12 merged')
+        self.assertEqual(self.store.task_get(task['id'])['pr'], current)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_stamps').fetchone()[0], 0)
+
+    async def test_wait_on_different_pr_keeps_existing_pr_and_opens_on_merge(self):
+        task = self.job()
+        current = 'https://github.com/example/widget/pull/13'
+        self.store.task_update(task['id'], pr=current)
+        task, wait = self.arm_pr(task, until='merged')
+        pr_at_arm = self.store.task_get(task['id'])['pr']
         self.responses[12] = pull_request(state='MERGED')
         await self.poll()
-        self.assert_opened(task, wait, 'merged', 'PR #12 merged')
+        self.assertEqual(pr_at_arm, current)
+        self.assert_ready(task, wait, 'merged', 'PR #12 merged')
         self.assertEqual(self.store.task_get(task['id'])['pr'], current)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_stamps').fetchone()[0], 0)
 
     async def test_shared_runner_timeout_kills_and_reaps_only_its_child(self):
-        from coordinator import github
         self.github_patch.stop()
         process = SimpleNamespace(returncode=None, communicate=AsyncMock(side_effect=asyncio.TimeoutError()),
                                   kill=lambda: None, wait=AsyncMock(return_value=0))
@@ -546,6 +621,23 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.task_get(task['id'])['status'], 'open')
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM waits').fetchone()[0], 0)
 
+    async def test_merge_wait_refuses_another_jobs_pr_without_mutation(self):
+        owner = self.job('PR owner', topic=self.other_topic())
+        self.store.task_update(owner['id'], pr='https://github.com/Example/Widget/pull/12')
+        for finish in (None, 'merged'):
+            with self.subTest(finish=finish):
+                task = self.job('Waiter')
+                self.store.task_update(task['id'], finish=finish, pr='https://github.com/example/widget/pull/13')
+                before = self.store.task_get(task['id'])
+                writes = self.store.db.total_changes
+                result = self.call('tasks.wait', task=task['id'], kind='pr', pr=PR, until='merged', ask='Wait')
+                self.assertFalse(result.ok)
+                self.assertEqual(result.text, 'PR #12 belongs to job %d; wait on that job with kind=job '
+                                 'or use a chat-level PR wait.' % owner['id'])
+                self.assertEqual(self.store.db.total_changes, writes)
+                self.assertEqual(self.store.task_get(task['id']), before)
+        self.github.assert_not_awaited()
+
     def review_wait(self, *args, **params):
         with patch('coordinator.waits.time.time', return_value=self.now):
             return self.wait(*args, **params)
@@ -563,7 +655,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         with patch('coordinator.waits.time.time', return_value=self.now):
             bad = self.ok('tasks.wait', context_topic=topic, task=missing['id'], kind='pr',
                           ask='Check the missing PR', pr='https://github.com/example/widget/pull/9999').data
-        self.responses = {12: pull_request(state='MERGED')}
+        self.responses = {12: self.merged_pr(good)}
         self.github.side_effect = self.review_reply
         await self.poll()
         self.assertEqual(self.store.task_get(good['id'])['status'], 'done')
@@ -579,7 +671,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
     async def test_review_b1_malformed_entry_only_backs_off_its_wait(self):
         good, valid = self.arm_pr(until='merged')
         unused, bad = self.arm_pr(number=13)
-        self.responses = {12: pull_request(state='MERGED'), 13: {'number': 13}}
+        self.responses = {12: self.merged_pr(good), 13: {'number': 13}}
         self.github.side_effect = self.review_reply
         await self.poll()
         self.assertEqual(self.store.task_get(good['id'])['status'], 'done')
@@ -645,7 +737,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.github_patch.stop()
         good, valid = self.arm_pr(until='merged')
         unused, bad = self.arm_pr(number=9999)
-        response = {'data': {'repository': {'pr12': pull_request(state='MERGED'), 'pr9999': None}},
+        response = {'data': {'repository': {'pr12': self.merged_pr(good), 'pr9999': None}},
                     'errors': [{'type': 'NOT_FOUND', 'path': ['repository', 'pr9999']}]}
         process = SimpleNamespace(returncode=1, communicate=AsyncMock(return_value=(json.dumps(response).encode(), b'')))
         with patch('coordinator.github.shutil.which', return_value='/sample/bin/gh'), \
@@ -664,23 +756,25 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
             b = self.ok('tasks.wait', context_topic=topic, task=second['id'], kind='pr',
                         ask='Re-run the review', pr=PR, until='checks').data
         self.assertNotEqual(a['id'], b['id'])
+        self.assertIsNone(self.store.task_get(second['id'])['pr'])
         self.responses[12] = pull_request(checks='FAILURE')
         await self.poll()
         self.assertIn('Merge then announce.', self.callbacks(TOPIC)[0]['text'])
         self.assertIn('Re-run the review.', self.callbacks(topic)[0]['text'])
         self.assertEqual(self.github.await_count, 1)
 
-    async def test_review_b2_merged_and_live_finish_can_arm_the_same_pr(self):
+    async def test_review_b2_live_watcher_can_wait_on_the_merge_and_resumes_on_fire(self):
         merged, first = self.arm_pr(until='merged')
         live = self.job('Deploy')
         self.store.task_update(live['id'], finish='live')
         second = self.review_wait(live, kind='pr', ask='Close when live', pr=PR, until='merged', next={'kind': 'torii_update'})
         self.assertNotEqual(first['id'], second['id'])
-        self.responses[12] = pull_request(state='MERGED')
+        self.assertIsNone(self.store.task_get(live['id'])['pr'])
+        self.responses[12] = self.merged_pr(merged)
         await self.poll()
         self.assertEqual(self.store.task_get(merged['id'])['status'], 'done')
-        self.assertEqual(self.store.task_get(live['id'])['status'], 'waiting')
-        self.assertEqual([(item['kind'], item['ask']) for item in self.store.waits_list()], [('torii_update', 'Close when live')])
+        self.assert_ready(live, second, 'merged', 'PR #12 merged')
+        self.assertEqual(self.store.waits_list(), [])
         self.assertEqual(self.github.await_count, 1)
 
     async def test_review_b2_update_and_signal_keys_include_waiter_and_ask(self):
@@ -708,7 +802,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item['state'], 'armed')
         self.assertEqual((item['detail']['head_sha'], item['detail']['pending_since']), (SHA, self.now + 7 * 3600))
         await self.poll(self.now + 10 * 3600)
-        self.assert_opened(task, wait, 'checks_stuck', 'PR #12 checks have been pending for 3 hours')
+        self.assert_ready(task, wait, 'checks_stuck', 'PR #12 checks have been pending for 3 hours')
 
     async def test_review_b3_no_checks_never_reports_checks_stuck(self):
         unused, wait = self.arm_pr(until='merged')
@@ -770,7 +864,7 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         task = self.job('Deploy')
         self.store.task_update(task['id'], finish='live')
         self.arm_pr(task, until='merged', next={'kind': 'torii_update', 'commit': RUNNING})
-        self.responses[12] = pull_request(state='MERGED')
+        self.responses[12] = self.merged_pr(task)
         await self.poll()
         self.assertIn('Waiting for the declared follow-up containing %s.' % RUNNING[:12], self.callbacks()[0]['text'])
 

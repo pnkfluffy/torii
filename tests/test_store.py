@@ -92,40 +92,38 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(self.store.task_create('-10042:4', 'After restart')['finish'])
         self.assertIsNone(self.store.get('finish_default:-10042:4'))
 
-    def test_basic_group_upgrade_migrates_code_request_links_and_settings(self):
-        from coordinator.setup_flow import migrate
-        with self.store.db:
-            self.store.db.execute('''CREATE TABLE IF NOT EXISTS code_requests (
-                id INTEGER PRIMARY KEY, tenant TEXT, server TEXT, agent TEXT, page_id TEXT,
-                job INTEGER REFERENCES tasks(id), topic TEXT REFERENCES topics(id),
-                repo TEXT, state TEXT, created REAL)''')
-            self.store.db.execute('''INSERT INTO topics(id,chat,thread,name,cwd,enabled)
-                VALUES ('-42:35',-42,35,'Code requests','',1)''')
-            self.store.put('group', -42)
-            self.store.put('code_requests', {'topic': '-42:35'})
-        job = self.store.task_create('-42:35', 'sample request: x')
-        with self.store.db:
-            self.store.db.execute('''INSERT INTO code_requests(tenant,server,agent,page_id,job,topic,repo,state,created)
-                VALUES ('t','https://k.example','a','p',?,'-42:35','o/r','linked',0)''', (job['id'],))
-            self.store.db.execute('''INSERT INTO code_requests(tenant,server,agent,page_id,topic,repo,state,created)
-                VALUES ('t','https://k.example','a','ignored','-42:35','o/r','ignored',0)''')
-        with self.store.db:
-            self.assertTrue(migrate(self.store, -42, -10042))
-        self.assertEqual(self.store.chat(), -10042)
-        self.assertEqual(self.store.task_get(job['id'])['topic'], '-10042:35')
-        self.assertEqual([row['topic'] for row in self.store.db.execute('SELECT topic FROM code_requests')],
-                         ['-10042:35', '-10042:35'])
-        self.assertEqual(self.store.get('code_requests'), {'topic': '-10042:35'})
-        self.assertEqual(self.store.db.execute('PRAGMA foreign_key_check').fetchall(), [])
-        self.store.close()
-        self.store = Store(self.root)
-        self.assertIsNotNone(self.store.topic('-10042:35'))
-
     def test_reopen_keeps_the_current_schema(self):
         version = self.store.db.execute('PRAGMA schema_version').fetchone()[0]
         self.store.close()
         self.store = Store(self.root)
         self.assertEqual(self.store.db.execute('PRAGMA schema_version').fetchone()[0], version)
+
+    def test_upgrade_preserves_a_wait_pr_url_without_confirming_ownership(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fixture = Path(__file__).parent / 'fixtures/store-checkpoint.sql'
+            pr = 'https://github.com/example/widget/pull/12'
+            db = sqlite3.connect(root / 'state.sqlite')
+            try:
+                db.executescript(fixture.read_text())
+                with db:
+                    db.execute('UPDATE tasks SET pr=? WHERE id=1', (pr,))
+            finally:
+                db.close()
+            upgraded = Store(root)
+            try:
+                job = upgraded.task_get(1)
+                self.assertEqual((job['pr'], job['pr_claimed']), (pr, 0))
+                job = upgraded.task_update(1, pr=pr)
+                self.assertEqual((job['pr'], job['pr_claimed']), (pr, 1))
+            finally:
+                upgraded.close()
+            reopened = Store(root)
+            try:
+                job = reopened.task_get(1)
+                self.assertEqual((job['pr'], job['pr_claimed']), (pr, 1))
+            finally:
+                reopened.close()
 
     def test_event_kind_is_accepted_and_persistent(self):
         direct = self.store.message_save('-10042:4', 'event', 'Lane stopped.')
@@ -223,34 +221,23 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in self.store.tasks_list(status='open')],
                          [second['id'], other['id']])
 
-    def test_task_uids_are_unique_and_migrated_once(self):
+    def test_task_uids_are_unique(self):
         first = self.store.task_create('-10042:4', 'First')
         with patch('coordinator.store.secrets.token_hex', side_effect=[first['uid'], '12345678']):
             second = self.store.task_create('-10042:4', 'Second')
         self.assertRegex(first['uid'], r'^[0-9a-f]{8}$')
         self.assertEqual(second['uid'], '12345678')
-        with self.store.db:
-            self.store.db.execute('UPDATE tasks SET uid=NULL WHERE id=?', (first['id'],))
-        self.store.close()
-        self.store = Store(self.root)
-        migrated = self.store.task_get(first['id'])['uid']
-        self.assertRegex(migrated, r'^[0-9a-f]{8}$')
-        self.store.close()
-        self.store = Store(self.root)
-        self.assertEqual(self.store.task_get(first['id'])['uid'], migrated)
 
-    def test_task_pr_validation_with_and_without_private_addon(self):
+    def test_task_pr_validation(self):
         task = self.store.task_create('-10042:4', 'First')
-        for addon in (self.store.code_requests, None):
-            with self.subTest(private=addon is not None), patch.object(self.store, 'code_requests', addon):
-                for pr in ('not-a-github-url', '', None, 1, 'https://github.com/team/repo/pull/0',
-                           'https://github.com/team/../pull/1', 'https://github.com/team/repo/pull/1?x=1',
-                           'https://github.com/team/' + 'a' * 180 + '/pull/1'):
-                    with self.subTest(pr=pr), self.assertRaisesRegex(
-                            ValueError, r'^pr must be a GitHub pull request URL\.$'):
-                        self.store.task_update(task['id'], pr=pr, status='done', stage='ready')
-                    self.assertEqual(self.store.task_get(task['id']), task)
-                self.assertEqual(self.store.db.execute('SELECT count(*) FROM task_stamps').fetchone()[0], 0)
+        for pr in ('not-a-github-url', '', None, 1, 'https://github.com/team/repo/pull/0',
+                   'https://github.com/team/../pull/1', 'https://github.com/team/repo/pull/1?x=1',
+                   'https://github.com/team/' + 'a' * 180 + '/pull/1'):
+            with self.subTest(pr=pr), self.assertRaisesRegex(
+                    ValueError, r'^pr must be a GitHub pull request URL\.$'):
+                self.store.task_update(task['id'], pr=pr, status='done', stage='ready')
+            self.assertEqual(self.store.task_get(task['id']), task)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM task_stamps').fetchone()[0], 0)
         changed = self.store.task_update(task['id'], pr='https://github.com/team/repo/pull/1')
         self.assertEqual(changed['pr'], 'https://github.com/team/repo/pull/1')
 
@@ -510,6 +497,24 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(json.loads(first['text'])['goal_status']['status'], 'met')
         self.assertEqual(self.store.db.execute('SELECT status FROM workers WHERE id=?', (worker,)).fetchone()[0], 'done')
 
+    def test_pstack_report_line_stays_in_dev_worker_result(self):
+        task = self.store.task_create('-10042:4', 'Task', worktree=str(self.root))
+        line = 'pstack: feature | principles: Prove It Works | verify: python3 -m unittest'
+        public = 'Done.\nRESULT: done'
+        for work in ('dev', 'research'):
+            with self.subTest(work=work), self.store.db:
+                worker = self.store.db.execute(
+                    'INSERT INTO workers(task,topic,provider,prompt,work,created,updated) VALUES (?,?,?,?,?,?,?)',
+                    (task['id'], '-10042:4', 'claude', 'work', work, 1, 1)).lastrowid
+                text = 'Done.\n' + line + '\nRESULT: done'
+                message = self.store.worker_complete(worker, {'success': True, 'text': text})
+                saved = self.store.db.execute('SELECT result FROM workers WHERE id=?', (worker,)).fetchone()
+                result, delivered = json.loads(saved[0]), json.loads(message['text'])
+                self.assertNotIn('pstack', delivered)
+                self.assertEqual(result.get('pstack'), line if work == 'dev' else None)
+                self.assertEqual(result['text'], public if work == 'dev' else text)
+                self.assertEqual(delivered['text'], result['text'])
+
     def envelope(self, name, state):
         with self.store.db:
             return self.store.db.execute('''INSERT INTO envelopes(name,reason,consumer,topic,state,created,expires,updated)
@@ -658,7 +663,7 @@ class SplitMessageTests(unittest.TestCase):
             self.assertEqual(len(parts), 2, lengths)
             self.assertTrue(all(0 < length <= 4096 for length in lengths), lengths)
             self.assertTrue(all(len(part.splitlines()) > 1 for part in parts))
-            expected = text + '\n\n**Subscriptions left** (week · Fable)\nNo accounts' + '\n\n**ChatGPT left** (week)\nNo accounts'
+            expected = text + '\n\n**Subscriptions left** (week · Fable)\nNo accounts' + '\n\n**ChatGPT left**\nNo accounts'
             self.assertEqual('\n'.join(parts), telegram_text(expected))
             self.assertEqual({row['reply_to'] for row in rows}, {42})
 

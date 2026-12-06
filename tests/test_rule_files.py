@@ -1,7 +1,4 @@
-from contextlib import closing
-from hashlib import sha256
-import json
-import sqlite3
+from dataclasses import replace
 import tempfile
 from pathlib import Path
 import re
@@ -10,83 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from coordinator import control_api, mcp, policy
-from coordinator.extension import available
-from coordinator.legacy_rules import MARKER
 from coordinator.store import Store
-
-
-class LegacyRuleTests(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.usage = self.root / 'USAGE.md'
-        self.personal = self.root / 'personal.md'
-        self.chat = self.root / 'chats/1:2/chat.md'
-        self.home = self.root / 'chats/1:1/chat.md'
-        with closing(sqlite3.connect(self.root / 'state.sqlite')) as db, db:
-            db.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-            db.executemany('INSERT INTO settings VALUES (?,?)', [
-                ('coordinator_home_topic', json.dumps('1:1')),
-                ('coordinator:1:2_delegation', json.dumps({'text': 'Use the chat rules.'})),
-            ])
-
-    def migration_notices(self, store):
-        return [tuple(row) for row in store.db.execute(
-            "SELECT detail,topic FROM problems WHERE area='policy' AND code='rule-file-migrated' ORDER BY id")]
-
-    def test_custom_usage_moves_to_personal_and_legacy_sources_remain(self):
-        text = '# Usage\n\nUse my custom rules.\n'
-        self.usage.write_text(text)
-        with closing(Store(self.root)) as store:
-            self.assertEqual(self.personal.read_text(), text)
-            self.assertEqual(self.usage.read_text(), text)
-            self.assertEqual(store.get('coordinator:1:2_delegation'), {'text': 'Use the chat rules.'})
-            self.assertEqual(self.migration_notices(store), [('personal.md', None), ('chat.md', '1:2')])
-
-    def test_default_usage_does_not_create_personal(self):
-        text = '# Default usage\n'
-        self.usage.write_text(text)
-        with patch('coordinator.legacy_rules.DEFAULT_USAGE_SHA256', sha256(text.encode()).hexdigest()):
-            with closing(Store(self.root)) as store:
-                self.assertFalse(self.personal.exists())
-                self.assertEqual(self.usage.read_text(), text)
-                self.assertIs(store.get(MARKER), True)
-                self.assertEqual(self.migration_notices(store), [('chat.md', '1:2')])
-
-    def test_existing_personal_and_chat_rules_are_kept(self):
-        self.usage.write_text('# Edited usage\n')
-        self.personal.write_text('')
-        self.chat.parent.mkdir(parents=True)
-        self.chat.write_text('# Chat\n\nExisting rule.\n')
-        with closing(Store(self.root)) as store:
-            self.assertEqual(self.personal.read_text(), '')
-            self.assertEqual(self.chat.read_text(), '# Chat\n\nExisting rule.\n')
-            self.assertEqual(self.migration_notices(store), [])
-
-    def test_scoped_and_session_topic_rules_load_and_second_start_does_nothing(self):
-        with closing(sqlite3.connect(self.root / 'state.sqlite')) as db, db:
-            db.executemany('INSERT INTO settings VALUES (?,?)', [
-                ('coordinator_session_topic', json.dumps('1:3')),
-                ('coordinator_delegation', json.dumps({'text': 'Use the session topic rules.'})),
-            ])
-        session = self.root / 'chats/1:3/chat.md'
-        session.parent.mkdir(parents=True)
-        template = '# Chat\n\n<!-- Add chat rules here. -->\n'
-        session.write_text(template)
-        with closing(Store(self.root)) as store:
-            self.assertEqual(self.chat.read_text(), '# Chat\n\nUse the chat rules.\n')
-            self.assertEqual(session.read_text(), template + '\nUse the session topic rules.\n')
-            self.assertFalse(self.home.exists())
-            notices = self.migration_notices(store)
-            self.assertCountEqual(notices, [('chat.md', '1:2'), ('chat.md', '1:3')])
-            self.assertIsNone(store.db.execute('SELECT 1 FROM outbox').fetchone())
-        self.chat.unlink()
-        self.usage.write_text('An old source added later.\n')
-        with closing(Store(self.root)) as store:
-            self.assertFalse(self.chat.exists())
-            self.assertFalse(self.personal.exists())
-            self.assertEqual(self.migration_notices(store), notices)
 
 
 class RuleFileTests(unittest.TestCase):
@@ -110,12 +31,11 @@ class RuleFileTests(unittest.TestCase):
         fixed, layered = policy.instructions(self.store, 'coordinator', 'coordinator')
         worker_fixed, worker = policy.instructions(self.store, 'coordinator', 'worker')
         self.assertIn('## Owner channel', fixed)
-        self.assertIn('Registered channels:', fixed)
+        self.assertIn('\nRegistered channels (topics.list shows folders):\n- 1:2 test\nConnected agents:', fixed)
         self.assertIn('Connected agents:', fixed)
         self.assertNotIn('## Owner channel', worker_fixed)
         self.assertIn('Declare it on the job', fixed)
         self.assertNotIn('Declare it on the job', worker_fixed)
-        self.assertIn('Workers get secrets as environment variables', worker_fixed)
         self.assertLess(layered.index('personal rule'), layered.index('chat rule'))
         self.assertIn('personal coordinator', layered)
         self.assertIn('chat coordinator', layered)
@@ -147,11 +67,14 @@ class RuleFileTests(unittest.TestCase):
         self.assertNotIn('first tag rule', policy.chat_policy(self.store, 'coordinator:1:3'))
         shown = control_api.call(self.store, 'policy.show', {'topic': '1:2'}).text
         sizes = shown.split('\n\n', 1)[0].splitlines()
-        self.assertTrue(sizes[0].startswith('Torii.md: '))
-        self.assertEqual(sizes[1:], ['personal.md: 16 bytes', 'tags/project_webapp.md: %d bytes' % len(first),
+        self.assertEqual(sizes[0], 'Tags: project_webapp, project_notes')
+        self.assertTrue(sizes[1].startswith('Torii.md: '))
+        self.assertEqual(sizes[2:], ['personal.md: 16 bytes', 'tags/project_webapp.md: %d bytes' % len(first),
                                     'tags/project_notes.md: 18 bytes', 'chat.md: 12 bytes', 'Swaps: 0 bytes'])
         self.assertTrue(control_api.call(self.store, 'chat.tags', dict(args, tags='')).ok)
         self.assertNotIn('first tag rule', policy.chat_policy(self.store, 'coordinator:1:2'))
+        shown = control_api.call(self.store, 'policy.show', {'topic': '1:2'}).text
+        self.assertEqual(shown.splitlines()[0], 'Tags: none')
 
     def test_missing_tag_file_is_ignored(self):
         self.assertTrue(control_api.call(self.store, 'chat.tags', {'topic': '1:2', 'tags': 'missing'}).ok)
@@ -230,11 +153,11 @@ class RuleFileTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / 'coordinator' / 'defaults'
         text = (root / 'Torii.md').read_text()
         personal = (root / 'personal.template.md').read_text()
-        self.assertLessEqual(len(policy._clean(text).encode()), 6000)
+        self.assertLessEqual(len(policy._clean(text).encode()), 3800)
         sections = {'Tools', 'Projects and service', 'When you are a worker', 'Secrets', 'Job folders', 'Deleting files'}
         parts = policy._clean(text).split('\n## ')
         fixed = '\n\n'.join('## ' + part for part in parts[1:] if part.split('\n', 1)[0] in sections)
-        self.assertLessEqual(len(fixed.encode()), 3000)
+        self.assertLessEqual(len(fixed.encode()), 2100)
         self.assertLessEqual(len(policy._clean(personal)), 4000)
         for content in (text, personal):
             self.assertIsNone(re.search(r'owner\s+\d+', policy._clean(content), re.I))
@@ -243,12 +166,23 @@ class RuleFileTests(unittest.TestCase):
             self.assertLessEqual(len(descriptions[name]), 300)
 
     def test_owner_channel_rule_is_in_the_fixed_rules(self):
-        rule = ("Message the owner only for an answer to their question, an action or decision only they can take, "
-                "a result they asked for, or a significant milestone. Do not send routine 'landed' or "
-                "'no action needed' updates.")
+        rule = ("Message the owner only to answer a question, ask for an action or decision only they can take, "
+                "report a requested result, or report a significant milestone. Batch requested routine results. "
+                "In a project chat, report only that chat's work. Skip routine 'landed' and 'no action needed' "
+                "updates, reply-word menus, and unprompted rollback offers.")
         fixed, _ = policy.instructions(self.store, 'coordinator', 'coordinator')
         owner_channel = fixed.split('## Owner channel\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn(rule, owner_channel)
+
+    def test_worker_rules_load_only_for_workers(self):
+        rule = 'The coordinator owns review.'
+        coordinator, _ = policy.instructions(self.store, 'coordinator', 'coordinator')
+        worker, _ = policy.instructions(self.store, 'coordinator', 'worker')
+        self.assertNotIn('## When you are a worker', coordinator)
+        self.assertNotIn(rule, coordinator)
+        self.assertIn('## Workers\n', coordinator)
+        self.assertIn('## Secrets\n', coordinator)
+        self.assertIn(rule, worker)
 
     def test_retired_switch_ops_are_gone(self):
         self.assertNotIn('events.mcp', control_api.BY_ID)
@@ -280,6 +214,21 @@ class RuleFileTests(unittest.TestCase):
         dangling.symlink_to(dangling.parent / 'missing')
         self.assertNotIn('good chat', policy.chat_policy(self.store, 'coordinator:1:3'))
 
+    def test_workers_get_no_heading_stub_for_a_coordinator_only_layer(self):
+        directory = self.store.directory / 'tags'
+        directory.mkdir()
+        (directory / 'home_only.md').write_text('# Home only\n## Coordinators\n- home rule\n')
+        policy.personal_path(self.store).write_text('# Personal\n- personal rule\n')
+        path = policy.chat_path(self.store, '1:2')
+        path.parent.mkdir(parents=True)
+        path.write_text('# Chat\n## Coordinators\n- chat coordinator rule\n')
+        self.assertTrue(control_api.call(self.store, 'chat.tags', {'topic': '1:2', 'tags': 'home_only'}).ok)
+        _, worker = policy.instructions(self.store, 'coordinator:1:2', 'worker')
+        self.assertEqual(worker, '# Personal\n- personal rule')
+        _, coordinator = policy.instructions(self.store, 'coordinator:1:2', 'coordinator')
+        self.assertIn('# Home only', coordinator)
+        self.assertIn('chat coordinator rule', coordinator)
+
     def test_coordinator_headings_and_nested_sections(self):
         for heading in ('# coordinator', '## COORDINATORS'):
             text = '- before\n' + heading + '\n- hidden\n### Nested\n- hidden nested\n## Other\n- after\n'
@@ -291,16 +240,15 @@ class RuleFileTests(unittest.TestCase):
             self.assertEqual(policy._without_coordinators('- before\n' + heading + '\n'), '- before\n')
         self.assertEqual(policy._without_coordinators('- only rule\n'), '- only rule\n')
 
-    def test_worker_rules_replace_the_coordinator_secret_steps(self):
+    def test_worker_rules_drop_the_coordinator_secret_step(self):
         coordinator, _ = policy.instructions(self.store, 'coordinator', 'coordinator')
         worker, _ = policy.instructions(self.store, 'coordinator', 'worker')
-        for sentence in ('Ask for a credential by name with `secret.ask`.',
-                         'Declare it on the job just before the step that needs it, and clear it after.'):
-            self.assertIn(sentence, coordinator)
-            self.assertNotIn(sentence, worker)
-        self.assertIn('Run `secret.list` to see stored names. Ask the coordinator to declare a stored name on '
-                      'your job, or to ask the owner for a new one.', worker)
-        self.assertIn('- Workers get secrets as environment variables', worker)
+        sentence = '- Declare it on the job just before the step that needs it, and clear it after.\n'
+        self.assertIn(sentence, coordinator)
+        self.assertNotIn('Declare it on the job', worker)
+        secrets = worker.split('## Secrets\n', 1)[1].split('\n## ', 1)[0]
+        self.assertEqual(secrets.strip(), '- Keep the bot token, vault, worker environments, and transcripts private. '
+                                          'Never read or print them.')
 
     def test_workers_do_not_get_coordinator_tools(self):
         fixed, _ = policy.instructions(self.store, 'coordinator', 'worker')
@@ -331,8 +279,12 @@ class RuleFileTests(unittest.TestCase):
         self.assertTrue(control_api.call(self.store, 'policy.show', {'topic': '1:2'}).ok)
         self.assertFalse((self.store.directory / 'scratch').exists())
 
-    def test_tools_hash_is_pinned(self):
+    def test_tools_hash_is_stable_and_tracks_description_changes(self):
         (self.store.directory / 'personal.md').unlink(missing_ok=True)
-        self.assertEqual(mcp.tools_hash(self.store), ('fb096b741c8fdd2d0573a04e036d5f6bb8ca06596e8976f3840dd6b2ecb8c99a' if available('trash_move')
-                         else '3b38e441f2965d36270fdf0424e376d706c7e9e4ef9da45945b5588e64d06b9f'))
+        original = mcp.tools_hash(self.store)
+        self.assertEqual(mcp.tools_hash(self.store), original)
+        op = mcp.TOOLS['policy_show']
+        changed = replace(op, description=op.description + ' Revised description.')
+        with patch.dict(mcp.TOOLS, {'policy_show': changed}):
+            self.assertNotEqual(mcp.tools_hash(self.store), original)
         self.assertFalse((self.store.directory / 'personal.md').exists())

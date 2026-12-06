@@ -41,10 +41,6 @@ async def group_members(pgid):
     return members, ended
 
 
-def supported():
-    return host_os.coalitions_available(backend)
-
-
 def write(path, value):
     temporary = path.with_name(path.name + '.tmp')
     descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

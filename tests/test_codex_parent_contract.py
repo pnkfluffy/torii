@@ -174,7 +174,9 @@ class ContractAppServer(AppServer):
         return event
 
 
-@unittest.skipUnless(os.environ.get('TORII_CODEX_CONTRACT') == '1', 'opt-in pinned Codex contract')
+@unittest.skipUnless(os.environ.get('TORII_CODEX_CONTRACT') == '1',
+                     'opt-in pinned Codex contract: set TORII_CODEX_CONTRACT=1 on Darwin; '
+                     'Linux lacks a loopback-only sandbox-exec equivalent')
 class CodexParentContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_stale_steer_requeues_then_answers_on_the_real_parent(self):
         with tempfile.TemporaryDirectory(prefix='torii-codex-stale-') as temporary:

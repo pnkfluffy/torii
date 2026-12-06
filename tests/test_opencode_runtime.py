@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from coordinator import control_api, opencode_runtime, worker_storage, workspaces
+from coordinator import control_api, opencode_runtime, opencode_subscription, worker_storage, workspaces
 from coordinator.accounts import AccountBroker
 from coordinator.acp_protocol import AcpProtocol
 from coordinator.native_protocol import RunControl
@@ -106,6 +106,18 @@ class OpenCodeRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success, result.error)
         spec = json.loads(Path(result.log_path).with_name('spec.json').read_text())
         self.assertNotIn('report_background_killed', spec)
+
+    async def test_dev_worker_does_not_expect_pstack_on_opencode(self):
+        pool, task = self.make_pool()
+        self.store.put('chat_tags:1:2', ['dev_agent'])
+        queued = self.spawn(task, work='dev')
+        self.assertTrue(queued.ok)
+        worker_id = queued.data['worker']
+        done = await pool.run(pool.get(worker_id), self.store.topic('1:2'))
+        self.assertTrue(json.loads(done['result'])['success'])
+        self.assertIsNone(done['pstack_at_pin'])
+        self.assertIsNone(self.store.db.execute(
+            "SELECT 1 FROM problems WHERE code='pstack-missing' AND worker=?", (worker_id,)).fetchone())
 
     def make_pool(self):
         self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:2',1,2,'test',?,1)",
@@ -760,7 +772,7 @@ console.log(JSON.stringify(output))
         self.assertEqual(problems[0][:2], ('worker', 'opencode-permission-rejected'))
 
     async def test_http_failures_are_classified_without_inline_retry(self):
-        for status, code in ((401, 'auth'), (402, 'out_of_credit'), (429, 'rate_limited')):
+        for status, code in ((401, 'auth_failed'), (402, 'out_of_credit'), (429, 'rate_limited')):
             with self.subTest(status=status):
                 before = len(self.calls())
                 self.scenario(http_error=status)
@@ -777,8 +789,15 @@ console.log(JSON.stringify(output))
         wid = self.spawn(task).data['worker']
         done = await pool.run(pool.get(wid), self.store.topic('1:2'))
         self.assertEqual(done['status'], 'done')
-        self.assertEqual(json.loads(done['result'])['failure_code'], 'auth')
+        self.assertEqual(json.loads(done['result'])['failure_code'], 'auth_failed')
         self.assertEqual(self.store.get('opencode_account_blocks', {}), {})
+
+    async def test_plain_400_overflow_message_is_context_overflow(self):
+        message = "This model's maximum context length is 128000 tokens"
+        self.scenario(http_error=400, error_message=message, saved_error={
+            'name': 'APIError', 'data': {'statusCode': 400, 'message': message}})
+        result = await self.run_worker()
+        self.assertEqual((result.success, result.failure_code, result.quota_limited), (False, 'context_overflow', False))
 
     async def assert_refusal_parks_and_resumes(self, status, reason, delay=300, known=False, recheck=False,
                                              reset_at=None, **scenario):
@@ -832,6 +851,12 @@ console.log(JSON.stringify(output))
             self.assertFalse(block['reset_known'])
         self.scenario(history_reply=True)
         with patch('coordinator.opencode_runtime.time.time', return_value=block['until'] + 1):
+            if status == 402 and not known:
+                await service.workers_once()
+                self.assertEqual(pool.get(wid)['status'], 'waiting_for_quota')
+                self.assertEqual(len(self.calls()), count)
+                with patch.object(opencode_subscription, 'probe_credit', return_value=True):
+                    await opencode_subscription.probe_credit_due(self.store)
             await service.workers_once()
             await asyncio.wait_for(asyncio.gather(*service.worker_tasks.values()), 20)
         done = pool.get(wid)
@@ -905,7 +930,7 @@ console.log(JSON.stringify(output))
                 ({'http_error': 429, 'saved_error': overflow, 'session_errors': [{'error': {
                     'name': 'ContextOverflowError', 'data': {'responseBody': '{"error":{"message":"token limit"}}'}}}]},
                  'context_overflow', False),
-                ({'http_error': 401, 'session_errors': [weekly]}, 'auth', False),
+                ({'http_error': 401, 'session_errors': [weekly]}, 'auth_failed', False),
                 ({'session_errors': [weekly]}, None, True),
                 ({'http_error': 429, 'saved_error': overflow}, 'context_overflow', False)):
             with self.subTest(options=options):
@@ -1086,7 +1111,7 @@ console.log(JSON.stringify(output))
                 with patch('coordinator.opencode_runtime.write_config', write):
                     result = await self.run_worker()
                 self.assertFalse(result.success)
-                self.assertEqual(result.failure_code, 'auth')
+                self.assertEqual(result.failure_code, 'auth_failed')
                 self.assertIn('one', result.error)
                 self.assertIn('key file is missing or unreadable', result.error)
                 self.assertNotIn(str(self.key), result.error)
@@ -1252,8 +1277,8 @@ console.log(JSON.stringify(output))
             with self.subTest(message=message):
                 self.scenario(http_error=401, error_message=message)
                 result = await self.run_worker()
-                self.assertEqual(result.failure_code, 'auth')
-                self.assertEqual(result.error, 'OpenCode account one failed: auth.')
+                self.assertEqual(result.failure_code, 'auth_failed')
+                self.assertEqual(result.error, 'OpenCode account one failed: auth_failed.')
                 self.assertNotIn(str(self.key), result.error)
 
     async def test_guard_config_resource_and_permissions(self):
@@ -1807,9 +1832,9 @@ console.log(JSON.stringify(output))
                 self.assertEqual(row['state'], 'refused')
 
     async def test_worker_spawn_uses_own_pin_during_setting_switch(self):
-        paths = {v: install_versioned_opencode(self.root / 'versions', v) for v in ('1.19.0', '1.19.3')}
+        paths = {v: install_versioned_opencode(self.root / 'versions', v) for v in ('1.19.3', '1.19.6')}
         pool, task = self.make_pool()
-        for pin, selected in (('1.19.0', '1.19.3'), ('1.19.3', '1.19.0')):
+        for pin, selected in (('1.19.3', '1.19.6'), ('1.19.6', '1.19.3')):
             with self.subTest(pin=pin), patch('coordinator.opencode_accounts.PINNED_VERSION', pin):
                 self.store.put('opencode_binary', str(paths[selected]))
                 runner = ProviderRunner(self.store.directory, opencode_store=self.store)
@@ -1826,13 +1851,13 @@ console.log(JSON.stringify(output))
                 self.assertEqual(self.store.get('opencode_binary'), str(paths[selected]))
 
     async def test_pin_change_reattaches_worker_and_finishes_original_turn(self):
-        old = install_versioned_opencode(self.root / 'versions', '1.19.0')
-        install_versioned_opencode(self.root / 'versions', '1.19.3')
+        old = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        install_versioned_opencode(self.root / 'versions', '1.19.6')
         self.binary = old
         self.store.put('opencode_binary', str(old))
         release = self.root / 'release'
-        self.scenario(version='1.19.0', release=str(release))
-        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.0'):
+        self.scenario(version='1.19.3', release=str(release))
+        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.3'):
             pool, task = self.make_pool()
             wid = self.spawn(task).data['worker']
             run = asyncio.create_task(pool.run(pool.get(wid), self.store.topic('1:2')))
@@ -1841,7 +1866,7 @@ console.log(JSON.stringify(output))
             host = pool.get(wid)['host']
             run.cancel()
             await asyncio.gather(run, return_exceptions=True)
-        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.3'):
+        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.6'):
             replacement = WorkerPool(self.store, ProviderRunner(self.store.directory, opencode_store=self.store), AccountBroker(self.store))
             attached = asyncio.create_task(replacement.run(replacement.get(wid), self.store.topic('1:2')))
             self.addAsyncCleanup(self.settle_run, attached)
@@ -1856,16 +1881,16 @@ console.log(JSON.stringify(output))
             self.assertEqual([e['method'] for e in self.messages()], ['initialize', 'session/new', 'session/prompt'])
 
     async def test_finished_worker_steer_after_pin_change_loads_new_binary(self):
-        old = install_versioned_opencode(self.root / 'versions', '1.19.0')
-        new = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        old = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        new = install_versioned_opencode(self.root / 'versions', '1.19.6')
         self.store.put('opencode_binary', str(old))
-        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.0'):
+        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.3'):
             pool, wid = await self.finished_worker()
         previous = pool.get(wid)
         old_result = json.loads(previous['result'])
         old_spec = json.loads((Path(old_result['log_path']).parent / 'spec.json').read_text())
         self.assertEqual(old_spec['argv'][0], str(old))
-        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.3'):
+        with patch('coordinator.opencode_accounts.PINNED_VERSION', '1.19.6'):
             reply = control_api.call(self.store, 'workers.steer', {'worker': wid, 'prompt': 'follow-up'}, topic='1:2')
             self.assertTrue(reply.ok, reply.text)
             await self.service(pool).controls_once()

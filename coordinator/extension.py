@@ -38,6 +38,9 @@ class Native:
     def environment(self, env, alias, model=None):
         return env
 
+    def topic_environment(self, store, topic, env):
+        return env
+
     async def private(self, env):
         return {}
 
@@ -74,13 +77,16 @@ class Native:
     def extra_donor_roots(self):
         return ()
 
+    def worker_rules(self):
+        return ''
+
     def background_infrastructure(self, name, command):
         return False
 
-    def boundary_mounts(self):
-        return []
-
     def telegram_server(self, store):
+        return None
+
+    def telegram_upload_timeout(self):
         return None
 
 

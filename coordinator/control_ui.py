@@ -85,14 +85,14 @@ def clip(text, limit=300):
     return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
 
 
-def _fit(head, items, tail, limit=CARD_LIMIT):
+def _fit(head, items, tail):
     """Join a card, dropping list lines from the end so a cut never lands mid-line."""
     shown = len(items)
     while True:
         more = ['…and %d more.' % (len(items) - shown)] if shown < len(items) else []
         text = '\n'.join(head + items[:shown] + more + tail)
-        if len(text) <= limit or not shown:
-            return clip(text, limit)
+        if len(text) <= CARD_LIMIT or not shown:
+            return clip(text, CARD_LIMIT)
         shown -= 1
 
 
@@ -111,7 +111,7 @@ def _date(value):
     return time.strftime('%Y-%m-%d', time.gmtime(value))
 
 
-def setup_report(store, topic, text, reply_to=None, in_place=False):
+def setup_report(store, topic, text, reply_to=None):
     from .onboarding import _key as setup_key, _can_bind
     state = store.get(setup_key(topic), {}) or {}
     rows = []
@@ -150,8 +150,7 @@ def setup_report(store, topic, text, reply_to=None, in_place=False):
             if card['telegram_message']:
                 store.enqueue_report(topic, card['text'], edit=card['telegram_message'],
                                      reply_markup={'inline_keyboard': []})
-        in_place = False
-    emit(store, topic, text, rows, reply_to, in_place=in_place)
+    emit(store, topic, text, rows, reply_to)
 
 
 def _projects(store, topic, reply_to=None, prefix='', in_place=False, text=None):
@@ -171,16 +170,16 @@ def _projects(store, topic, reply_to=None, prefix='', in_place=False, text=None)
     return True
 
 
-def control_report(store, topic, text, command, args, reply_to=None, in_place=False):
+def control_report(store, topic, text, command, args, reply_to=None):
     if command in ('/setup', '/start') or (command == '/project' and args[:1] == ['new']):
-        return setup_report(store, topic, text, reply_to, in_place)
+        return setup_report(store, topic, text, reply_to)
     prefix = NO_ARGUMENTS if args and command in ('/accounts', '/secrets', '/projects', '/help', '/health') else ''
     if command == '/accounts':
-        return view(store, topic, 'accounts:0', reply_to, prefix, in_place)
+        return view(store, topic, 'accounts:0', reply_to, prefix)
     if command == '/secrets':
-        return view(store, topic, 'secrets:0', reply_to, prefix, in_place)
+        return view(store, topic, 'secrets:0', reply_to, prefix)
     if command == '/projects':
-        return _projects(store, topic, reply_to, prefix, in_place, None if args else text)
+        return _projects(store, topic, reply_to, prefix, text=None if args else text)
     if command == '/help' and args:
         from .controls import _help
         text = _help(store)
@@ -189,7 +188,7 @@ def control_report(store, topic, text, command, args, reply_to=None, in_place=Fa
         text = call(store, 'health.show', {}, topic=topic, source='telegram', message=reply_to).text
     rows = [[_view('Accounts', 'accounts:0')]] if command == '/health' else []
     emit(store, topic, (prefix + '\n\n' if prefix else '') + text, rows, reply_to,
-         where=' '.join([command] + [str(a) for a in args]), in_place=in_place)
+         where=' '.join([command] + [str(a) for a in args]))
     return True
 
 
@@ -286,14 +285,14 @@ def _accounts_view(store, page):
             buttons.append((_ACCOUNT_BUTTONS.get(mark, _ACCOUNT_BUTTONS[None]), 'ChatGPT', broker.label(alias), alias))
             lines.append(line)
         lines[start] = ('\n**ChatGPT** · auto-switch ' + ('on' if broker.automatic() else 'off')
-                        + ' (left: week)\n' + lines[start])
+                        + ' (usage left)\n' + lines[start])
     antigravity = optional('antigravity_accounts')
     start = len(lines)
     for alias, mark, line in antigravity.lines(store) if antigravity else []:
         buttons.append((_ACCOUNT_BUTTONS.get(mark, _ACCOUNT_BUTTONS[None]), 'Antigravity', alias, alias))
         lines.append(line)
     if len(lines) > start:
-        lines[start] = '\n**Antigravity** (left: week)\n' + lines[start]
+        lines[start] = '\n' + antigravity.HEADING + '\n' + lines[start]
     opencode = opencode_subscription.card(store)
     if opencode:
         lines.append('\n' + opencode)
@@ -328,6 +327,10 @@ def _accounts_view(store, page):
         rows.append([_operation('Add Claude', 'account.add', name), _operation('Add ChatGPT', 'account.add', name, provider='codex')]
                     + ([_operation('Add Antigravity', 'account.add', name, provider='antigravity')]
                        if store.get('antigravity_enabled', False) is True else []))
+    priming = store.get('account_reset_prime', False) is True
+    if claude or codex:
+        rows.append([_operation('Turn reset priming ' + ('off' if priming else 'on'), 'accounts.reset_prime', name,
+                                enabled=not priming)])
     rows.append([_view('Models ›', 'settings')])
     navigation = []
     if page:

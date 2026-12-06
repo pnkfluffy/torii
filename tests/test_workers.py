@@ -1,4 +1,5 @@
 import asyncio
+import fcntl
 import hashlib
 from dataclasses import asdict
 import json
@@ -12,20 +13,20 @@ import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from coordinator import host_os, parent_state, workers as worker_module
+from coordinator import host_os, parent_state, worker_storage, workers as worker_module
 from coordinator.host import HostClient, _reap_launchers, alive
 from coordinator.accounts import LIMIT_CONTINUATION, AccountBroker
 from coordinator.codex_accounts import CODEX_SKILLS_POINTER, codex_skills_pointer
 from coordinator.native_protocol import RunControl
 from coordinator.providers import ProviderRunner, RunResult
 from coordinator.store import Store
-from tests.support import FakeVault
+from tests.support import FakeVault, until_unlocked
 from coordinator.workers import WorkerPool, can_resume_finished
 
 
 TOPIC = '-10042:4'
 
-from tests.support import expected_codex_skills_pointer, finish_background_tasks, isolate_shared_mcp_home, read_jsonl, settle, stop_test_hosts, until, until_exists, until_text
+from tests.support import expected_codex_skills_pointer, finish_background_tasks, isolate_shared_mcp_home, read_jsonl, settle, stop_test_hosts, stop_worker_storage, until, until_exists, until_text
 from tests.test_codex_secrets_goals import SERVER as CODEX_GOAL_SERVER
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -219,6 +220,57 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('The coordinator owns review.', prompt)
             self.assertIn('Do not stop at a review gate', prompt)
 
+    async def test_only_dev_workers_get_the_pstack_report_line(self):
+        captured = []
+        class Runner:
+            async def run(self, provider, prompt, cwd, session, **options):
+                captured.append(options['instructions'])
+                return RunResult(session or '00000000-0000-4000-8000-000000000001', text='done', success=True)
+        pool = WorkerPool(self.store, Runner(), AccountBroker(self.store))
+        for work in ('dev', 'research'):
+            worker = self.worker('claude')
+            self.store.db.execute('UPDATE workers SET work=? WHERE id=?', (work, worker['id']))
+            await pool.run(pool.get(worker['id']), self.store.topic(TOPIC))
+        report_line = 'pstack: <playbook> | principles: <names> | verify: <command>'
+        self.assertIn(report_line + '\nEnd your final reply with one line: RESULT:', captured[0])
+        self.assertNotIn(report_line, captured[1])
+        self.assertIn('End your final reply with one line: RESULT:', captured[1])
+
+    async def test_dev_launch_records_pstack_presence_for_the_selected_account(self):
+        from coordinator.claude_settings import PSTACK, PSTACK_VERSION
+
+        binary = self.root / 'fake-claude'
+        binary.write_text('''#!/usr/bin/env python3
+import json,sys
+sid=sys.argv[sys.argv.index('--session-id')+1]
+print(json.dumps({'type':'system','subtype':'init','session_id':sid}),flush=True)
+sys.stdin.readline()
+print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':'done'}),flush=True)
+''')
+        binary.chmod(0o700)
+        pool = WorkerPool(self.store, ProviderRunner(self.store.directory, {'claude': str(binary)}),
+                          AccountBroker(self.store))
+        plugins = self.root / 'primary' / 'plugins'
+        install = plugins / 'pstack'
+        skill = install / 'skills/poteto-mode/SKILL.md'
+        skill.parent.mkdir(parents=True)
+        skill.touch()
+        registry = plugins / 'installed_plugins.json'
+        for work, version, tagged, expected in (('dev', '0.9.45', True, 0), ('dev', PSTACK_VERSION, True, 1),
+                                                ('research', '0.9.45', True, None), ('dev', '0.9.45', False, None)):
+            with self.subTest(work=work, version=version, tagged=tagged):
+                self.store.put('chat_tags:' + TOPIC, ['dev_agent'] if tagged else [])
+                registry.write_text(json.dumps({'plugins': {PSTACK: [
+                    {'scope': 'user', 'version': version, 'installPath': str(install)}]}}))
+                worker = self.worker('claude')
+                self.store.db.execute('UPDATE workers SET work=? WHERE id=?', (work, worker['id']))
+                finished = await pool.run(pool.get(worker['id']), self.store.topic(TOPIC))
+                self.assertTrue(json.loads(finished['result'])['success'])
+                self.assertEqual(finished['pstack_at_pin'], expected)
+                row = self.store.db.execute("SELECT area,code FROM problems WHERE worker=? AND code='pstack-missing'",
+                                            (worker['id'],)).fetchone()
+                self.assertEqual(tuple(row) if row else None, ('worker', 'pstack-missing') if expected == 0 else None)
+
     async def test_worker_result_hides_limits_but_rotation_and_storage_keep_them(self):
         worker = self.worker('codex')
         worker['account_alias'] = 'primary'
@@ -243,24 +295,20 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((payload['quota_limited'], payload['failure_code'], payload['failure_detail']),
                          (True, 'quota_limited', 'limit reached'))
 
-    async def test_worker_plugins_follow_plugin_chats_for_its_chat(self):
+    async def test_worker_plugins_follow_the_dev_chat_tag(self):
         captured = []
         class Runner:
             async def run(self, provider, prompt, cwd, session, **options):
                 captured.append(options.get('plugins'))
                 return RunResult(session or '00000000-0000-4000-8000-000000000001', text='done', success=True)
         pool = WorkerPool(self.store, Runner(), AccountBroker(self.store))
-        cases = ((None, None),
-                 ({'pstack@pstack-claude': [TOPIC]}, {'pstack@pstack-claude': True}),
-                 ({'pstack@pstack-claude': ['-10042:9'], 'other@market': [TOPIC]},
-                  {'pstack@pstack-claude': False, 'other@market': True}))
         for provider in ('claude', 'codex'):
-            for setting, expected in cases:
-                with self.subTest(provider=provider, setting=setting):
-                    self.store.put('plugin_chats', setting)
+            for enabled in (False, True):
+                with self.subTest(provider=provider, enabled=enabled):
+                    self.store.put('chat_tags:' + TOPIC, ['dev_agent'] if enabled else [])
                     captured.clear()
                     await pool.run(self.worker(provider), self.store.topic(TOPIC))
-                    self.assertEqual(captured, [expected])
+                    self.assertEqual(captured, [{'pstack@pstack-claude': enabled}])
 
     async def test_on_demand_tools_follow_goals_changed_while_queued_or_waiting(self):
         from coordinator import control_api
@@ -397,8 +445,47 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.task = self.store.task_create(TOPIC, 'Build', worktree=str(self.root))
 
     async def asyncTearDown(self):
+        await stop_worker_storage(self.store)
         await finish_background_tasks()
         self.store.close()
+
+    async def test_teardown_joins_worker_cleanup_subprocess(self):
+        storage = worker_storage.storage_for(self.store)
+        worker = self.worker()
+        started, release = asyncio.Event(), asyncio.Event()
+        children = []
+        deletion_script = str(Path(host_os.__file__).resolve())
+        spawn = asyncio.create_subprocess_exec
+        close = storage.close
+
+        async def hold_spawn(*args, **kwargs):
+            if args[1:2] != (deletion_script,):
+                return await spawn(*args, **kwargs)
+            started.set()
+            await release.wait()
+            child = await spawn(*args, **kwargs)
+            children.append(child)
+            return child
+
+        def close_storage():
+            release.set()
+            close()
+
+        def check_child():
+            self.assertEqual(len(children), 1, 'Teardown cancelled the deletion subprocess launch')
+            self.assertIsNotNone(children[0].returncode, 'Teardown left the deletion subprocess running')
+
+        for change in (patch.object(asyncio, 'create_subprocess_exec', hold_spawn),
+                       patch.object(storage, 'close', close_storage)):
+            change.start()
+            self.addCleanup(change.stop)
+        with patch.object(worker_storage, 'temp_base', return_value=self.root.resolve()):
+            path = Path(await storage.prepare(worker['id']))
+            (path / 'fixture').write_text('pending cleanup')
+            self.store.worker_complete(worker['id'], {'success': True})
+            storage.schedule(worker['id'])
+            await settle(started.wait())
+        self.addCleanup(check_child)
 
     async def check_absolute_skills_launches(self, attached):
         homes = {alias: self.root / ('account ' + alias) for alias in ('X', 'Y')}
@@ -412,10 +499,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         binary = self.root / 'fake-codex'
         runner = ProviderRunner(self.store.directory, binaries={'codex': str(binary)})
         pool = WorkerPool(self.store, runner, AccountBroker(self.store))
-        notes = []
-        for alias, home in homes.items():
+        for index, (alias, home) in enumerate(homes.items(), start=1):
             with self.subTest(account=alias, attached=attached):
-                sid = '00000000-0000-4000-8000-00000000000' + str(len(notes) + 1)
+                sid = '00000000-0000-4000-8000-00000000000' + str(index)
                 binary.write_text(CODEX_GOAL_SERVER.replace('SID', repr(sid)).replace('ROOT', repr(str(self.root))))
                 binary.chmod(0o700)
                 self.store.put('codex_active_account', alias)
@@ -428,12 +514,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                             patch.object(runner, '_external_writer', AsyncMock(return_value=False)):
                         result = await pool.codex_attached(worker, self.store.topic(TOPIC),
                             RunResult(sid, quota_limited=True), {'instructions': None, 'control': RunControl()}, lambda value: None)
-                    self.assertTrue(result.success, result.error)
+                    self.assertTrue(result.success, result.failure_detail or result.error)
                     directory = Path(result.log_path).parent
                 else:
                     finished = await pool.run(worker, self.store.topic(TOPIC))
                     result = json.loads(finished['result'])
-                    self.assertTrue(result['success'], result.get('error'))
+                    self.assertTrue(result['success'], result.get('failure_detail') or result.get('error'))
                     directory = Path(result['log_path']).parent
                 spec = json.loads((directory / 'spec.json').read_text())
                 env = spec['env']
@@ -442,7 +528,6 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 expected = expected_codex_skills_pointer(env['HOME'], home)
                 payload = spec['initial_payload']
                 note = payload[payload.index('Skills:'):].split('\n\n', 1)[0]
-                notes.append(note)
                 self.assertEqual(note, expected)
                 self.assertNotIn('$CODEX_HOME', note)
                 self.assertNotIn('~/', note)
@@ -451,9 +536,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 requests = read_jsonl(directory / 'stderr.log')
                 turn = next(item for item in requests if item.get('method') == 'turn/start')
                 self.assertIn(expected, turn['params']['input'][0]['text'])
-        self.assertNotEqual(*notes)
 
     async def test_a1_worker_skills_paths_match_each_launch_environment(self):
+        self.store.put('chat_tags:' + TOPIC, ['dev_agent'])
         await self.check_absolute_skills_launches(False)
 
     async def test_a3_attached_worker_transfer_skills_paths_match_each_launch_environment(self):
@@ -508,6 +593,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         row = dict(self.store.db.execute('SELECT * FROM workers ORDER BY id DESC LIMIT 1').fetchone())
         await WorkerPool(self.store, Runner(), AccountBroker(self.store)).run(row, self.store.topic(TOPIC))
         self.assertEqual(captured['effort'], 'xhigh')
+        for rule in ('If Torii or a tool refuses an action, report it. Do not route around it.',
+                     'Do not release, deploy, promote or write to a provider unless the job asks for it.'):
+            self.assertEqual(captured['instructions'].count(rule), 1)
         self.assertIn('- Use one worker.\n- Unicode 日本語', captured['instructions'].split('Current usage policy:\n', 1)[1].split('\nJob: ', 1)[0])
         self.assertNotIn('Owner delegation ' + 'settings', captured['instructions'])
         self.assertIn('Job: ', captured['instructions'])
@@ -833,14 +921,15 @@ for line in sys.stdin:
         emit({'id':request['id'],'result':{'thread':{'id':sid}}})
     elif method=='turn/start':
         child=subprocess.Popen([sys.executable,'-c',
-            'import os,signal,sys,time; from pathlib import Path; '
+            'import fcntl,os,signal,sys,time; from pathlib import Path; '
             'signal.signal(signal.SIGTERM,signal.SIG_IGN if sys.argv[2]=="True" else signal.SIG_DFL); '
-            'Path(sys.argv[1]).write_text(str(os.getpid())); deadline=time.monotonic()+120; '
+            'marker=Path(sys.argv[1]).open("w"); fcntl.flock(marker,fcntl.LOCK_EX); '
+            'marker.write(str(os.getpid())); marker.flush(); deadline=time.monotonic()+120; '
             'exec("while time.monotonic()<deadline and not Path(sys.argv[3]).exists(): time.sleep(.01)")',
             str(root/'ending-child'),sys.argv[4],str(root/'release-child')],start_new_session=sys.argv[5]=='True',
             stdin=subprocess.DEVNULL,stdout=None if outcome=='held-child' else subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
-        while not (root/'ending-child').exists():
+        while not (root/'ending-child').exists() or not (root/'ending-child').read_text():
             time.sleep(.01)
         emit({'id':request['id'],'result':{'turn':{'id':'turn-one'}}})
         emit({'method':'turn/started','params':{'threadId':sid,'turn':{'id':'turn-one'}}})
@@ -862,8 +951,6 @@ for line in sys.stdin:
                     time.sleep(.01)
             if outcome=='held-child':
                 break
-        else:
-            (root/'ending-active').touch()
     elif method=='turn/steer':
         emit({'id':request['id'],'result':{'turnId':'turn-one'}})
 if child is not None:
@@ -900,9 +987,10 @@ if child is not None:
         self.assertFalse(alive(host), 'host is alive after worker completion')
 
     async def assert_worker_processes_ended(self, worker, client):
-        child = int(await until_text(self.root / 'ending-child'))
-        status = worker['status']
-        self.assertFalse(alive(child), 'worker status=%s but provider child pid=%s is alive' % (status, child))
+        marker = self.root / 'ending-child'
+        await until_text(marker)
+        with marker.open('r+') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertFalse(alive(client.child_pid), 'provider is alive after worker completion')
         await self.assert_host_exited(client)
         self.assertEqual(self.store.db.execute(
@@ -971,13 +1059,14 @@ if child is not None:
             await client.stop()
             await settle(asyncio.gather(running, return_exceptions=True))
         self.addAsyncCleanup(cleanup)
-        await until_exists(self.root / 'ending-active')
-        await until(lambda: pool.controls[worker['id']]._ready.is_set())
-        self.assertEqual(await settle(pool.controls[worker['id']].steer('live-steer', 'continue')), 'received')
+        await until(lambda: worker['id'] in pool.controls, 'the worker control to register')
+        receipt = await settle(pool.controls[worker['id']].steer('live-steer', 'continue'), timeout=40)
+        self.assertEqual(receipt, 'received')
         await settle(pool.stop(worker['id']))
         done = await settle(running)
         self.assertEqual(done['status'], 'interrupted')
         self.assertEqual(json.loads(done['result'])['failure_code'], 'owner_stopped')
+        await until_unlocked(self.root / 'ending-child', 'the provider child to release its lock')
         await self.assert_worker_processes_ended(done, client)
 
     async def test_survivor_is_killed_and_recorded_before_worker_completion(self):
@@ -1152,12 +1241,14 @@ for line in sys.stdin:
         print(json.dumps({'type':'goal_status','session_id':sid,'status':'met',
             'condition':text[6:],'reason':'verified','iterations':3}),flush=True)
         print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':'complete'}),flush=True)
+    else:
+        print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':'first pass'}),flush=True)
 ''')
         binary.chmod(0o700)
         runner = ProviderRunner(self.store.directory, {'claude': str(binary)})
         pool = WorkerPool(self.store, runner, AccountBroker(self.store))
         worker = self.worker(goal='all checks pass')
-        await asyncio.wait_for(pool.run(worker, self.store.topic(TOPIC)), 5)
+        await settle(pool.run(worker, self.store.topic(TOPIC)))
         inputs = [event['message']['content'] for event in read_jsonl(self.root / 'inputs.jsonl')]
         self.assertIn('build this', inputs[0])
         self.assertEqual(inputs[1], '/goal all checks pass')
@@ -1544,6 +1635,8 @@ for line in sys.stdin:
         print(json.dumps({'type':'goal_status','session_id':sid,'status':GOAL_STATUS,
             'condition':text[6:],'reason':'verified','iterations':3}),flush=True)
         print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':'complete'}),flush=True)
+    else:
+        print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':'first pass'}),flush=True)
 '''.replace('GOAL_STATUS', repr(goal_status)).replace('QUOTA_LIMITED', repr(quota_limited))
         binary.write_text(script)
         binary.chmod(0o700)

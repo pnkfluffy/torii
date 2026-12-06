@@ -301,6 +301,8 @@ async def prepare_agent_image(store, message, row):
     copy = original.with_name(original.stem + '-agent.jpg')
     if copy.is_file() and not copy.is_symlink() and 0 < copy.stat().st_size <= MAX_AGENT_IMAGE_BYTES:
         return str(copy)
+    if not host_os.image_resize_available():
+        return str(original)
     if store.db.execute("SELECT 1 FROM problems WHERE area='attachment' AND code='image-shrink-failed' "
                         'AND attachment=? LIMIT 1', (row['id'],)).fetchone():
         return str(original)

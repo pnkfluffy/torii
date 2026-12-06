@@ -109,7 +109,10 @@ def load_ci_tests():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--shard', type=load_ci_tests().parse_shard)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--shard', type=load_ci_tests().parse_shard)
+    mode.add_argument('--files', nargs='+', help='unittest modules to run')
+    parser.add_argument('--base', help='first parent for the diff check')
     args = parser.parse_args(argv or [])
     os.umask(0o077)
     root = Path(__file__).resolve().parents[1]
@@ -133,12 +136,16 @@ def main(argv=None):
             scratch = Path(temporary)
             env = dict(os.environ, PYTHONPYCACHEPREFIX=str(scratch / 'bytecode'), TMPDIR=str(scratch))
 
-            def run(name, args):
-                code, stdout, stderr = run_process(args, root, env)
+            def run(name, command):
+                code, stdout, stderr = run_process(command, root, env)
                 (proof / (name + '.stdout.txt')).write_text(stdout)
                 (proof / (name + '.stderr.txt')).write_text(stderr)
-                actions.append({'name': name, 'argv': args, 'exit_code': code})
+                actions.append({'name': name, 'argv': command, 'exit_code': code})
                 save('actions.json', actions)
+                if name == 'unittest' and args.shard:
+                    for line in stdout.splitlines():
+                        if line.startswith('TIMEOUT module '):
+                            print(line, flush=True)
                 if code:
                     raise RuntimeError(name + ' failed; inspect its proof output')
                 return stdout
@@ -155,6 +162,15 @@ def main(argv=None):
             command = [python, str(Path(__file__).with_name('ci-tests.py')), '--out', str(proof / 'suite')]
             if args.shard:
                 command += ['--shard', '%d/%d' % args.shard]
+            elif args.files:
+                command += ['--files', *args.files]
+            if args.base:
+                base = run('merge-base', ['git', 'rev-parse', '--verify', 'HEAD^1']).strip()
+                if base != args.base:
+                    raise ValueError('--base must name the tested commit first parent')
+                result['base'] = base
+            if not args.shard:
+                result['files'] = args.files
             try:
                 try:
                     run('unittest', command)
@@ -172,7 +188,7 @@ def main(argv=None):
                 raise RuntimeError('The test runner did not report a test count')
             if first:
                 run('compile', [python, '-m', 'compileall', '-q', 'coordinator', 'scripts', 'tests'])
-                run('diff-check', ['git', 'diff', '--check'])
+                run('diff-check', ['git', 'diff', '--check', *([args.base, 'HEAD'] if args.base else [])])
             result['passed'] = True
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         result['error'] = str(error)

@@ -5,12 +5,19 @@ import json
 import re
 import time
 
-from . import opencode_accounts, parent_state
+from . import opencode_accounts, parent_replies, parent_state
 
 
 RETRY_SECONDS = 30
 MAX_RETRY_SECONDS = 300
+MAX_ATTEMPTS = 3
 CATCHUP_CHARS = 8000
+QUOTA = ('usage_limited', 'rate_limited', 'out_of_credit')
+FINAL = ('auth_failed', 'model_unavailable', 'refusal', 'max_tokens')
+MESSAGES = (('context_overflow', re.compile(r'prompt is too long|context.length|maximum context|context.window|'
+                                            r'too many tokens(?! per)|exceeds? (?:the )?(?:model )?context', re.I)),
+            ('overloaded', re.compile(r'overloaded', re.I)),
+            ('model_unavailable', re.compile(r'model\b.*\b(?:not found|not available|does not exist|not supported)', re.I)))
 
 
 def provider_error(error):
@@ -37,11 +44,12 @@ def classify(error, fallback='provider_error'):
     if error.get('code') == 'weekly_included_input_token_limit_exceeded':
         return 'usage_limited'
     status = error.get('status')
-    if type(status) is int and status in (401, 402, 403, 429):
-        return {401: 'auth', 402: 'out_of_credit', 403: 'auth', 429: 'rate_limited'}[status]
+    if type(status) is int and status in (401, 402, 403, 429, 503, 529):
+        return {401: 'auth_failed', 402: 'out_of_credit', 403: 'auth_failed', 429: 'rate_limited',
+                503: 'overloaded', 529: 'overloaded'}[status]
     if error.get('name') == 'ContextOverflowError':
         return 'context_overflow'
-    return fallback
+    return next((code for code, pattern in MESSAGES if pattern.search(str(error.get('message') or ''))), fallback)
 
 
 def state(store, key):
@@ -72,7 +80,7 @@ def confirm(session):
         "SELECT id FROM messages WHERE topic=? AND (delivered='uncertain' OR receipt='written')",
         (parent_state.key_topic(session.store, session.key),))]
     seen = opencode_runtime.parent_receipts(session.root, session.session_id, rows, all_sessions=True) if rows else set()
-    session.store.messages_confirm(seen, 'transcript')
+    session.store.messages_confirm(seen, 'transcript', settle_notices=False)
 
 
 def unanswered(store, key, rows):
@@ -83,13 +91,13 @@ def unanswered(store, key, rows):
     if uncertain:
         seen = opencode_runtime.parent_receipts(opencode_runtime.parent_root(store, key),
                                                store.get(key + '_session'), uncertain, all_sessions=True)
-        store.messages_confirm(seen, 'transcript')
+        store.messages_confirm(seen, 'transcript', settle_notices=False)
     recovery = store.get(key + '_lost_turns') or {}
     wanted = set(rows) | set(store.get(key + '_turn') or []) | set(store.get(key + '_lost') or [])
     wanted.update(state(store, key).get('rows', []))
     wanted.update(int(row) for row in recovery)
-    messages = [dict(row) for row in store.db.execute(
-        'SELECT id,kind,text,delivered FROM messages WHERE topic=? ORDER BY id', (topic,))]
+    messages = store.db.execute("SELECT id,kind,text,delivered FROM messages WHERE topic=? "
+                                "AND receipt IS NOT 'prepare_failed' ORDER BY id", (topic,)).fetchall()
     noise = set()
     for row in messages:
         if row['kind'] == 'restarted' or row['kind'] == 'callback' and (
@@ -111,14 +119,25 @@ def unanswered(store, key, rows):
     return actual
 
 
-def failed(store, key, session_id, code, detail, rows, owner=None):
+def failed(session, code, detail, rows, owner=None):
+    """Record a dead turn: wait out a quota, retry a transient failure up to MAX_ATTEMPTS, or settle it."""
+    store, key, session_id = session.store, session.key, session.session_id
     previous = state(store, key)
-    same = previous.get('identity') == identity(store) and previous.get('code') == code
+    same = previous.get('identity') == identity(store) and (previous.get('code') == code or
+                                                            not {code, previous.get('code')} & set(QUOTA))
     attempts = previous.get('attempts', 0) + 1 if same else 1
     phase = 'fresh' if code == 'context_overflow' else 'retry'
-    if previous.get('phase') in ('catchup', 'resuming') and code not in (
-            'usage_limited', 'rate_limited', 'out_of_credit', 'auth'):
+    if previous.get('phase') in ('catchup', 'resuming') and code not in QUOTA + FINAL:
         phase = 'paused'
+    if code in FINAL or phase == 'retry' and code not in QUOTA and attempts >= MAX_ATTEMPTS:
+        turn = store.db.execute('SELECT turn FROM parent_reply_turns WHERE host=? AND checked=0 ORDER BY rowid DESC',
+                                (session.host_id,)).fetchone()
+        with store.transaction():
+            parent_replies.failed(session, turn[0] if turn else 'recovery', sorted(set(rows) | set(previous.get('rows', []))),
+                                  code, detail)
+            for name in ('_opencode_recovery', '_lost_turns', '_lost', '_turn'):
+                store.put(key + name, None)
+        return
     with store.db:
         actual = unanswered(store, key, rows)
         current = {'identity': identity(store), 'code': code, 'detail': detail, 'attempts': attempts,
@@ -132,7 +151,7 @@ def failed(store, key, session_id, code, detail, rows, owner=None):
                 text = parent_state.LOST_TURN % ', '.join('message=%d' % row for row in seen)
                 notice = previous.get('notice')
                 reused = store.db.execute("UPDATE messages SET text=?,delivered='pending',receipt=NULL,updated=? "
-                                          "WHERE id=? AND topic=? AND kind='callback'",
+                                          "WHERE id=? AND topic=? AND kind='callback' AND receipt IS NOT 'prepare_failed'",
                                           (text, time.time(), notice, parent_state.key_topic(store, key))).rowcount
                 if not reused:
                     notice = store.message_save(parent_state.key_topic(store, key), 'callback', text)['id']
@@ -143,9 +162,9 @@ def failed(store, key, session_id, code, detail, rows, owner=None):
         save(store, key, current)
         if phase == 'paused':
             store.enqueue_report(parent_state.key_topic(store, key),
-                'This chat is paused: its fresh catch-up failed (%s). '
+                'This chat is paused: its fresh catch-up failed. '
                 'Torii will not retry it on its own. The selected OpenCode model and your saved messages remain. '
-                'After the host problem is fixed, send a new message to try one fresh catch-up. %s' % (code, detail))
+                'After the host problem is fixed, send a new message to try one fresh catch-up.')
 
 
 def catchup(store, key, current):
@@ -177,7 +196,7 @@ def prepare(session):
             from . import opencode_runtime
             saved = opencode_runtime.records(session.root, session.session_id)
             if saved and (saved[0].get('error') or {}).get('name') == 'ContextOverflowError':
-                failed(store, key, session.session_id, 'provider_error',
+                failed(session, 'provider_error',
                        'Previous native turn failed; its original provider error was not retained. Recheck on this session.',
                        store.get(key + '_turn'))
                 current = state(store, key)
@@ -189,8 +208,8 @@ def prepare(session):
             save(store, key, None)
         return True
     if current['phase'] == 'catchup':
-        failed(store, key, session.session_id, 'disconnected',
-               'The fresh catch-up host stopped while Torii was offline.', current['rows'], current['owner'])
+        failed(session, 'disconnected', 'The fresh catch-up host stopped while Torii was offline.',
+               current['rows'], current['owner'])
         current = state(store, key)
     changed = current['identity'] != identity(store) or current['owner'] != owner_cursor(store, key)
     if changed:

@@ -11,11 +11,12 @@ import inspect
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 
-from . import control_api
-from . import chat_mcp, close_saves, controls, envelopes, health, idle_trim, lifecycle, loadout, onboarding, opencode_subscription, reactions, records, session_storage, signin, topics, updates, vault, workers, workspaces
+from . import control_api, chat_mcp, controls, envelopes, health, lifecycle, loadout, onboarding, opencode_subscription
+from . import problems, reactions, records_keep, session_storage, signin, topics, updates, vault, workers, workspaces
 from .extension import active, optional
 from .log import code_stamp
 
@@ -26,13 +27,13 @@ _DECLARATION = '[A-Z][A-Z0-9_]{1,63}(=[A-Z][A-Z0-9_]{1,63})?'
 SECRET_NAMES = '^$|^ *' + _DECLARATION + '( *, *' + _DECLARATION + ')* *$'
 
 COORDINATOR_OPS = ('keep.save', 'keep.drop', 'telegram.send', 'tasks.create', 'tasks.update', 'tasks.get', 'tasks.list',
-                   'followup.propose', 'followup.ready', 'tasks.note', 'tasks.link', 'tasks.wait', 'pending.fire', 'pending.cancel',
+                   'open.dismiss', 'tasks.note', 'tasks.link', 'tasks.wait', 'pending.fire', 'pending.cancel',
                    'worktree.create', 'workers.spawn', 'workers.steer', 'workers.stop', 'workers.goal',
                    'workers.list', 'service.restart', 'secret.ask', 'secret.list', 'secret.rotate', 'secret.revoke',
                    'account.use', 'accounts.claude_auto', 'account.redeem', 'topic.create', 'topic.close', 'model.parent', 'policy.chat')
 READ_OPS = ('settings.show', 'topics.list', 'topic.show', 'workers.get', 'accounts.list',
             'account.current', 'account.show', 'policy.show', 'projects.list', 'problems.list', 'problems.summary',
-            'tasks.stale', 'pending.list')
+            'tasks.stale', 'pending.list', 'decisions.search', 'open.list')
 active()
 optional('tree_maker')
 if 'trash.move' in control_api.BY_ID:
@@ -47,40 +48,25 @@ ALWAYS_LOADED_TOOLS = {'telegram_send', 'tasks_create', 'tasks_update', 'tasks_g
 
 
 def input_schema(op):
-    types = {'int': 'integer', 'number': 'number', 'bool': 'boolean', 'buttons': 'array', 'wait_next': 'object'}
+    types = {'int': 'integer', 'number': 'number', 'bool': 'boolean', 'buttons': 'array', 'wait_next': 'object',
+             'decisions': 'array', 'open_items': 'array'}
+    enums = {'status': ['open', 'done', 'dropped'], 'job_status': ['open', 'interrupted', 'waiting', 'done', 'dropped'],
+             'wait_kind': control_api.WAIT_KINDS, 'stage': control_api.STAGES, 'finish': control_api.FINISHES,
+             'parent_provider': ['claude', 'codex', 'opencode'], 'provider': ['claude', 'codex'],
+             'worker_provider': control_api.WORKER_PROVIDERS, 'work': ['dev', 'research'],
+             'effort': ['low', 'medium', 'high', 'xhigh', 'max'], 'model_group': ['fable', 'other'],
+             'close_folder': ['trash', 'keep']}
     properties = {}
     required = []
     for name, kind in op.params.items():
         optional = kind.endswith('?')
         base = kind.rstrip('?')
         property_schema = {'type': types.get(base, 'string')}
-        if base == 'status':
-            property_schema['enum'] = ['open', 'done', 'dropped']
-        if base == 'job_status':
-            property_schema['enum'] = ['open', 'interrupted', 'waiting', 'done', 'dropped', 'proposed', 'expired']
-        if base == 'wait_kind':
-            property_schema['enum'] = list(control_api.WAIT_KINDS)
-        if base == 'stage':
-            property_schema['enum'] = list(control_api.STAGES)
-        if base == 'finish':
-            property_schema['enum'] = list(control_api.FINISHES)
-        if base == 'parent_provider':
-            property_schema['enum'] = ['claude', 'codex', 'opencode']
-        if base == 'provider':
-            property_schema['enum'] = ['claude', 'codex']
-        if base == 'worker_provider':
-            property_schema['enum'] = list(control_api.WORKER_PROVIDERS)
+        if base in enums:
+            property_schema['enum'] = list(enums[base])
         if base == 'route_kind':
             property_schema['enum'] = list(control_api.route_kinds())
             property_schema['description'] = control_api.route_kinds_text()
-        if base == 'work':
-            property_schema['enum'] = ['dev', 'research']
-        if base == 'effort':
-            property_schema['enum'] = ['low', 'medium', 'high', 'xhigh', 'max']
-        if base == 'model_group':
-            property_schema['enum'] = ['fable', 'other']
-        if base == 'close_folder':
-            property_schema['enum'] = ['trash', 'keep']
         if base in control_api.LIMITS:
             property_schema['maxLength'] = control_api.LIMITS[base]
         if base == 'secret_name':
@@ -89,6 +75,14 @@ def input_schema(op):
             property_schema['pattern'] = SECRET_NAMES
         if base == 'buttons':
             property_schema['items'] = {'type': 'array', 'items': {'type': 'object'}}
+        if base == 'decisions':
+            property_schema.update(maxItems=control_api.ITEM_LIMIT, items={
+                'type': 'object', 'required': ['decision', 'why'], 'additionalProperties': False,
+                'properties': {'decision': {'type': 'string', 'maxLength': control_api.ITEM_TEXT_LIMIT},
+                               'why': {'type': 'string', 'maxLength': control_api.ITEM_TEXT_LIMIT}}})
+        if base == 'open_items':
+            property_schema.update(maxItems=control_api.ITEM_LIMIT,
+                                   items={'type': 'string', 'maxLength': control_api.ITEM_TEXT_LIMIT})
         properties[name] = property_schema
         if (not optional or name == 'message' and op.id in ('topic.create', 'topic.close', 'model.parent', 'policy.chat')
                 or name == 'topic' and op.id == 'model.parent'):
@@ -103,7 +97,7 @@ def tools_list(store=None):
                               'destructiveHint': op.id in ('topic.close', 'trash.move'), 'openWorldHint': False}}
              for name, op in TOOLS.items()]
     tools.append({'name': 'events_post',
-                  'description': "Message another chat's coordinator. The owner sees it. Use only for things that chat must act on now.",
+                  'description': "Message another chat's coordinator. The owner sees it. Only for an action that chat must take now or a result it asked for; 3 lines; no FYI or acknowledgement.",
                   'inputSchema': input_schema(control_api.BY_ID['events.post']),
                   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': False}})
     for tool in tools:
@@ -147,15 +141,15 @@ def _dispatch(store, request, topic, caller):
             arguments.setdefault('status', 'open')
         with store.db:
             result = caller(store, op.id, arguments, source='mcp',
-                                      topic=topic if op.id in ('keep.save', 'keep.drop', 'topic.create', 'topic.close', 'model.parent', 'policy.chat', 'followup.propose', 'followup.ready', 'loadout.swap', 'loadout.show', 'loadout.unswap', 'events.post') else None,
+                                      topic=topic if op.id in ('keep.save', 'keep.drop', 'topic.create', 'topic.close', 'model.parent', 'policy.chat', 'open.list', 'open.dismiss', 'loadout.swap', 'loadout.show', 'loadout.unswap', 'events.post') else None,
                             caller=topic)
         if inspect.isawaitable(result):
-            return _await_tool_result(result, store, op)
-        return _tool_result(result, store, op)
+            return _await_tool_result(result, store, op, topic)
+        return _tool_result(control_api.settle_telegram_upload(store, result), store, op, topic)
     raise ValueError('Unknown method: ' + str(method))
 
 
-async def _await_tool_result(pending, store, op):
+async def _await_tool_result(pending, store, op, topic):
     try:
         result = await pending
         if store.db.in_transaction:
@@ -163,17 +157,23 @@ async def _await_tool_result(pending, store, op):
                 store.db.commit()
             else:
                 store.db.rollback()
-        return _tool_result(result, store, op)
+        return _tool_result(control_api.settle_telegram_upload(store, result), store, op, topic)
     except BaseException:
         if store.db.in_transaction:
             store.db.rollback()
         raise
 
 
-def _tool_result(result, store, op):
+def _tool_result(result, store, op, topic):
     data = result.data
     text = result.text
     if op.kind == control_api.WRITE:
+        try:
+            store.record_cli_call(op.id, None, topic, result.state, 'mcp')
+        except sqlite3.Error:
+            problems.lock_wait(store, 'mcp-cli-call')
+        if not result.ok:
+            problems.record(store, 'mcp', 'write-refused', 'op=%s %s' % (op.id, text), topic=topic)
         keys = ('id', 'number', 'worktree', 'scratch', 'base_commit', 'outbox', 'worker', 'task', 'request', 'results', 'wait', 'message')
         if op.id == 'trash.move':
             keys = ('trash', 'bytes')

@@ -180,6 +180,47 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         store.db.commit()
         return store, wid, sid
 
+    async def test_codex_reattach_timeout_records_the_pending_request(self):
+        store, wid, sid = self.store_worker()
+        binary = self.root / 'codex'
+        binary.write_text('''#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['method'] == 'initialize':
+        print(json.dumps({'id': request['id'], 'result': {}}), flush=True)
+''')
+        binary.chmod(0o700)
+        directory = store.directory / 'hosts' / 'worker-dead'
+        spec = {'argv': [str(binary)], 'cwd': str(self.root), 'env': {'PATH': os.environ['PATH']},
+                'provider': 'codex', 'locks': ['codex-' + sid], 'initial_payload': 'saved task',
+                'fresh': False, 'model': None}
+        host = await HostClient.launch(directory, spec)
+        self.addCleanup(host.detach)
+        for request in (
+            {'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'torii', 'version': '1'}}},
+            {'method': 'initialized', 'params': {}},
+            {'id': 2, 'method': 'thread/resume', 'params': {'cwd': str(self.root), 'approvalPolicy': 'never',
+                'sandbox': 'danger-full-access', 'threadId': sid, 'excludeTurns': True}},
+        ):
+            await host.request('write', line=json.dumps(request))
+        self.assertEqual(json.loads(await settle(host.next_event()))['id'], 1)
+        host.detach()
+        runner = ProviderRunner(store.directory, binaries={'codex': str(binary)})
+        pool = WorkerPool(store, runner, AccountBroker(store))
+        wait_for = asyncio.wait_for
+
+        async def expire_pending_request(awaitable, timeout):
+            return await wait_for(awaitable, 0 if timeout == 10 * RunControl().receipt_timeout else timeout)
+
+        with patch('coordinator.native_protocol.asyncio.wait_for', expire_pending_request):
+            await settle(pool.run(pool.get(wid), store.topic('home')))
+        problem = store.db.execute('SELECT code,detail FROM problems WHERE area=? AND worker=?',
+                                   ('worker', wid)).fetchone()
+        self.assertIsNotNone(problem)
+        self.assertEqual(problem['code'], 'execution_failed')
+        self.assertIn('thread/resume', problem['detail'])
+
     async def test_host_dying_during_reattach_requeues_the_same_session_without_a_failure_report(self):
         store, wid, sid = self.store_worker()
         run = AsyncMock(side_effect=[RunResult(sid, failure_code='host_died'), RunResult(sid, success=True)])

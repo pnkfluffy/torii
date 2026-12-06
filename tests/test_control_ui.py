@@ -30,8 +30,16 @@ class ControlUITests(OnboardingFixture):
         self.send(2, '/accounts')
         self.assertEqual(self.labels(), ['Remove personal (Claude)', 'Turn on team (Claude)', 'Remove work (Claude)',
                                          'Sign in signed-out (Claude)', 'Remove work (ChatGPT)',
-                                         'Add Claude', 'Add ChatGPT', 'Models ›'])
+                                         'Add Claude', 'Add ChatGPT', 'Turn reset priming on', 'Models ›'])
         self.assertEqual(self.action('Remove work (ChatGPT)'), {'view': 'remove:chatgpt-work'})
+        self.assertEqual(self.action('Turn reset priming on'),
+                         {'op': 'accounts.reset_prime', 'params': {'enabled': True}, 'page': 'accounts:0'})
+        self.click(3, 'Turn reset priming on')
+        self.assertIs(self.store.get('account_reset_prime'), True)
+        self.assertIn('Turn reset priming off', self.labels())
+        self.click(4, 'Turn reset priming off')
+        self.assertIs(self.store.get('account_reset_prime'), False)
+        self.assertIn('Turn reset priming on', self.labels())
         with self.store.db:
             self.assertTrue(control_api.call(self.store, 'account.use', {'alias': 'work', 'models': 'fable'}).ok)
             self.assertTrue(control_api.call(self.store, 'accounts.codex_auto', {'enabled': False}).ok)
@@ -95,6 +103,23 @@ class ControlUITests(OnboardingFixture):
         self.assertEqual(codex, '🟢 dave@example.com: 0%, week resets in 1d 1h · 23k credits')
         self.assertIn('\n' + claude + '\n', text)
         self.assertIn('\n' + codex, text)
+
+    def test_codex_monthly_window_on_usage_cards(self):
+        from coordinator.codex_accounts import CodexBroker
+        from coordinator.controls import _codex_card
+        from coordinator.health import _codex
+        now = time.time()
+        self.codex('free', 'free@example.com')
+        broker = CodexBroker(self.store)
+        with patch('time.time', return_value=now), self.store.db:
+            broker.record_rate_limit('free', {'primary': {'usedPercent': 0, 'windowDurationMins': 43200,
+                                                          'resetsAt': now + 30 * 86400 - 60}})
+            self.send(2, '/accounts')
+            row = '🟢 free@example.com: 100%, month resets in 29d 23h'
+            self.assertIn(row, self.latest()['text'])
+            self.assertIn(row, _codex(self.store))
+            self.assertRegex(_codex_card(self.store, 'free'), r'Monthly: .*100% · resets in 29d 23h')
+            self.assertIn('monthly 0% used', broker.headroom('free'))
 
     def test_fable_only_limit_keeps_account_available(self):
         now = time.time()
@@ -721,14 +746,14 @@ class ControlUITests(OnboardingFixture):
             '🔴 team@example.com: 31% · 70%, back in 2h 10m · reserve 10%',
             '⚪ work@example.com: signed out',
             '',
-            '**ChatGPT** · auto-switch on (left: week)',
+            '**ChatGPT** · auto-switch on (usage left)',
             '🟢 chatgpt-personal@example.com: 55% · active · 2 resets banked, first expires in 12d · ? credits',
             '⚪ chatgpt-team: signed out',
             '',
             'Sign-in open: ChatGPT, waiting for the device code.']))
         self.assertEqual(self.labels(), ['Remove personal (Claude)', 'Remove team (Claude)', 'Sign in work (Claude)',
                                          'Remove chatgpt-personal (ChatGPT)', 'Sign in chatgpt-team (ChatGPT)',
-                                         'Cancel sign-in', 'Models ›'])
+                                         'Cancel sign-in', 'Turn reset priming on', 'Models ›'])
         self.assertEqual(self.action('Sign in work (Claude)'), {'view': 'account:work'})
         self.assertEqual(self.action('Remove chatgpt-personal (ChatGPT)'), {'view': 'remove:chatgpt-personal'})
         self.assertEqual(self.action('Cancel sign-in'),
@@ -747,10 +772,10 @@ class ControlUITests(OnboardingFixture):
         with self.store.db:
             self.store.put('codex_active_account', 'dave')
         self.show('accounts:0')
-        self.assertIn('**ChatGPT** · auto-switch off (left: week)', self.latest()['text'])
+        self.assertIn('**ChatGPT** · auto-switch off (usage left)', self.latest()['text'])
         self.assertIn('🟢 dave@example.com: 55% · active', self.latest()['text'])
         self.assertEqual(self.labels(), ['Remove dave (ChatGPT)', 'Remove frank (ChatGPT)', 'Add Claude', 'Add ChatGPT',
-                                         'Models ›'])
+                                         'Turn reset priming on', 'Models ›'])
         with self.store.db:
             self.assertTrue(control_api.call(self.store, 'account.use', {'alias': 'frank'}).ok)
             self.assertTrue(control_api.call(self.store, 'accounts.codex_auto', {'enabled': True}).ok)
@@ -789,9 +814,9 @@ class ControlUITests(OnboardingFixture):
         self.send(2, '/accounts')
         order = sorted(range(13), key=lambda number: 'gone%d@example.com' % number)
         self.assertEqual(self.labels(), ['Sign in gone%d (Claude)' % number for number in order[:12]]
-                         + ['Add Claude', 'Add ChatGPT', 'Models ›', 'Next ›'])
+                         + ['Add Claude', 'Add ChatGPT', 'Turn reset priming on', 'Models ›', 'Next ›'])
         self.click(3, 'Next ›')
-        self.assertEqual(self.labels(), ['Sign in gone%d (Claude)' % order[12], 'Add Claude', 'Add ChatGPT', 'Models ›',
+        self.assertEqual(self.labels(), ['Sign in gone%d (Claude)' % order[12], 'Add Claude', 'Add ChatGPT', 'Turn reset priming on', 'Models ›',
                                          '‹ Previous'])
         self.assertEqual(self.store.get('control_ui:' + TOPIC)['where'], 'accounts:1')
         self.click(4, 'Add Claude')
@@ -900,7 +925,7 @@ class ControlUITests(OnboardingFixture):
                     number += 1
                     text = self.latest()['text']
                     self.assertIn(_subscription(self.store), text)
-                    self.assertIn(_codex(self.store) or '**ChatGPT left** (week)\nNo accounts', text)
+                    self.assertIn(_codex(self.store) or '**ChatGPT left**\nNo accounts', text)
                     self.assertEqual(text.count('**Subscriptions left**'), 1)
                     self.assertEqual(text.count('**ChatGPT left**'), 1)
                     self.assertIn('/waiting - ', text)

@@ -10,10 +10,12 @@ import time
 import uuid
 
 from . import problems, parent_state
-from .parent_state import (LOST_TURN, _active_clients, RESTART_MESSAGES, RESTART_MESSAGE_CHARS, RESTART_MESSAGE_HEAD)
+from .parent_replies import abandoned, completed, failed, started
+from .reactions import finish_turn, handed_off, parent_tools
+from .parent_state import _active_clients
 from .accounts import AccountBroker, DEFAULT_ACCOUNTS, account_label, account_pick
 from .claude_settings import claude_md_excludes, plugin_switches
-from .failures import internal_detail
+from .failures import claude_failure, internal_detail
 from .shared_mcp import write_config as write_shared_mcp_config
 from .native_protocol import NativeProtocol, RunControl
 from .policy import chat_policy
@@ -95,6 +97,7 @@ class LaunchInputs:
 
 class CoordinatorSession:
     provider = 'claude'
+    retries_in_place = False
 
     @staticmethod
     def transcript_receipts(path, rows, batch_ids=None):
@@ -306,8 +309,9 @@ class CoordinatorSession:
         (store.directory / 'chats').mkdir(exist_ok=True, mode=0o700)
         memory_directory.parent.mkdir(exist_ok=True, mode=0o700)
         memory_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        from .worker_hooks import claude_hooks
         settings = {'ultracode': False, 'autoMemoryDirectory': str(memory_directory.resolve()),
-                    'claudeMdExcludes': claude_md_excludes(Path.home())}
+                    'claudeMdExcludes': claude_md_excludes(Path.home()), 'disableAllHooks': False, 'hooks': claude_hooks()}
         plugins = plugin_switches(store, topic)
         if plugins:
             settings['enabledPlugins'] = plugins
@@ -335,10 +339,11 @@ class CoordinatorSession:
         name = 'coordinator-mcp' + ('-' + hashlib.sha256(topic.encode()).hexdigest()[:16] if topic else '') + '.json'
         path = store.directory / name
         temporary = store.directory / (name + '.tmp')
+        root = Path(__file__).resolve().parents[1]
         config = {'mcpServers': {'torii': {'command': sys.executable,
-                                          'args': ['-m', 'coordinator', '--state-dir', str(store.directory), 'mcp'] +
+                                          'args': [str(root / 'scripts' / 'torii-cli.py'), '--state-dir', str(store.directory), 'mcp'] +
                                                   (['--topic=' + topic] if topic else []),
-                                          'env': {'PYTHONPATH': str(Path(__file__).resolve().parents[1])}}}}
+                                          'env': {'PYTHONPATH': str(root)}}}}
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(descriptor, 'w') as stream:
@@ -391,7 +396,6 @@ class CoordinatorSession:
     def _apply_event_state(self, event, replay=False):
         if (not replay and self.protocol.provider == 'claude' and event.get('type') == 'assistant'
                 and event.get('parent_tool_use_id') is None):
-            from .reactions import parent_tools
             with self.store.db:
                 message = event.get('message')
                 parent_tools(self.store, self._turn_rows,
@@ -483,13 +487,16 @@ class CoordinatorSession:
                         continue
                     from . import memory
                     memory.check(self.store, self.topic)
-                    if event.get('is_error') and (self.protocol.failure or self.launch_state == 'detached'):
+                    lost = event.get('is_error') and (self.protocol.failure or self.launch_state == 'detached')
+                    if lost:
                         self.stale = True
                         self._lost |= self._turn_rows - self._unreplayed
                         with self.store.db:
                             self.store.put(self.key + '_lost', sorted(self._lost))
                     self.protocol.failure = None
-                    text = event.get('result') or ''
+                    text = event.get('result') if isinstance(event.get('result'), str) else ''
+                    code = event.get('is_error') and not lost and (claude_failure(text) or 'provider_error')
+                    quota = code == 'quota_limited' and not self._stopping
                     logger.info('coordinator turn session=%s error=%s', self.session_id, bool(event.get('is_error')))
                     if self.on_turn:
                         try:
@@ -497,19 +504,26 @@ class CoordinatorSession:
                         except Exception as exc:
                             logger.warning('coordinator turn callback failed session=%s type=%s',
                                            self.session_id, type(exc).__name__)
-                    from .reactions import finish_turn
                     with self.store.db:
-                        if not event.get('is_error') and not self._stopping:
-                            from .parent_replies import completed
-                            turn = self.store.get(self.key + '_reply_turn') or {}
-                            identity = turn['turn'] if turn.get('host') == self.host_id else self.process.event_sequence
-                            completed(self, identity, self._turn_rows - self._unreplayed, event.get('result') or '')
+                        turn = self.store.get(self.key + '_reply_turn') or {}
+                        identity = turn['turn'] if turn.get('host') == self.host_id else self.process.event_sequence
+                        if self._stopping or lost or quota:
+                            abandoned(self, identity)
+                        elif code:
+                            failed(self, identity, self._turn_rows - self._unreplayed, code, text[:200])
                         else:
-                            from .parent_replies import abandoned
-                            turn = self.store.get(self.key + '_reply_turn') or {}
-                            abandoned(self, turn.get('turn') if turn.get('host') == self.host_id else self.process.event_sequence)
+                            completed(self, identity, self._turn_rows - self._unreplayed, text)
                         self.store.put(self.key + '_reply_turn', None)
-                        finish_turn(self.store, self._turn_rows)
+                        if quota:
+                            if self.launch_state != 'managed':
+                                self.router.record_rate_limit(self.account_alias, {}, True)
+                            self.router.activate(model=self.model)
+                        else:
+                            finish_turn(self.store, self._turn_rows)
+                    if quota:
+                        self.relaunch(self._turn_rows | self._unreplayed)
+                        self.process.ack()
+                        continue
                     self._track(set())
                 if self.idle() and self.movable():
                     self.relaunch(refresh=self._account_move() is not None)
@@ -525,12 +539,10 @@ class CoordinatorSession:
     def _handed_off(self, message_id):
         rows = self._rows.get(message_id, set()) & self._turn_rows
         if rows:
-            from .reactions import handed_off
             with self.store.db:
                 for row in rows:
                     handed_off(self.store, row)
                 if self.host_id:
-                    from .parent_replies import started
                     turn = self.store.get(self.key + '_reply_turn') or {}
                     if turn.get('host') != self.host_id:
                         turn = {'host': self.host_id, 'turn': str(uuid.uuid4())}
@@ -651,7 +663,6 @@ class CoordinatorSession:
 
     async def _stop(self):
         self._stopping = True
-        from .parent_replies import abandoned
         with self.store.db:
             abandoned(self)
         self.control.close()
@@ -663,7 +674,6 @@ class CoordinatorSession:
 
     async def detach(self):
         self._stopping = True
-        from .parent_replies import abandoned
         with self.store.db:
             abandoned(self)
         self.control.close()

@@ -43,12 +43,6 @@ def set_desired(store, message, emoji):
     target = reaction_target(store, message)
     if target is None:
         return
-    if emoji == '👌' and store.db.execute('''SELECT 1 FROM parent_reply_owners m
-            JOIN parent_reply_turns r ON r.host=m.host AND r.turn=m.turn WHERE m.message=?
-            AND NOT EXISTS (SELECT 1 FROM tasks WHERE origin=m.message) AND NOT EXISTS (
-                SELECT 1 FROM outbox o WHERE o.topic=r.topic AND o.kind!='local-note'
-                AND o.id>r.outbox_start AND o.delivered=1)''', (message,)).fetchone():
-        emoji = None
     store.db.execute("UPDATE " + target['table'] + """ SET reaction_desired=?,
         reaction_state=CASE WHEN reaction_state='disabled' THEN 'disabled' ELSE 'pending' END,
         reaction_attempts=0,reaction_retry=0
@@ -137,7 +131,7 @@ async def deliver_reaction(store, telegram):
                 reaction_first_failed=COALESCE(reaction_first_failed,?) WHERE id=? AND (reaction_desired IS ? OR ?)''',
                                        ('disabled' if disabled else 'pending', now + delay, first_failed,
                                         row['id'], desired, disabled))
-            if updated.rowcount and (row['reaction_first_failed'] is None or disabled):
+            if updated.rowcount and disabled:
                 problems.record(store, 'telegram', 'reaction-timeout' if error.reason == 'timeout' else 'reaction-failed',
                                 ('outbox=%s ' % row['id'] if row['source'] == 'outbox' else '') +
                                 'telegram=%s disabled=%s attempts=%s' % (error.code, disabled, row['reaction_attempts'] + 1),

@@ -75,7 +75,7 @@ class OpenCodeAccountsTests(unittest.TestCase):
         self.assertIs(self.call('settings.get').data['opencode_enabled'], False)
 
     def test_binary_resolves_each_process_pin_without_changing_setting(self):
-        paths = {v: install_versioned_opencode(self.root / 'versions', v) for v in ('1.19.0', '1.19.3')}
+        paths = {v: install_versioned_opencode(self.root / 'versions', v) for v in ('1.19.3', '1.19.6')}
         for pin in paths:
             for selected in paths:
                 with self.subTest(pin=pin, selected=selected), patch.object(opencode_accounts, 'PINNED_VERSION', pin):
@@ -123,7 +123,7 @@ class OpenCodeAccountsTests(unittest.TestCase):
                 self.assertEqual(str(actual.exception), str(expected.exception))
 
     def test_binary_outside_versioned_layout_is_unchanged(self):
-        for configured in (None, '', 'opencode', str(self.install_binary('1.19.0'))):
+        for configured in (None, '', 'opencode', str(self.install_binary('1.19.3'))):
             with self.subTest(configured=configured):
                 self.store.put('opencode_binary', configured)
                 self.assertEqual(opencode_accounts.binary(self.store), configured)
@@ -132,21 +132,21 @@ class OpenCodeAccountsTests(unittest.TestCase):
             opencode_accounts.check_ready(self.store)
 
     def test_binary_missing_or_mismatched_sibling_keeps_today_refusal(self):
-        configured = install_versioned_opencode(self.root / 'versions', '1.19.0')
+        configured = install_versioned_opencode(self.root / 'versions', '1.19.3')
         self.store.put('opencode_binary', str(configured))
         self.ready_account()
-        sibling = self.root / 'versions/1.19.3'
+        sibling = self.root / 'versions/1.19.6'
         manifest = sibling / 'node_modules/opencode-ai/package.json'
         for state in ('missing', 'missing-binary', 'wrong-version', 'wrong-package', 'invalid-json'):
             with self.subTest(state=state):
                 if state == 'missing-binary':
                     manifest.parent.mkdir(parents=True)
-                    manifest.write_text(json.dumps({'name': 'opencode-ai', 'version': '1.19.3'}))
+                    manifest.write_text(json.dumps({'name': 'opencode-ai', 'version': '1.19.6'}))
                 elif state == 'wrong-version':
-                    install_versioned_opencode(self.root / 'versions', '1.19.3')
+                    install_versioned_opencode(self.root / 'versions', '1.19.6')
                     manifest.write_text(json.dumps({'name': 'opencode-ai', 'version': '1.18.0'}))
                 elif state == 'wrong-package':
-                    manifest.write_text(json.dumps({'name': 'other', 'version': '1.19.3'}))
+                    manifest.write_text(json.dumps({'name': 'other', 'version': '1.19.6'}))
                 elif state == 'invalid-json':
                     manifest.write_text('{')
                 self.assertEqual(opencode_accounts.binary(self.store), str(configured))
@@ -154,10 +154,10 @@ class OpenCodeAccountsTests(unittest.TestCase):
                     opencode_accounts.check_ready(self.store)
 
     def test_binary_unverified_source_prefix_does_not_select_sibling(self):
-        configured = install_versioned_opencode(self.root / 'versions', '1.19.0')
-        install_versioned_opencode(self.root / 'versions', '1.19.3')
+        configured = install_versioned_opencode(self.root / 'versions', '1.19.3')
+        install_versioned_opencode(self.root / 'versions', '1.19.6')
         self.store.put('opencode_binary', str(configured))
-        manifest = self.root / 'versions/1.19.0/node_modules/opencode-ai/package.json'
+        manifest = self.root / 'versions/1.19.3/node_modules/opencode-ai/package.json'
         manifest.write_text(json.dumps({'name': 'opencode-ai', 'version': '1.18.0'}))
         self.assertEqual(opencode_accounts.binary(self.store), str(configured))
 
@@ -302,7 +302,7 @@ class OpenCodeAccountsTests(unittest.TestCase):
 
     def test_turn_on_refuses_wrong_version_or_failed_version_probe(self):
         self.ready_account()
-        for version in ('1.18.0', '1.19.0', '2.0.29', 'OpenCode ' + PINNED_VERSION,
+        for version in ('1.18.0', '1.19.3', '2.0.29', 'OpenCode ' + PINNED_VERSION,
                         ' ' + PINNED_VERSION, PINNED_VERSION + ' ', PINNED_VERSION + '\nextra'):
             with self.subTest(version=version):
                 self.install_binary(version)
@@ -325,7 +325,7 @@ class OpenCodeAccountsTests(unittest.TestCase):
         with patch('coordinator.opencode_accounts.subprocess.run', side_effect=OSError('unavailable')):
             self.assert_refused(self.call('opencode.binary', path=str(binary)), 'could not report its version')
         self.assertIsNone(self.store.get('opencode_binary'))
-        for version in ('1.18.0', '1.19.0'):
+        for version in ('1.18.0', '1.19.3'):
             with self.subTest(version=version):
                 binary = self.install_binary(version=version)
                 self.store.put('opencode_binary', None)
@@ -514,7 +514,7 @@ class OpenCodeBrokenPathStartupTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(control_api.Refused) as refused:
             opencode_accounts.check_ready(self.store)
         self.assertEqual(str(refused.exception),
-                         'Set opencode_binary to the absolute path of the pinned OpenCode 1.19.3 binary.')
+                         'Set opencode_binary to the absolute path of the pinned OpenCode 1.19.6 binary.')
         for provider in events:
             with self.subTest(provider=provider):
                 result = await pool.runner.run(provider, 'startup fixture', self.root,

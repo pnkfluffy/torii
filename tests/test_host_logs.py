@@ -1,6 +1,6 @@
 import asyncio
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import errno
 import json
 import logging
@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -17,7 +18,7 @@ import uuid
 
 from coordinator import host_os
 from coordinator import control_api, mcp, problems, sweeps
-from coordinator.host import HostClient, _reap_launchers, alive, host_state
+from coordinator.host import HostClient, _reap_launchers, _serve, alive, host_state
 from coordinator.service import Service
 from coordinator.store import Store
 from tests.support import read_jsonl, settle, until
@@ -36,6 +37,118 @@ def retry_state(store, name):
 
 
 PACED_STEPS = 1000
+
+
+class HostEventExitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_host_journals_pending_stdout_lines_after_child_exit(self):
+        await self.check_host_stdout_drain()
+
+    async def test_host_publishes_exit_record_after_stdout_read_error(self):
+        await self.check_host_stdout_drain(fail_read=True)
+
+    async def check_host_stdout_drain(self, fail_read=False):
+        first = json.dumps({'type': 'system', 'subtype': 'init'})
+        terminal = json.dumps({'type': 'result', 'subtype': 'success'})
+        read_fd, write_fd = os.pipe()
+        with tempfile.TemporaryDirectory() as root, \
+                os.fdopen(read_fd, 'rb', buffering=0) as pipe, \
+                os.fdopen(write_fd, 'wb', buffering=0) as writer:
+            os.set_blocking(pipe.fileno(), False)
+            directory = Path(root)
+            (directory / 'spec.json').write_text(json.dumps({
+                'provider': 'claude', 'argv': ['fixture'], 'env': {}, 'cwd': root, 'group_owned': True,
+            }))
+            stdout = asyncio.StreamReader()
+            transport = Mock()
+            transport.is_closing.return_value = False
+            transport.get_extra_info.return_value = pipe
+            stdout.set_transport(transport)
+            child = Mock(pid=123, stdout=stdout, returncode=None, wait=AsyncMock(return_value=0))
+            server = Mock(wait_closed=AsyncMock())
+            read_failed = False
+            read = os.read
+
+            def read_stdout(fd, count):
+                nonlocal read_failed
+                if fail_read and fd == read_fd:
+                    read_failed = True
+                    raise OSError(errno.EIO, 'Forced stdout read error')
+                return read(fd, count)
+
+            async def child_exits(tasks, timeout):
+                if child.returncode is None:
+                    prefix = first if fail_read else first[:9]
+                    stdout.feed_data(prefix.encode())
+                    writer.write((first[len(prefix):] + '\n' + terminal + '\n').encode())
+                    child.returncode = 0
+                return set(), set(tasks)
+
+            with patch('coordinator.host.extension.active') as extension, \
+                    patch('coordinator.host.asyncio.start_unix_server', return_value=server), \
+                    patch('coordinator.host.asyncio.wait', side_effect=child_exits), \
+                    patch.object(os, 'read', side_effect=read_stdout), \
+                    patch('coordinator.host.os.killpg', side_effect=ProcessLookupError):
+                extension.return_value.launch_process = AsyncMock(return_value=child)
+                await _serve(directory, {})
+
+            self.assertEqual(read_failed, fail_read)
+            records = read_jsonl(directory / 'events.jsonl')
+            self.assertEqual([record['data'] for record in records], [first] if fail_read else [first, terminal])
+            self.assertEqual(json.loads((directory / 'exit.json').read_text())['returncode'], 0)
+
+    async def test_terminal_event_written_between_empty_read_and_exit_check(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            journal = directory / 'events.jsonl'
+            ready = {'type': 'system', 'subtype': 'init'}
+            terminal = {'type': 'result', 'subtype': 'success'}
+
+            def append(seq, data):
+                with journal.open('a') as stream:
+                    stream.write(json.dumps({'seq': seq, 'data': json.dumps(data)}) + '\n')
+
+            append(1, ready)
+            client = HostClient(directory, last_seq=1)
+            self.addCleanup(client.detach)
+            read = client._read_record
+
+            def publish_after_empty_read(stream):
+                record = read(stream)
+                if record is None and not (directory / 'exit.json').exists():
+                    append(2, terminal)
+                    (directory / 'exit.json').write_text(json.dumps({'returncode': 0}))
+                return record
+
+            with patch.object(client, '_read_record', side_effect=publish_after_empty_read):
+                self.assertEqual(await client.next_event(), json.dumps(terminal))
+                self.assertEqual(client.event_sequence, 2)
+                client.ack()
+                self.assertEqual(client.last_seq, 2)
+                self.assertIsNone(await client.next_event())
+                self.assertEqual(await client.wait(), 0)
+
+    async def test_terminal_event_written_during_owned_host_exit_probe(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            journal = directory / 'events.jsonl'
+            journal.touch()
+            (directory / 'pid').write_text(str(os.getpid()))
+            client = HostClient(directory)
+            self.addCleanup(client.detach)
+            terminal = json.dumps({'type': 'result', 'subtype': 'success'})
+
+            def exited(pid):
+                journal.write_text(json.dumps({'seq': 1, 'data': terminal}) + '\n')
+                (directory / 'exit.json').write_text(json.dumps({'returncode': 0}))
+                return None
+
+            with patch('coordinator.host.ownership.read_owner', return_value={'boot': 'boot', 'unique': 'host'}), \
+                    patch('coordinator.host.ownership.backend.boot', return_value='boot'), \
+                    patch('coordinator.host.ownership.backend.metadata', side_effect=exited):
+                self.assertEqual(await client.next_event(), terminal)
+            client.ack()
+            self.assertIsNone(await client.next_event())
+            self.assertEqual(await client.wait(), 0)
 
 
 class HostLogTests(HostTestsSupport, unittest.IsolatedAsyncioTestCase):
@@ -135,6 +248,56 @@ if '--append-system-prompt' in sys.argv:""")
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
+    async def host_logs_idle(self, service):
+        await until(lambda: service.host_logs.queue is not None, 'the host-log cleaner to start', timeout=40)
+        await settle(service.host_logs.queue.join(), timeout=40)
+
+    @contextmanager
+    def hold_exit_cleanup(self, cleaner, directory):
+        notification, release = asyncio.Event(), asyncio.Event()
+        request, clean = cleaner.request, cleaner.clean
+
+        def observe_request(target=None):
+            request(target)
+            if target == {'host': directory.name}:
+                notification.set()
+
+        async def clean_after_release(target):
+            await release.wait()
+            await clean(target)
+
+        with patch.object(cleaner, 'request', observe_request), \
+                patch.object(cleaner, 'clean', clean_after_release):
+            try:
+                yield notification, release
+            finally:
+                release.set()
+
+    async def recorded_group_ended(self, pgid, host_pid=None):
+        from coordinator import process_ownership as ownership
+        if host_pid is not None:
+            def host_gone():
+                _reap_launchers()
+                return not alive(host_pid)
+            await until(host_gone, 'the recorded host process to exit')
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            try:
+                members, ended = await ownership.group_members(pgid)
+            except OSError as error:
+                if error.errno != errno.EAGAIN:
+                    raise
+            else:
+                if ended:
+                    self.assertEqual(members, ())
+                    return
+            await asyncio.sleep(.02)
+
     async def observed(self, predicate, seconds=20):
         deadline = time.monotonic() + seconds
         while not predicate() and time.monotonic() < deadline:
@@ -156,7 +319,9 @@ if '--append-system-prompt' in sys.argv:""")
         worker = self.worker(job)
         service, task = self.start_service()
         directory = await self.finished(worker)
-        self.assertTrue(await self.observed(lambda: not directory.exists()), 'Finished worker host folder was not deleted')
+        await until(lambda: not service.workers.storage.state(worker)['pending'],
+                    'the worker temp cleanup to finish', timeout=40)
+        await until(lambda: not directory.exists(), 'the finished worker host folder to be removed')
         saved = self.row(worker)
         self.assertEqual(Path(json.loads(saved['result'])['log_path']).resolve(),
                          (directory / 'stderr.log').resolve())
@@ -165,13 +330,15 @@ if '--append-system-prompt' in sys.argv:""")
         self.assertTrue(result.ok, result.text)
         await self.until(lambda: self.row(worker)['host'] != saved['host'])
         resumed = await self.finished(worker)
-        self.assertTrue(await self.observed(lambda: not resumed.exists()), 'Resumed worker host folder was not deleted')
+        await until(lambda: not service.workers.storage.state(worker)['pending'],
+                    'the resumed worker temp cleanup to finish', timeout=40)
+        await until(lambda: not resumed.exists(), 'the resumed worker host folder to be removed')
         self.assertEqual(self.row(worker)['session'], saved['session'])
         inputs = read_jsonl(self.root / 'inputs.jsonl')
         self.assertEqual([item['event']['message']['content'].endswith('resume finish')
                           for item in inputs if 'session' in item], [False, True])
         with self.store.db:
-            closed = await control_api.call_async(self.store, 'tasks.update', {'task': job['number'], 'status': 'done', 'summary': 'Closed in test.'}, topic='home')
+            closed = await control_api.call_async(self.store, 'tasks.update', {'task': job['number'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []}, topic='home')
         self.assertTrue(closed.ok, closed.text)
         self.assertTrue(await self.observed(lambda: not directory.exists() and not resumed.exists()),
                         'Closed job kept worker stderr folders')
@@ -339,17 +506,24 @@ if '--append-system-prompt' in sys.argv:""")
             self.store.service_request_settle(request, 'sending')
         (self.root / ('release-' + str(self.row(worker)['pid']))).touch()
         directory = await self.finished(worker)
-        await self.until(lambda: not self.store.db.execute(
-            "SELECT 1 FROM service_requests WHERE op='_cleanup.host_logs' AND state='queued'").fetchone())
-        await asyncio.sleep(.1)
+        await until(lambda: not service.workers.storage.state(worker)['pending'],
+                    'the worker temp cleanup to finish', timeout=40)
+
+        async def drain_cleanup():
+            await until(lambda: not self.store.db.execute(
+                "SELECT 1 FROM service_requests WHERE op='_cleanup.host_logs' AND state='queued'").fetchone(),
+                'the service to dispatch log cleanup', timeout=40)
+            await self.host_logs_idle(service)
+
+        await drain_cleanup()
         self.assertTrue((directory / 'events.jsonl').is_file())
         self.assertTrue((directory / 'writes.jsonl').is_file())
         self.assertEqual(self.store.db.execute('SELECT state FROM service_requests WHERE id=?',
                                               (request,)).fetchone()[0], 'sending')
         directory.chmod(0o500)
         self.store.service_request_settle(request, 'done', {'receipt': 'received'})
-        self.assertTrue(await self.observed(lambda: not (directory / 'events.jsonl').exists()),
-                        'Settled receipt did not release the worker log')
+        await drain_cleanup()
+        self.assertFalse((directory / 'events.jsonl').exists(), 'Settled receipt did not release the worker log')
         self.assertFalse(task.done())
 
     async def test_replaced_parent_folder_goes_current_folder_stays(self):
@@ -380,13 +554,13 @@ if '--append-system-prompt' in sys.argv:""")
         worker = self.worker(self.job())
         service, task = self.start_service()
         directory = await self.finished(worker)
-        self.assertTrue(await self.observed(lambda: not (directory / 'events.jsonl').exists()),
-                        'Worker log was not deleted before restart')
+        await until(lambda: not service.workers.storage.state(worker)['pending'],
+                    'the worker temp cleanup to finish', timeout=40)
+        await until(lambda: not (directory / 'events.jsonl').exists(), 'the worker log to be deleted before restart')
         await self.stop_service(task)
         with self.assertLogs('coordinator', level=logging.INFO) as captured:
             service, task = self.start_service()
-            await self.until(lambda: service.session is not None)
-            await asyncio.sleep(.15)
+            await self.host_logs_idle(service)
         self.assertNotIn(worker, service.worker_tasks)
         self.assertEqual(self.row(worker)['status'], 'done')
         self.assertEqual([record.getMessage() for record in captured.records if record.levelno >= logging.ERROR], [])
@@ -394,16 +568,13 @@ if '--append-system-prompt' in sys.argv:""")
         self.assertFalse(task.done())
 
     async def test_last_worker_after_job_close_removes_all_stderr_folders(self):
-        job = self.job()
-        first, last = self.worker(job), self.worker(job, 'torii-host-wait')
-        service, task = self.start_service()
-        first_directory = await self.finished(first)
+        job, _, first_directory, service = await self._finished_host_without_service()
+        self.assertTrue((first_directory / 'stderr.log').is_file())
+        last = self.worker(job, 'torii-host-wait')
+        task = asyncio.create_task(service.run())
+        self.services.append((service, task))
         await self.until(lambda: self.row(last)['pid'] is not None)
         self.store.task_update(job['id'], status='dropped')
-        await self.until(lambda: not self.store.db.execute(
-            "SELECT 1 FROM service_requests WHERE op='_cleanup.host_logs' AND state='queued'").fetchone())
-        self.assertTrue(first_directory.exists())
-        self.assertTrue((first_directory / 'stderr.log').is_file())
         last_directory = self.directory(last)
         (self.root / ('release-' + str(self.row(last)['pid']))).touch()
         self.assertTrue(await self.observed(lambda: not first_directory.exists() and not last_directory.exists()),
@@ -434,7 +605,8 @@ if '--append-system-prompt' in sys.argv:""")
                 patch('coordinator.opencode_runtime.managed_preference_paths', return_value=(), create=True):
             for provider in ('claude', 'opencode'):
                 with self.subTest(provider=provider):
-                    entered, release = threading.Event(), threading.Event()
+                    loop = asyncio.get_running_loop()
+                    entered, release = asyncio.Event(), threading.Event()
                     targets = []
                     service, task, child = None, None, None
                     worker = self.worker(self.job(), 'torii-host-wait')
@@ -447,7 +619,7 @@ if '--append-system-prompt' in sys.argv:""")
                     def blocked(path):
                         if any(Path(path).resolve().parent == target.resolve().parent and
                                Path(path).name.startswith(target.name + '.deleting-') for target in targets):
-                            entered.set()
+                            loop.call_soon_threadsafe(entered.set)
                             release.wait()
                         return real_remove(path)
                     async def delete(path, **options):
@@ -484,8 +656,7 @@ if '--append-system-prompt' in sys.argv:""")
                             await self.until(host_gone)
                             if provider == 'opencode':
                                 self.assertIsNone(service.workers.storage.state(worker)['path'])
-                            self.assertTrue(await self.observed(entered.is_set),
-                                            'Worker temp cleanup never reached its held delete')
+                            await settle(entered.wait(), timeout=40)
                             self.assertTrue(await self.observed(lambda: not (directory / 'events.jsonl').exists()
                                                               and not (directory / 'writes.jsonl').exists()),
                                             'Temp cleanup blocked finished worker journal deletion')
@@ -612,8 +783,8 @@ if '--append-system-prompt' in sys.argv:""")
         with patch.object(loop, '_run_once', side_effect=counted_turn), \
                 patch('coordinator.host_logs.os.scandir', side_effect=counted_scandir):
             service, task = self.start_service()
-            self.assertTrue(await self.observed(lambda: not os.listdir(quarantine)),
-                            'Service startup did not finish its tiny interrupted deletes')
+            await self.host_logs_idle(service)
+            self.assertEqual(os.listdir(quarantine), [])
         self.assertEqual(visits, Counter({name: 1 for name in names}))
         self.assertLessEqual(max(entries.values()), 1,
                              'Startup processed multiple tiny quarantined folders in one event loop turn')
@@ -758,8 +929,7 @@ if '--append-system-prompt' in sys.argv:""")
         binary.chmod(0o700)
         service = Service(self.store, FakeTelegram(),
                           self.runner({'claude': str(self.binary), 'codex': str(binary)}), self.root)
-        task = asyncio.create_task(service.run())
-        self.services.append((service, task))
+        await service.workers.run(self.row(worker), self.store.topic('home'))
         directory = await self.finished(worker)
         self.assertTrue(json.loads(self.row(worker)['result'])['success'])
         spec = directory / 'spec.json'
@@ -767,8 +937,9 @@ if '--append-system-prompt' in sys.argv:""")
         record['secret_names'] = ['HISTORICAL_NAME']
         spec.write_text(json.dumps(record))
         self.store.task_update(job['id'], status='done')
-        self.assertTrue(await self.observed(lambda: not directory.exists()),
-                        'Closed Codex job kept its finished host folder')
+        task = asyncio.create_task(service.run())
+        self.services.append((service, task))
+        await until(lambda: not directory.exists(), 'the closed Codex host folder to be removed', timeout=40)
         saved = self.row(worker)
         self.store.put('codex_enabled', False)
         self.store.task_update(job['id'], status='open')
@@ -779,15 +950,17 @@ if '--append-system-prompt' in sys.argv:""")
             await self.until(lambda: json.loads(self.row(worker)['result'] or '{}').get('success') is False)
             await self._finish_worker_temp_cleanup(service, worker)
             failed = self.row(worker)
-            self.store.put('codex_enabled', True)
-            with self.store.db:
-                result = control_api.call(self.store, 'workers.steer', {'worker': worker, 'prompt': 'resume'})
-            self.assertTrue(result.ok, result.text)
-            await self.until(lambda: self.row(worker)['host'] != failed['host'])
-            resumed = await self.finished(worker)
-        self.assertTrue(json.loads(self.row(worker)['result'])['success'])
-        self.assertEqual(self.row(worker)['session'], saved['session'])
-        resumed_spec = json.loads((resumed / 'spec.json').read_text())
+            await self.host_logs_idle(service)
+            with patch.object(service.host_logs, 'clean', new=AsyncMock()):
+                self.store.put('codex_enabled', True)
+                with self.store.db:
+                    result = control_api.call(self.store, 'workers.steer', {'worker': worker, 'prompt': 'resume'})
+                    self.assertTrue(result.ok, result.text)
+                await self.until(lambda: self.row(worker)['host'] != failed['host'])
+                resumed = await self.finished(worker)
+                self.assertTrue(json.loads(self.row(worker)['result'])['success'])
+                self.assertEqual(self.row(worker)['session'], saved['session'])
+                resumed_spec = json.loads((resumed / 'spec.json').read_text())
         self.assertEqual(resumed_spec['secret_names'], ['HISTORICAL_NAME'])
         self.assertNotIn('HISTORICAL_NAME', resumed_spec['env'])
 
@@ -808,16 +981,14 @@ if '--append-system-prompt' in sys.argv:""")
         original = pid.read_text()
         pid.write_text('invalid')
         service, task = self.start_service()
-        await self.until(lambda: service.session is not None)
-        await asyncio.sleep(.2)
+        await self.host_logs_idle(service)
         self.assertTrue((directory / 'events.jsonl').is_file())
         await self.stop_service(task)
         pid.write_text(original)
         owner = directory / 'owner.json'
         owner.write_text(json.dumps({'cleanup': 'failed'}))
         service, task = self.start_service()
-        await self.until(lambda: service.session is not None)
-        await asyncio.sleep(.2)
+        await self.host_logs_idle(service)
         self.assertTrue((directory / 'events.jsonl').is_file())
         await self.stop_service(task)
         owner.rename(self.root / 'failed-owner-fixture.json')
@@ -868,7 +1039,6 @@ if '--append-system-prompt' in sys.argv:""")
         beat = asyncio.create_task(heartbeat())
         try:
             with patch('coordinator.worker_storage.os.unlink', new=counted_unlink), \
-                    patch('coordinator.workspaces.cleanup_closed_copies', new=AsyncMock(return_value=False)), \
                     self.assertLogs('coordinator', level='INFO') as captured:
                 service, task = self.start_service()
                 try:
@@ -930,9 +1100,9 @@ if '--append-system-prompt' in sys.argv:""")
         for index in range(2000):
             (directory / ('extra-' + str(index))).touch()
         service, task = self.start_service()
-        moved = await self.observed(lambda: not directory.exists())
+        await until(lambda: service.host_logs.queue is not None, 'the host-log cleaner to start', timeout=40)
+        await until(lambda: not directory.exists(), 'the finished folder to move to quarantine', timeout=40)
         await self.stop_service(task)
-        self.assertTrue(moved, 'Finished folder was not renamed for deletion')
         quarantine = self.state / 'hosts' / '.deleting'
         self.assertTrue(any(quarantine.iterdir()), 'Interrupted deletion did not retain resumable work')
         service, task = self.start_service()
@@ -946,7 +1116,8 @@ if '--append-system-prompt' in sys.argv:""")
             turns += 1
             longest = max(longest, time.monotonic() - started)
         with patch.object(loop, '_run_once', side_effect=counted_turn):
-            complete = await self.observed(lambda: not any(quarantine.iterdir()))
+            await self.host_logs_idle(service)
+        complete = not any(quarantine.iterdir())
         remaining = sum(len(files) + len(directories) for _, directories, files in os.walk(quarantine))
         loops = sorted(candidate.get_coro().cr_frame.f_locals.get('name', '')
                        for candidate in asyncio.all_tasks() if candidate.get_coro().cr_frame is not None
@@ -973,11 +1144,14 @@ if '--append-system-prompt' in sys.argv:""")
 from pathlib import Path
 from coordinator.host import main
 directory,ready,release=map(Path,sys.argv[1:4])
-if sys.argv[4]=='nonchild' and os.fork():
-    deadline=time.monotonic()+10
-    while time.monotonic()<deadline and not ((directory/'sock').exists() and (directory/'child.pid').exists()):
-        time.sleep(.005)
-    os._exit(0)
+if sys.argv[4]=='nonchild':
+    child=os.fork()
+    if child:
+        while not ((directory/'sock').exists() and (directory/'child.pid').exists()):
+            if os.waitpid(child,os.WNOHANG)[0]:
+                os._exit(1)
+            time.sleep(.005)
+        os._exit(0)
 main(directory)
 ready.touch()
 while not release.exists():
@@ -1005,7 +1179,13 @@ while not release.exists():
                 try:
                     with self._delayed_host_teardown(worker, ready, release, nonchild=reattach):
                         service, task = self.start_service()
-                        await self.until(lambda: self.row(worker)['pid'] is not None and service.session is not None)
+                        await until(lambda: service.session is not None, 'the coordinator session to start', timeout=60)
+                        await until(lambda: self.row(worker)['pid'] is not None or self.row(worker)['status'] == 'done',
+                                    'the worker launch to report its result', timeout=60)
+                        worker_row = self.row(worker)
+                        result = json.loads(worker_row['result'] or '{}')
+                        self.assertIsNotNone(worker_row['pid'],
+                                             {key: result.get(key) for key in ('failure_code', 'error', 'failure_detail')})
                         directory = self.directory(worker)
                         host_pid = int((directory / 'pid').read_text())
                         if reattach:
@@ -1017,19 +1197,28 @@ while not release.exists():
                             self.assertEqual(int((directory / 'pid').read_text()), host_pid)
                         (self.root / ('release-' + str(self.row(worker)['pid']))).touch()
                         await self.until(lambda: ready.exists() and self.row(worker)['status'] == 'done')
+                        result = json.loads(self.row(worker)['result'])
+                        self.assertTrue(result['success'],
+                                        {key: result.get(key) for key in ('failure_code', 'error', 'failure_detail')})
+                        await until(lambda: not service.workers.storage.state(worker)['pending'],
+                                    'the worker temp cleanup to finish', timeout=40)
                         await self.until(lambda: not self.store.db.execute(
                             "SELECT 1 FROM service_requests WHERE op='_cleanup.host_logs' AND state='queued'").fetchone())
-                        await service.host_logs.queue.join()
-                        await asyncio.sleep(1.2)
+                        await self.host_logs_idle(service)
+                        await until(lambda: any(key[:3] == (directory.name, 'pid', host_pid)
+                                                for key in service.host_logs.watches),
+                                    'the native exit watch for the finished host')
                         self.assertTrue(alive(host_pid))
                         self.assertTrue((directory / 'events.jsonl').is_file())
                         self.assertTrue((directory / 'writes.jsonl').is_file())
                         self.assertEqual(self.store.task_get(job['id'])['status'], 'open')
                         release.touch()
-                        self.assertTrue(await self.observed(lambda: not directory.exists()),
-                                        'A quiet final worker kept its host folder after the recorded host exited: ' +
-                                        repr([dict(row) for row in self.store.db.execute(
-                                            "SELECT code,detail FROM problems WHERE area='hosts'")]))
+                        if not await self.observed(lambda: not directory.exists()):
+                            host_logs = service.host_logs
+                            self.fail('Quiet host folder stayed after release. alive=%s watched=%s exit_seen=%s problems=%r' % (
+                                alive(host_pid), directory.name in host_logs.watch_hosts, directory.name in host_logs.exited,
+                                [dict(row) for row in self.store.db.execute(
+                                    "SELECT code,detail FROM problems WHERE area='hosts'")]))
                         self.assertEqual(self.store.task_get(job['id'])['status'], 'open')
                         self.assertEqual(self.row(worker)['status'], 'done')
                         await service.host_logs.queue.join()
@@ -1068,16 +1257,26 @@ while not release.exists():
                                 'A live final host did not register a native exit watch: ' +
                                 repr([dict(row) for row in self.store.db.execute(
                                     "SELECT code,detail FROM problems WHERE area='hosts'")]))
-                watched = list(service.host_logs.watches.values())
+                watched = list(service.host_logs.watches.items())
                 self.assertTrue((directory / 'events.jsonl').is_file())
                 self.assertTrue(alive(host_pid))
+
+                def watch_open(key, watch):
+                    _, descriptor, queue = watch
+                    if queue is not None:
+                        return not queue.closed
+                    try:
+                        info = Path('/proc/self/fdinfo', str(descriptor)).read_text()
+                    except FileNotFoundError:
+                        return False
+                    return 'Pid:\t%d' % key[2] in info.splitlines()
+
+                for key, watch in watched:
+                    self.assertTrue(watch_open(key, watch))
                 await settle(self.stop_service(task))
                 self.assertFalse(service.host_logs.watches)
-                for _, descriptor, queue in watched:
-                    if queue is not None:
-                        self.assertTrue(queue.closed)
-                    with self.assertRaises(OSError):
-                        os.fstat(descriptor)
+                for key, watch in watched:
+                    self.assertFalse(watch_open(key, watch))
                 self.assertTrue(alive(host_pid), 'Stopping the cleanup watcher waited for or stopped its host')
                 self.assertTrue((directory / 'events.jsonl').is_file())
         finally:
@@ -1218,13 +1417,18 @@ while not (root/('group-grandchild-release-'+str(os.getpid()))).exists():
                 await until(lambda: any(key[0] == directory.name and key[2] == descendant
                                         for key in service.host_logs.watches), 'the descendant exit watch')
                 self.store.task_update(job['id'], status='done')
-                (self.root / ('group-grandchild-release-' + str(descendant))).touch()
-                self.assertTrue(await self.observed(lambda: not any(
-                    (directory / name).exists() for name in ('events.jsonl', 'writes.jsonl'))),
-                                'The last process-group survivor exited without revisiting its final worker')
+                await until(lambda: not service.workers.storage.state(worker)['pending'],
+                            'the worker temp cleanup to finish', timeout=40)
+                await self.until(lambda: not self.store.db.execute(
+                    "SELECT 1 FROM service_requests WHERE op='_cleanup.host_logs' AND state='queued'").fetchone())
+                await self.host_logs_idle(service)
+                with self.hold_exit_cleanup(service.host_logs, directory) as (notification, cleanup):
+                    (self.root / ('group-grandchild-release-' + str(descendant))).touch()
+                    await settle(notification.wait(), timeout=40)
+                    await settle(self.recorded_group_ended(child_pid), timeout=40)
+                    cleanup.set()
+                    await until(lambda: not directory.exists(), 'the final host folder to be removed', timeout=40)
                 self.assertFalse((directory / 'writes.jsonl').exists())
-                self.assertTrue(await self.observed(lambda: not directory.exists()),
-                                'The final worker directory was not removed')
                 self.assertEqual(self.store.task_get(job['id'])['status'], 'done')
                 self.assertFalse(task.done())
         finally:
@@ -1298,6 +1502,12 @@ os.waitpid(child,0)
                 self.fail('An owned unreaped recorded group could not read its terminal roster: ' + str(error))
             self.assertEqual(terminal, ((), True),
                              'An owned unreaped recorded group could not prove its terminal roster')
+            await self._finish_worker_temp_cleanup(service, worker)
+            pending_temp = self.root / 'held-worker-temp'
+            pending_temp.mkdir()
+            with self.store.db:
+                self.store.db.execute('UPDATE worker_temp_state SET path=?,pending=1 WHERE worker=?',
+                                      (str(pending_temp), worker))
             await service.host_logs.clean({'worker': worker})
             self.assertTrue(all(not (directory / name).exists() for name in ('events.jsonl', 'writes.jsonl')),
                             'A terminal unreaped recorded group kept its journals after signal zero was denied')
@@ -1510,8 +1720,8 @@ os.waitpid(child,0)
         self.assertFalse(json.loads(self.row(worker)['result'])['success'])
         self.store.task_update(job['id'], status='done')
         service, task = self.start_service()
-        self.assertTrue(await self.observed(lambda: not directory.exists()),
-                        'A recorded failed host launcher kept its closed-job folder')
+        await self.host_logs_idle(service)
+        await until(lambda: not directory.exists(), 'the failed launcher host folder to be removed', timeout=40)
         self.assertFalse(task.done())
 
     @patch('coordinator.host_os.uses_worker_coalitions', new=lambda: False)
@@ -1520,36 +1730,11 @@ os.waitpid(child,0)
             with self.subTest(survivor=survivor):
                 worker = self.worker(self.job(), 'torii-host-logs-independent-hold')
                 service = self._host_log_service()
-                from coordinator import process_ownership as ownership
                 cleanup = None
                 run = asyncio.create_task(service.workers.run(self.row(worker), self.store.topic('home')))
                 directory = None
                 host_pid = child_pid = None
                 stop_guard = None
-
-                async def recorded_group_ended(wait_for_host=False):
-                    while True:
-                        if wait_for_host:
-                            _reap_launchers()
-                            if alive(host_pid):
-                                await asyncio.sleep(.02)
-                                continue
-                        try:
-                            os.killpg(child_pid, 0)
-                        except ProcessLookupError:
-                            return
-                        except PermissionError:
-                            pass
-                        try:
-                            members, ended = await ownership.group_members(child_pid)
-                        except OSError as error:
-                            if error.errno != errno.EAGAIN:
-                                raise
-                        else:
-                            if ended:
-                                self.assertEqual(members, ())
-                                return
-                        await asyncio.sleep(.02)
 
                 try:
                     await self.until(lambda: self.row(worker)['pid'] is not None)
@@ -1567,30 +1752,34 @@ os.waitpid(child,0)
                     if survivor == 'host':
                         os.kill(host_pid, signal.SIGSTOP)
                         os.killpg(child_pid, signal.SIGTERM)
-                        await asyncio.wait_for(recorded_group_ended(), 40)
+                        await settle(self.recorded_group_ended(child_pid), timeout=40)
                         self.store.worker_complete(worker, {'success': False,
                             'session_id': self.row(worker)['session'], 'error': 'Test final result before host failure'})
                     else:
                         os.kill(host_pid, signal.SIGKILL)
-                        await asyncio.wait_for(asyncio.shield(run), 5)
+                        await settle(asyncio.shield(run))
                     self.assertFalse((directory / 'exit.json').exists())
                     self.assertTrue(alive(host_pid) if survivor == 'host' else alive(child_pid))
                     await service.host_logs.clean({'worker': worker})
                     self.assertTrue((directory / 'events.jsonl').is_file(),
                                     'Cleanup deleted a log while a recorded process was still alive')
                     self.assertTrue((directory / 'writes.jsonl').is_file())
-                    if survivor == 'host':
-                        os.kill(host_pid, signal.SIGKILL)
-                    else:
-                        os.killpg(child_pid, signal.SIGTERM)
-                    await asyncio.wait_for(asyncio.shield(run), 5)
-                    self.store.task_update(self.row(worker)['task'], status='done')
-                    cleanup = asyncio.create_task(service.host_logs.run())
-                    await asyncio.wait_for(recorded_group_ended(wait_for_host=True), 40)
-                    self.assertFalse((directory / 'exit.json').exists())
-                    self.assertTrue(await self.observed(lambda: not any(
-                        (directory / name).exists() for name in ('events.jsonl', 'writes.jsonl'))),
-                                    'Native exit notification kept the journals after both recorded processes ended')
+                    with self.hold_exit_cleanup(service.host_logs, directory) as (notification, release), \
+                            patch.object(service.host_logs, '_temp_pending', return_value=True):
+                        cleanup = asyncio.create_task(service.host_logs.run())
+                        if survivor == 'host':
+                            os.kill(host_pid, signal.SIGKILL)
+                        else:
+                            os.killpg(child_pid, signal.SIGTERM)
+                        await settle(asyncio.shield(run))
+                        self.store.task_update(self.row(worker)['task'], status='done')
+                        await settle(notification.wait(), timeout=40)
+                        await settle(self.recorded_group_ended(child_pid, host_pid), timeout=40)
+                        self.assertFalse((directory / 'exit.json').exists())
+                        release.set()
+                        await until(lambda: not any((directory / name).exists()
+                                                    for name in ('events.jsonl', 'writes.jsonl')),
+                                    'the journals to be removed after native exit', timeout=40)
                     self.assertFalse((directory / 'writes.jsonl').exists())
                     self.assertTrue((directory / 'spec.json').is_file())
                     await self._finish_worker_temp_cleanup(service, worker)
@@ -1736,7 +1925,7 @@ os.waitpid(child,0)
             self.assertTrue(all(json.loads((folder / 'logs-deleted.json').read_text()) is True for folder in directories))
             self.assertTrue(all(size == 4 for _, size in calls))
             with self.store.db:
-                closed = await control_api.call_async(self.store, 'tasks.update', {'task': job['number'], 'status': 'done', 'summary': 'Closed in test.'},
+                closed = await control_api.call_async(self.store, 'tasks.update', {'task': job['number'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []},
                                           source='cli', topic='home')
             self.assertTrue(closed.ok, closed.text)
             with self.store.db:
@@ -1839,11 +2028,12 @@ os.waitpid(child,0)
         self.assertEqual(permissions, [], 'Routine cleanup rewrote already sufficient host directory permissions')
 
     @patch('coordinator.host_os.uses_worker_coalitions', new=lambda: False)
-    @patch('coordinator.close_saves.preserve_worker_proofs', new=AsyncMock(return_value=True))
     async def test_startup_many_hosts_is_one_scan_and_idle_work_does_not_repeat(self):
         job, seed, source, service = await self._finished_host_without_service()
         total = 100
         seed_row = self.row(seed)
+        seed_result = json.loads(seed_row['result'])
+        self.assertTrue(seed_result['success'], seed_result.get('error'))
         host_pid = int((source / 'pid').read_text())
         child_pid = int((source / 'child.pid').read_text())
         exited_pids = {host_pid, child_pid}
@@ -1990,6 +2180,7 @@ os.waitpid(child,0)
                                   'visited=%d root_scans=%d root_entries=%d index_rows=%d index_commits=%d commits=%d fsyncs=%d' % (
                                       total, len(visited), len(root_scans), len(root_entries), sql_counts['index_rows'],
                                       sql_counts['index_commits'], sql_counts['commits'], len(marker_fsyncs)))
+                await self.host_logs_idle(service)
                 startup_elapsed = time.monotonic() - startup_started
                 self.assertEqual(nonworker_boundaries, [32], 'Startup did not exercise its nonworker batch boundary')
                 self.assertEqual(set(visited), {directory.name for directory in directories})
@@ -2005,14 +2196,14 @@ os.waitpid(child,0)
                 self.assertLessEqual(sql_counts['index_commits'], (total + 31) // 32,
                                      'Startup committed a separate host index transaction for every folder')
                 self.assertLessEqual(len(marker_fsyncs), 2, 'Startup fsynced an ended marker payload once per host')
-                self.assertTrue(all(not directory.exists() for directory in directories))
+                self.assertEqual([directory.name for directory in directories if directory.exists()], [])
                 inspected = visited.copy()
                 scanned = len(root_entries)
                 for index in range(20):
                     await service.workers_once()
                     await service.controls_once()
                     await asyncio.sleep(0)
-                await asyncio.sleep(.25)
+                await self.host_logs_idle(service)
                 self.assertEqual(visited, inspected, 'Idle worker passes repeated already deleted host work')
                 self.assertEqual(len(root_entries), scanned, 'Idle worker passes scanned historical hosts')
                 service.host_logs.request({'worker': worker_ids[-1]})
@@ -2033,7 +2224,7 @@ os.waitpid(child,0)
             await beat
 
     @patch('coordinator.host_logs.ownership.select', new=lambda *args: [])
-    async def test_host_log_delete_backs_off_to_a_day_with_one_problem_per_failure(self):
+    async def test_host_log_delete_backs_off_to_a_day_with_one_problem(self):
         job, worker, directory, service = await self._finished_host_without_service()
         self.store.task_update(job['id'], status='done')
         cleaner = service.host_logs
@@ -2050,11 +2241,11 @@ os.waitpid(child,0)
             self.assertEqual((failures, retry - clock.return_value), (26, sweeps.LIMIT))
         details = [row[0] for row in self.store.db.execute(
             "SELECT detail FROM problems WHERE area='hosts' AND code='log-delete-failed' ORDER BY id")]
-        self.assertEqual(len(details), 26)
-        self.assertRegex(details[-1], r'^item=%s failures=26 PermissionError: permanent refusal at ' % directory.name)
+        self.assertEqual(len(details), 1)
+        self.assertRegex(details[0], r'^item=%s failures=1 PermissionError: permanent refusal at ' % directory.name)
         self.assertTrue(directory.is_dir())
 
-    async def test_failed_delete_has_one_problem_per_failure_and_durable_exponential_backoff(self):
+    async def test_failed_delete_keeps_one_problem_and_durable_exponential_backoff(self):
         job, worker, directory, service = await self._finished_host_without_service()
         cleaner = service.host_logs
         attempts = []
@@ -2084,7 +2275,7 @@ os.waitpid(child,0)
             self.assertEqual(attempts, [1000.0, 1060.0])
         details = [row[0] for row in self.store.db.execute(
             "SELECT detail FROM problems WHERE area='hosts' AND code='log-delete-failed' ORDER BY id")]
-        self.assertEqual(len(details), 2)
+        self.assertEqual(len(details), 1)
         self.assertRegex(details[0], r'^item=%s failures=1 PermissionError: Synthetic filesystem refusal at '
                                      r'test_host_logs\.py:\d+ refused < ' % directory.name)
         self.assertTrue((directory / 'events.jsonl').is_file())
@@ -2114,9 +2305,12 @@ os.waitpid(child,0)
                 original_run = service.worker_tasks[worker]
                 original = self.row(worker)
                 (self.root / ('release-' + str(original['pid']))).touch()
-                self.assertTrue(await self.observed(started.is_set), 'Finished worker cleanup did not start')
+                await settle(asyncio.shield(original_run), timeout=40)
+                original_result = json.loads(self.row(worker)['result'])
+                self.assertTrue(original_result['success'],
+                                {key: original_result.get(key) for key in ('failure_code', 'error', 'failure_detail')})
+                await settle(started.wait(), timeout=40)
                 self.assertFalse(release.is_set())
-                self.assertTrue(original_run.done(), 'Worker run waited for its background host deletion')
                 await settle(service.workers_once())
                 with self.store.db:
                     result = control_api.call(self.store, 'workers.steer',
@@ -2153,7 +2347,8 @@ os.waitpid(child,0)
             task = asyncio.create_task(service.run())
             self.services.append((service, task))
             try:
-                self.assertTrue(await self.observed(started.is_set), 'Startup host deletion did not start')
+                await until(lambda: service.host_logs.queue is not None, 'the host-log cleaner to start', timeout=40)
+                await settle(started.wait())
                 self.assertIsNotNone(service.session, 'Startup awaited host deletion before starting its session')
                 self.assertTrue(await self.observed(lambda: self.row(next_worker)['pid'] is not None),
                                 'Startup awaited deletion before launching a queued worker')
@@ -2183,11 +2378,10 @@ os.waitpid(child,0)
         directory.chmod(0o000)
         try:
             service, task = self.start_service()
-            self.assertTrue(await self.observed(lambda: not directory.exists()),
-                            'Nested 0555 or mode-000 directories prevented finished-host reclamation')
             quarantine = self.state / 'hosts' / '.deleting'
-            self.assertTrue(await self.observed(lambda: not quarantine.exists() or not any(quarantine.iterdir())),
-                            'Nested readonly folders remained in the deletion quarantine')
+            await until(lambda: not directory.exists(), 'the host with readonly folders to be removed', timeout=40)
+            await self.host_logs_idle(service)
+            self.assertEqual(list(quarantine.iterdir()), [])
             self.assertFalse(task.done())
         finally:
             for folder in (directory, readonly, subfolder, zero):

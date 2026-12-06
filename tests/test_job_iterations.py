@@ -57,8 +57,7 @@ class JobIterationTests(unittest.TestCase):
     def test_new_job_records_round_zero_and_optional_metadata(self):
         with patch('coordinator.store.time.time', return_value=100):
             task = self.job()
-        self.assertEqual((task['iteration'], task['finish'], task['parent'], task['copy'], task['copy_reason']),
-                         (0, None, None, 'present', None))
+        self.assertEqual((task['iteration'], task['finish'], task['parent']), (0, None, None))
         rounds = [dict(row) for row in self.store.db.execute('SELECT * FROM task_iterations WHERE task=?',
                                                            (task['id'],))]
         self.assertEqual([(row['k'], row['opened'], row['closed'], row['outcome'], row['reason'],
@@ -78,7 +77,7 @@ class JobIterationTests(unittest.TestCase):
                                  finish=finish, parent=parent['id']).data
                 self.assertEqual((task['finish'], task['parent']), (finish, parent['id']))
                 closed = self.call('tasks.update', task=task['id'], status='done',
-                                   summary='Closed in test.\nNo PR: a test job with no change.')
+                                   delivered='Closed in test.\nNo PR: a test job with no change.', decisions='none', open='none')
                 self.assertEqual((closed.data['status'], closed.data['iteration']), ('done', 0))
         for finish in ('code', 'answer', 'deliver', 'unknown'):
             result = control_api.call(self.store, 'tasks.create', {'title': 'Invalid', 'topic': '1:2',
@@ -96,20 +95,20 @@ class JobIterationTests(unittest.TestCase):
         description = control_api.BY_ID['tasks.create'].description
         self.assertIn('parent is the global job ID.', description)
 
-    def test_legacy_status_updates_record_the_same_round_without_new_transitions(self):
+    def test_a_coordinator_reopen_starts_a_new_round(self):
         task = self.job()
         with self.store.db:
             self.store.enqueue_report('1:2', 'Result', task=task['id'])
         for status in ('done', 'open', 'dropped'):
             with self.subTest(status=status):
                 with patch('coordinator.store.time.time', return_value=200):
-                    self.call('tasks.update', task=task['id'], status=status, **({'summary': 'Closed in test.'} if status in ('done', 'dropped') else {}))
-                row = self.store.db.execute('SELECT k,closed,outcome FROM task_iterations WHERE task=?',
+                    self.call('tasks.update', task=task['id'], status=status, **({'delivered': 'Closed in test.', 'decisions': [], 'open': []} if status in ('done', 'dropped') else {}))
+                row = self.store.db.execute('SELECT k,closed,outcome FROM task_iterations WHERE task=? ORDER BY k DESC',
                                              (task['id'],)).fetchone()
-                self.assertEqual(tuple(row), (0, None, None) if status == 'open' else (0, 200, status))
+                self.assertEqual(tuple(row), {'done': (0, 200, 'done'), 'open': (1, None, None), 'dropped': (1, 200, 'dropped')}[status])
         for status in ('waiting', 'interrupted'):
-            self.assertFalse(control_api.call(self.store, 'tasks.update', {'task': task['id'], 'status': status, **({'summary': 'Closed in test.'} if status in ('done', 'dropped') else {})}).ok)
-        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_iterations').fetchone()[0], 1)
+            self.assertFalse(control_api.call(self.store, 'tasks.update', {'task': task['id'], 'status': status, **({'delivered': 'Closed in test.', 'decisions': [], 'open': []} if status in ('done', 'dropped') else {})}).ok)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_iterations').fetchone()[0], 2)
 
     def test_spawn_and_stamps_keep_the_round_they_were_created_in(self):
         task = self.job()
@@ -210,7 +209,7 @@ class JobIterationTests(unittest.TestCase):
         copied = int(listed.splitlines()[0].split(', job ')[1].split(',')[0])
         selected = json.loads(tool('tasks_get', task=copied).splitlines()[-1])
         tool('tasks_update', task=copied, status='done', note='Merged PR #12; verified',
-             summary='Merged https://github.com/o/r/pull/12; verified.')
+             delivered='Merged https://github.com/o/r/pull/12; verified.', decisions=[], open=[])
         self.assertEqual(self.store.task_get(1809)['status'], 'done')
         self.assertEqual(selected['id'], 1809)
         self.assertEqual(self.store.task_get(409)['status'], 'open')

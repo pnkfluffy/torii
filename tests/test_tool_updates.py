@@ -115,6 +115,9 @@ class RuntimeInstallTests(TemporaryStore):
 
     def test_command_stderr_reaches_card_result_and_watchdog_log(self):
         self.record('tools', watchdog_armed=True, attempted=[], **plan(['fix'], [self.cli]))
+        log = self.store.directory / 'update-watchdogs' / 'test' / 'watchdog.log'
+        log.parent.mkdir(parents=True)
+        log.write_text('Watchdog started.\n')
         def fail(argv, *args):
             updates.watch.command([sys.executable, '-c',
                                    'import sys; sys.stderr.write(sys.argv[1]); sys.exit(1)',
@@ -127,9 +130,10 @@ class RuntimeInstallTests(TemporaryStore):
         self.assertIn('Missing optional native package', result)
         self.assertIn(result, self.latest_text())
         self.assertIn(result, updates.outcome(self.store.get(updates.KEY)))
-        log = self.store.directory / 'update-watchdogs/test/watchdog.log'
-        self.assertIn('Missing optional native package', log.read_text())
-        for text in (result, self.latest_text(), log.read_text()):
+        log_text = log.read_text()
+        self.assertTrue(log_text.startswith('Watchdog started.\n'))
+        self.assertIn('Missing optional native package', log_text)
+        for text in (result, self.latest_text(), log_text):
             self.assertNotIn('fake-json-token', text)
 
     def test_unwritable_watchdog_log_does_not_prevent_rollback(self):

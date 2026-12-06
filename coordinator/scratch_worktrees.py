@@ -7,16 +7,17 @@ job that always has a worker does not keep every checkout it ever made.
 import asyncio
 import os
 from pathlib import Path
+import re
 import time
 
-from . import close_saves, sweeps, workspaces
+from . import sweeps, workspaces
 from .external_worktrees import Policy, _latest_write, _process_paths, _safe_target, _within
-from .idle_trim import NAMES, SCRATCH_NAMES
 
 
-REGENERABLE = NAMES | SCRATCH_NAMES
+REGENERABLE = frozenset(('node_modules', '.next', 'dist', 'build', '.turbo', '.vite', '.venv', 'venv', 'target',
+                         '__pycache__', '.pytest_cache', 'coverage', '.parcel-cache', '.cache'))
 TIMEOUT = 30
-STALE = close_saves.PARK_SECONDS
+STALE = 48 * 60 * 60
 MAINS = ('refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master')
 
 
@@ -83,10 +84,11 @@ def _referenced(store, task_id, target):
     for row in store.db.execute('SELECT locator FROM keep_links'):
         if any(name in row['locator'] for name in names):
             return 'KEEP link uses worktree'
-    candidates, _ = close_saves.proof_candidates(store, store.task_get(task_id), [target])
-    if any(os.path.lexists(path) for path in candidates):
+    named = (Path(name.rstrip('.,;)')) for name in re.findall(r'/[^\s<>"\'`]+', store.task_get(task_id)['notes'] or ''))
+    if any(path.is_relative_to(target) and os.path.lexists(path) for path in named):
         return 'proof is inside worktree'
-    if close_saves.pending_send(store, [target]):
+    if any(Path(row['image']).resolve().is_relative_to(target) for row in store.db.execute(
+            'SELECT image FROM outbox WHERE delivered=0 AND retired=0 AND image IS NOT NULL')):
         return 'queued delivery uses worktree'
     return None
 
@@ -105,13 +107,13 @@ async def _retire(store, task_id, scratch, target):
     async with workspaces._repository_lock(store.directory, str(repository), wait=False) as acquired:
         if not acquired:
             return 'repository lock is held'
-        registered = await workspaces._registered_git_directory(repository, target, timeout=TIMEOUT)
-        if registered != Path(git_dir).resolve():
-            return 'worktree registration does not match checkout'
         records = [record for record in await workspaces._worktree_records(repository, timeout=TIMEOUT)
                    if Path(record['worktree']).resolve() == target]
         if len(records) != 1:
             return 'worktree is not registered once'
+        registered = await workspaces._registered_git_directory(repository, target, timeout=TIMEOUT)
+        if registered != Path(git_dir).resolve():
+            return 'worktree registration does not match checkout'
         if 'locked' in records[0] or (registered / 'locked').exists():
             return 'worktree is locked'
         if workspaces._workspace_operation(registered) or any(registered.glob('*.lock')):
@@ -128,7 +130,7 @@ async def _retire(store, task_id, scratch, target):
 
 async def retire(store, task_id):
     """Return each scratch worktree with 'removed' or the reason it stays."""
-    scratch = close_saves.scratch(store, task_id)
+    scratch = workspaces.scratch(store, task_id)
     if scratch.is_symlink() or not scratch.is_dir():
         return {}
     scratch = scratch.resolve()

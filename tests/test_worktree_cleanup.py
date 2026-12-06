@@ -1,8 +1,6 @@
 import asyncio
-import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -15,7 +13,6 @@ from coordinator import control_api, host_os, workspaces
 from coordinator.service import Service
 from coordinator.store import Store
 from coordinator.workspaces import prepare_task_workspace
-from tests.support import until_unlocked
 
 
 TOPIC = '1:2'
@@ -70,7 +67,7 @@ class WorktreeCleanupTests(unittest.TestCase):
         task = self.call('tasks.create', title='Keep job code').data
         self.call('worktree.create', task=task['id'])
         if closed:
-            self.call('tasks.update', task=task['id'], status=status, **({'summary': 'Closed in test.'} if status in ('done', 'dropped') else {}), **({'note': 'No longer needed'} if status == 'dropped' else {}))
+            self.call('tasks.update', task=task['id'], status=status, **({'delivered': 'Closed in test.', 'decisions': [], 'open': []} if status in ('done', 'dropped') else {}), **({'note': 'No longer needed'} if status == 'dropped' else {}))
             with self.store.db:
                 self.store.db.execute('UPDATE tasks SET updated=? WHERE id=?', (self.now - age, task['id']))
         return self.store.task_get(task['id'])
@@ -86,87 +83,6 @@ class WorktreeCleanupTests(unittest.TestCase):
 
     def registrations(self):
         return self.git('worktree', 'list', '--porcelain').stdout
-
-    def test_timed_out_deletion_stage_scan_preserves_copy(self):
-        task = self.job()
-        target = self.target(task)
-        original = workspaces.scan_process.run
-        def never(function, *args, **kwargs):
-            if function is workspaces._scan_deletion_stages:
-                return original(time.sleep, 60, timeout=0.2)
-            return original(function, *args, **kwargs)
-        with patch.object(workspaces.scan_process, 'run', side_effect=never):
-            asyncio.run(workspaces.cleanup_closed_copies(self.store, sweep=True))
-        self.assertTrue(target.exists())
-        self.assertIsNotNone(self.store.db.execute(
-            "SELECT 1 FROM problems WHERE code='closed-copy-scan-failed'").fetchone())
-
-    def test_scan_failures_remain_closed_when_problem_reporting_fails(self):
-        stage = self.state / 'worktree-deletions' / 'stage'
-        operations = (
-            lambda: workspaces._save_deletion_bounded(self.store, stage, {}),
-            lambda: workspaces.async_prepare_deletion_stage(self.store, stage, {}),
-            lambda: workspaces.async_detach_staged(self.store, stage, {}),
-            lambda: workspaces.async_deletion_stages(self.store),
-        )
-        with patch.object(workspaces.scan_process, 'run_async', side_effect=workspaces.scan_process.ScanError('timeout')):
-            with patch('coordinator.problems.record', side_effect=RuntimeError('report failed')):
-                with patch.object(workspaces.logger, 'error', side_effect=RuntimeError('log failed')):
-                    for operation in operations:
-                        with self.subTest(operation=operation):
-                            with self.assertRaises(workspaces.scan_process.ScanError):
-                                asyncio.run(operation())
-                    self.assertFalse(asyncio.run(workspaces._recover_finalization_stages(self.store)))
-            with patch.object(workspaces.logger, 'warning', side_effect=RuntimeError('log failed')):
-                with patch.object(workspaces.logger, 'error', side_effect=RuntimeError('log failed')):
-                    with self.assertRaises(workspaces.scan_process.ScanError):
-                        asyncio.run(workspaces._async_deletion_stages(self.state))
-        records = [(stage, {'repository': 'repository', 'restoring': True})]
-        with patch.object(workspaces, '_async_deletion_stages', new=AsyncMock(return_value=records)):
-            with patch('coordinator.problems.record', side_effect=RuntimeError('report failed')):
-                with patch.object(workspaces.logger, 'error', side_effect=RuntimeError('log failed')):
-                    with self.assertRaises(workspaces.scan_process.ScanError):
-                        asyncio.run(workspaces.async_recover_staged_registrations(self.store, 'repository'))
-
-    def test_invalid_deletion_stage_blocks_cleanup(self):
-        task = self.job()
-        stage = self.state / 'worktree-deletions' / 'invalid'
-        stage.mkdir(parents=True)
-        (stage / 'record.json').write_text('{')
-        missing = stage.parent / 'missing'
-        missing.mkdir()
-        directory = stage.parent / 'directory'
-        (directory / 'record.json').mkdir(parents=True)
-        symlink = stage.parent / 'symlink'
-        symlink.mkdir()
-        (symlink / 'record.json').symlink_to(stage / 'record.json')
-        asyncio.run(workspaces.cleanup_closed_copies(self.store, sweep=True))
-        self.assertTrue(self.target(task).exists())
-        self.assertTrue((stage / 'record.json').exists())
-        self.assertIsNotNone(self.store.db.execute(
-            "SELECT 1 FROM problems WHERE code='closed-copy-record-invalid'").fetchone())
-        self.assertEqual(self.store.db.execute(
-            "SELECT count(*) FROM problems WHERE code='closed-copy-record-invalid'").fetchone()[0], 1)
-
-    def test_finalization_preserves_unexpected_content(self):
-        stage = self.state / 'worktree-deletion-finalizing' / 'unknown'
-        stage.mkdir(parents=True)
-        (stage / 'copy').mkdir()
-        (stage / 'copy' / 'data').write_text('keep')
-        asyncio.run(workspaces.cleanup_closed_copies(self.store))
-        self.assertEqual((stage / 'copy' / 'data').read_text(), 'keep')
-        self.assertIsNotNone(self.store.db.execute(
-            "SELECT 1 FROM problems WHERE code='closed-copy-finalization-failed'").fetchone())
-
-    def test_completed_stage_accounting_is_idempotent(self):
-        task = self.job()
-        stage = self.state / 'worktree-deletions' / 'accounted'
-        record = {'task': task['id'], 'space_k': task['iteration'], 'removed': {'bytes': 42, 'files': 1}}
-        self.assertTrue(asyncio.run(workspaces._account_completed_stage(self.store, stage, record)))
-        self.assertTrue(asyncio.run(workspaces._account_completed_stage(self.store, stage, record)))
-        row = self.store.db.execute('SELECT bytes_freed FROM task_iterations WHERE task=? AND k=?',
-                                    (task['id'], task['iteration'])).fetchone()
-        self.assertEqual(row['bytes_freed'], 42)
 
     def worker(self, task, cwd, status='running', provider='codex'):
         with self.store.db:
@@ -695,7 +611,7 @@ class ServiceCleanupLoopTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             asyncio.get_running_loop()
         service = Service.__new__(Service)
-        service.store = SimpleNamespace(code_requests=None)
+        service.store = SimpleNamespace()
         service.pair_only = False
         service.workers = SimpleNamespace(runner=SimpleNamespace(binaries={}))
         service.updater = SimpleNamespace(run=None, freeze=None)

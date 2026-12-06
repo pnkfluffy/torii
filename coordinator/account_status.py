@@ -6,10 +6,9 @@ import json
 import logging
 import math
 from pathlib import Path
-import sys
 import time
 
-from . import problems
+from . import account_primer, problems
 from .accounts import PICK_GROUPS, AccountBroker, account_picks, identity_email, switch_threshold
 from . import extension
 
@@ -278,13 +277,11 @@ def hold_blocked(store, alias, snapshot, previous):
     return usage
 
 
-async def refresh_accounts(store, collect=collect_status, aliases=None):
+async def refresh_accounts(store, collect=collect_status, aliases=None, binary='claude'):
     """Update allowlisted snapshots. A failed refresh keeps clearly dated prior usage."""
     failed = False
     for alias, account in list(store.get('accounts', {}).items()):
-        if not account.get('enabled', True) and not account.get('awaiting_login'):
-            continue
-        if aliases is not None and alias not in aliases:
+        if not account.get('enabled', True) and not account.get('awaiting_login') or aliases is not None and alias not in aliases:
             continue
         if detached_profile(str(account.get('config_dir'))):
             logger.info('native probe skipped alias=%s: an earlier process still runs', alias)
@@ -345,6 +342,8 @@ async def refresh_accounts(store, collect=collect_status, aliases=None):
                     accounts[alias] = dict(account, enabled=True)
                     accounts[alias].pop('awaiting_login', None)
                     store.put('accounts', accounts)
+        await account_primer.after_refresh(store, 'claude', alias, saved, snapshots[alias],
+                                           lambda: refresh_accounts(store, collect, [alias], binary), binary)
     return failed
 
 

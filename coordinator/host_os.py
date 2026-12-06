@@ -4,6 +4,7 @@ import asyncio
 import ctypes as C
 from dataclasses import dataclass
 import errno
+import fcntl
 import json
 import math
 import os
@@ -24,6 +25,21 @@ SYSTEM = sys.platform
 TRASH_SECONDS = 86400
 TRIM_TRASH_PREFIX = 'torii-trim-task-'
 ORPHAN_TRASH_PREFIX = 'torii-orphan-'
+SIPS_COMMAND = '/usr/bin/sips'
+PROTECTED_SCAN_DIRECTORIES = frozenset(('.claude-accounts', '.claude', '.codex', '.codex-accounts',
+                                       '.grok-accounts', '.grok', '.opencode-accounts'))
+
+
+def service_running(directory):
+    """The lock the running service holds. A free lock means no service to hand work to."""
+    probe = os.open(str(directory / 'service.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(probe)
+    return False
 
 
 def _deletion_call(operation, location, function, *args, **kwargs):
@@ -573,16 +589,6 @@ async def group_snapshot(pgid, backend):
     return result
 
 
-def coalitions_available(backend):
-    if not macos():
-        return False
-    try:
-        backend.load()
-        return True
-    except (OSError, AttributeError):
-        return False
-
-
 def open_process_exit_watch(pid):
     if macos():
         queue = select.kqueue()
@@ -797,6 +803,11 @@ def system_launch_daemons():
     return Path('/Library/LaunchDaemons')
 
 
+def launch_agent_directories():
+    homes = dict.fromkeys((Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir)))
+    return (*map(user_launch_agents, homes), system_launch_agents(), system_launch_daemons())
+
+
 def systemd_path(value):
     value = str(value)
     if any(char in value for char in ('\n', '\r', '\x00')):
@@ -945,10 +956,6 @@ def trash_path_key(path):
     return path if linux() else path.casefold()
 
 
-def mount_point(path):
-    return linux() and os.path.ismount(path)
-
-
 def volume_trash_directory(root):
     return root / ('.Trash-%d' % os.getuid()) / 'files'
 
@@ -988,10 +995,26 @@ def user_lsof_paths(owners=False):
     return paths
 
 
-def launch_agent_references(folders, open_directory):
+def open_scan_directory(path):
+    if (not path.is_absolute() or '..' in path.parts
+            or any(part.casefold() in PROTECTED_SCAN_DIRECTORIES for part in path.parts)):
+        raise ValueError('Protected scan root')
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def launch_agent_references(folders):
     for folder in map(Path, folders):
         try:
-            descriptor = open_directory(folder)
+            descriptor = open_scan_directory(folder)
         except FileNotFoundError:
             continue
         try:
@@ -1014,38 +1037,64 @@ def launch_agent_references(folders, open_directory):
             os.close(descriptor)
 
 
+def launch_agent_paths(folders):
+    return [Path(value) for _, values in launch_agent_references(folders) for value in values if value.startswith('/')]
+
+
 _LAUNCH_PATH_FIELDS = ('WorkingDirectory', 'Program', 'StandardOutPath', 'StandardErrorPath')
 
 
-def launch_agent_texts(launch):
+def _proc_group_exited(pid):
+    """Check for thread group exit when the kernel and Python support pidfds."""
+    if not hasattr(os, 'pidfd_open'):
+        return False
     try:
-        launch_info = launch.lstat()
-    except FileNotFoundError:
-        launch_info = None
-    if launch_info and stat.S_ISDIR(launch_info.st_mode):
-        with os.scandir(launch) as entries:
-            for entry in entries:
-                if not entry.name.endswith('.plist') or not stat.S_ISREG(entry.stat(follow_symlinks=False).st_mode):
-                    continue
-                fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(fd, 'rb') as handle:
-                    yield str(plistlib.load(handle))
+        descriptor = os.pidfd_open(pid, 0)
+    except OSError as error:
+        if error.errno != errno.ENOSYS:
+            raise
+        return False
+    try:
+        poller = select.poll()
+        poller.register(descriptor, select.POLLIN)
+        return any(events & select.POLLIN for _, events in poller.poll(0))
+    finally:
+        os.close(descriptor)
+
+
+def _retry_proc_permission(operation, path, fd, uid, manager):
+    """Read a procfs entry, or return None when a permission denial can be skipped."""
+    for delay in (0, 0.01, 0.02, None):
+        try:
+            return operation(path)
+        except PermissionError:
+            if manager:
+                return None
+            if delay == 0:
+                continue
+            if fd.stat().st_uid != uid or _proc_group_exited(int(fd.parent.name)):
+                return None
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def proc_links(process, manager):
     fd = process / 'fd'
     uid = os.getuid()
-    try:
-        if fd.stat().st_uid != uid:
+    if fd.stat().st_uid != uid:
+        return
+    names = _retry_proc_permission(os.listdir, fd, fd, uid, manager)
+    if names is None:
+        return
+    for link in ['cwd', 'root', 'exe'] + ['fd/' + name for name in names]:
+        try:
+            target = _retry_proc_permission(os.readlink, process / link, fd, uid, manager)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if target is None:
             return
-        for link in ['cwd', 'root', 'exe'] + ['fd/' + name for name in os.listdir(fd)]:
-            try:
-                yield link, os.readlink(process / link).removesuffix(' (deleted)')
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-    except PermissionError:
-        if not manager and fd.stat().st_uid == uid:
-            raise
+        yield link, target.removesuffix(' (deleted)')
 
 
 def proc_paths(process, *, include_command=True):
@@ -1291,10 +1340,6 @@ def browser_stub_names():
     return ('xdg-open', 'sensible-browser', 'x-www-browser') + (('open',) if macos() else ())
 
 
-def bubblewrap_supported():
-    return linux()
-
-
 def native_session_ps_command():
     flags = ('-A', '-o') if linux() else ('-axo',)
     return ('ps', *flags, 'pid=,command=')
@@ -1349,8 +1394,12 @@ async def close_server_listener(server):
         await server.wait_closed()
 
 
+def image_resize_available():
+    return shutil.which(SIPS_COMMAND) is not None
+
+
 async def _run_sips(*arguments):
-    process = await asyncio.create_subprocess_exec('/usr/bin/sips', *map(str, arguments),
+    process = await asyncio.create_subprocess_exec(SIPS_COMMAND, *map(str, arguments),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         output, _ = await asyncio.wait_for(process.communicate(), 30)

@@ -7,11 +7,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from coordinator import control_api
+from coordinator import control_api, opencode_recovery
 from coordinator.media import MediaError
 from coordinator.policy import chat_policy
+from coordinator.service import pause
 from coordinator.session import CoordinatorSession, message_uuid
-from tests.test_service import FakeSession, ServiceTestsSupport, TOPIC
+from tests.test_service import FakeSession, ServiceTestsSupport, TOPIC, owner_update
 
 
 class BusyParent(FakeSession):
@@ -40,8 +41,9 @@ class BusyParent(FakeSession):
 
 
 class IntakeBatchingTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
-    async def parent(self):
+    async def parent(self, provider='claude'):
         session = BusyParent()
+        session.provider = provider
         session.usage_policy = chat_policy(self.store, session.key)
         self.service.sessions[TOPIC] = session
         self.service.last_turn[TOPIC] = time.monotonic()
@@ -173,6 +175,7 @@ class IntakeBatchingTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase)
             self.assertEqual(session.sent, [])
             release.set()
             await asyncio.gather(*set(self.service.feed_tasks.values()))
+            await self.flush()
         self.assertEqual(len(session.sent), 2)
         self.assertIn('a' * 7300, session.sent[0][1])
         self.assertIn('message=%d kind=owner' % later['id'], session.sent[1][1])
@@ -190,6 +193,63 @@ class IntakeBatchingTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase)
         self.store.requeue_messages([first['id'], second['id']])
         self.assertFalse(self.store.message_batch_sending([first['id']]))
         self.assertTrue(self.store.message_batch_sending([second['id'], first['id']]))
+
+    async def test_waiting_image_keeps_send_order_after_a_capped_batch(self):
+        session = await self.parent()
+        first = self.store.message_save(TOPIC, 'owner', 'a' * 7900)
+        update = owner_update(501, 'Image ask.')
+        update['message']['photo'] = [{'file_id': 'photo', 'width': 1, 'height': 1}]
+        self.assertEqual(await self.service.accept_update(update), 'queued')
+        _, image = self.store.messages_pending()
+        downloading, release = asyncio.Event(), asyncio.Event()
+
+        async def download(file_id, max_bytes):
+            downloading.set()
+            await release.wait()
+            return b'\x89PNG\r\n\x1a\n'
+
+        self.telegram.download_file = download
+        await self.service.feed_once()
+        await asyncio.wait_for(downloading.wait(), 2)
+        later = self.store.message_save(TOPIC, 'owner', 'Later ask.')
+        try:
+            await self.service.feed_once()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        await self.flush()
+        await self.flush()
+        actual = [item for _ in session.sent for item in session.next_turn()]
+        self.assertEqual(actual, [first['id'], image['id'], later['id']])
+
+    async def test_one_ambiguous_send_keeps_later_batch_deliverable(self):
+        session = await self.parent()
+        attempted = [self.result(number)['id'] for number in range(20)]
+        later = self.result(20)['id']
+        sent_later = asyncio.Event()
+        original = session.send
+
+        async def send(message_id, text, row_id=None):
+            receipt = await original(message_id, text, row_id=row_id)
+            if row_id == attempted[0]:
+                raise OSError('lost batch receipt')
+            sent_later.set()
+            return receipt
+
+        session.send = send
+        self.service.task_restart_backoff = 0
+        loop = asyncio.create_task(self.service.supervise('feed', self.service.feed))
+        delivered = asyncio.create_task(sent_later.wait())
+        try:
+            done, _ = await asyncio.wait([loop, delivered], timeout=2, return_when=asyncio.FIRST_COMPLETED)
+            self.assertIn(delivered, done, str(loop.exception()) if loop in done else '')
+        finally:
+            loop.cancel()
+            delivered.cancel()
+            await asyncio.gather(loop, delivered, return_exceptions=True)
+        self.assertEqual([session.next_turn() for _ in session.sent], [attempted, [later]])
+        self.assertEqual([(row['delivered'], row['receipt']) for row in self.rows()],
+                         [('uncertain', 'uncertain')] * 20 + [('received', 'written')])
 
     async def test_existing_batch_is_not_regrouped_with_new_owner(self):
         session = await self.parent()
@@ -304,14 +364,128 @@ class IntakeBatchingTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase)
                 self.assertTrue(all(row['delivered'] == 'received' for row in self.rows()))
 
     async def test_foreground_busy_parent_admits_failure_and_routine_on_the_next_feed(self):
-        session = await self.parent()
-        self.assertFalse(session.idle())
-        routine = self.result(1)
-        failure = self.result(2, success=False)
+        for provider in ('claude', 'codex'):
+            with self.subTest(provider=provider):
+                session = await self.parent(provider)
+                self.assertFalse(session.idle())
+                routine = self.result(1)
+                failure = self.result(2, success=False)
+                owner = self.store.message_save(TOPIC, 'owner', 'Steer the active turn.')
+                await self.flush()
+                self.assertEqual(len(session.sent), 1)
+                self.assertEqual(session.next_turn(), [owner['id'], failure['id'], routine['id']])
+                self.assertEqual(self.store.messages_pending(), [])
+
+    async def test_busy_acp_holds_separate_arrivals_for_one_owner_first_batch(self):
+        for provider in ('antigravity', 'opencode'):
+            with self.subTest(provider=provider):
+                session = await self.parent(provider)
+                event = self.store.message_event(TOPIC, 'Worker finished.', preview=False)
+                await self.flush()
+                owners = []
+                for number in range(3):
+                    owner = self.store.message_save(TOPIC, 'owner', 'Owner message %d.' % number)
+                    owners.append(owner['id'])
+                    await self.flush()
+                self.assertEqual(session.sent, [])
+                self.assertEqual([row['id'] for row in self.store.messages_pending()], [event['id'], *owners])
+                session.busy = False
+                await self.flush()
+                self.assertEqual(len(session.sent), 1)
+                self.assertEqual(session.next_turn(), [*owners, event['id']])
+                self.assertEqual(self.store.messages_pending(), [])
+
+    async def test_idle_acp_sends_on_the_first_feed_pass(self):
+        for provider in ('antigravity', 'opencode'):
+            with self.subTest(provider=provider):
+                session = await self.parent(provider)
+                session.busy = False
+                owner = self.store.message_save(TOPIC, 'owner', 'Start now.')
+                await self.flush()
+                self.assertEqual(len(session.sent), 1)
+                self.assertEqual(session.next_turn(), [owner['id']])
+
+    async def test_acp_waits_for_in_flight_send_to_the_destination_topic(self):
+        session = await self.parent('antigravity')
+        session.busy = False
+        self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,0)',
+                              ('other', 1, 9, 'Disabled', str(self.root)))
+        first = self.store.message_save('other', 'worker_result', '{"success":true,"text":"finished"}')
+        sending, release = asyncio.Event(), asyncio.Event()
+        original = session.send
+
+        async def send(message_id, text, row_id=None):
+            if row_id == first['id']:
+                sending.set()
+                await release.wait()
+            return await original(message_id, text, row_id=row_id)
+
+        session.send = send
+        await self.service.feed_once()
+        try:
+            await asyncio.wait_for(sending.wait(), 2)
+            self.assertTrue(session.idle())
+            owner = self.store.message_save(TOPIC, 'owner', 'Next turn.')
+            await self.service.feed_once()
+            await asyncio.sleep(0)
+            self.assertEqual(session.sent, [])
+        finally:
+            release.set()
+            await asyncio.gather(*set(self.service.feed_tasks.values()))
+        self.assertEqual(session.next_turn(), [first['id']])
+        session.busy = False
         await self.flush()
+        self.assertEqual(session.next_turn(), [owner['id']])
+
+    async def test_feed_delivers_when_acp_ends_turn_during_account_retry_wait(self):
+        session = await self.parent('opencode')
+        owner = self.store.message_save(TOPIC, 'owner', 'Pending ask.')
+        self.store.put('coordinator_account_retry_at', time.time() + 60)
+        sleeping, delivered = asyncio.Event(), asyncio.Event()
+        original = session.send
+
+        async def send(message_id, text, row_id=None):
+            receipt = await original(message_id, text, row_id=row_id)
+            delivered.set()
+            return receipt
+
+        async def wait(wake, seconds):
+            sleeping.set()
+            await pause(wake, seconds)
+
+        session.send = send
+        with patch('coordinator.service.pause', wait):
+            loop = asyncio.create_task(self.service.feed())
+            try:
+                await asyncio.wait_for(sleeping.wait(), 2)
+                self.assertEqual(session.sent, [])
+                session.busy = False
+                await asyncio.wait_for(delivered.wait(), 2)
+                self.assertEqual(session.next_turn(), [owner['id']])
+            finally:
+                loop.cancel()
+                await asyncio.gather(loop, return_exceptions=True)
+
+    async def test_voice_note_transcribes_while_acp_is_busy(self):
+        session = await self.parent('antigravity')
+        voice = owner_update(501, '')
+        voice['message']['voice'] = {'file_id': 'fixture-voice', 'mime_type': 'audio/ogg'}
+        self.assertEqual(self.store.accept(voice), 'queued')
+        owner, = self.store.messages_pending()
+        self.telegram.download_file = AsyncMock(return_value=b'Fixture voice data.')
+        transcript = 'Transcript of a pending voice note.'
+        with patch('coordinator.media.transcribe_audio', AsyncMock(return_value=transcript)) as transcribe:
+            await self.service.feed_once()
+            await asyncio.wait_for(self.service.audio_tasks[owner['id']], 2)
+            transcribe.assert_awaited_once()
+            self.assertEqual(session.sent, [])
+            self.assertEqual([row['id'] for row in self.store.messages_pending()], [owner['id']])
+            session.busy = False
+            await self.flush()
+            transcribe.assert_awaited_once()
         self.assertEqual(len(session.sent), 1)
-        self.assertEqual(session.next_turn(), [failure['id'], routine['id']])
-        self.assertEqual([(row['delivered'], row['receipt']) for row in self.rows()], [('received', 'written')] * 2)
+        self.assertEqual(session.next_turn(), [owner['id']])
+        self.assertIn(transcript, session.sent[0][1])
 
     async def test_secret_filled_bypasses_busy_parent_without_an_owner_row(self):
         session = await self.parent()
@@ -331,17 +505,40 @@ class IntakeBatchingTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase)
         await self.flush()
         self.assertEqual(session.next_turn(), [row['id'] for row in (secret, owner, forwarded, failure, routine)])
 
-    async def test_restart_notice_precedes_batch_and_catchup_gates_owner(self):
-        from coordinator import opencode_recovery
-        session = await self.parent()
-        session.provider = 'opencode'
+    async def test_acp_holds_restart_notice_then_sends_it_before_owner(self):
+        session = await self.parent('antigravity')
+        self.service.replace_notice(TOPIC, 'Restart notice.')
+        notice, = self.store.messages_pending()
+        owner = self.store.message_save(TOPIC, 'owner', 'Ask after restart.')
+        await self.flush()
+        self.assertEqual(session.sent, [])
+        self.assertEqual([row['id'] for row in self.store.messages_pending()], [notice['id'], owner['id']])
+        session.busy = False
+        await self.flush()
+        self.assertEqual(len(session.sent), 1)
+        self.assertEqual(session.next_turn(), [notice['id']])
+        self.assertEqual([row['id'] for row in self.store.messages_pending()], [owner['id']])
+        session.busy = False
+        await self.flush()
+        self.assertEqual(session.next_turn(), [owner['id']])
+
+    async def test_opencode_catchup_runs_before_held_owner_batch(self):
+        session = await self.parent('opencode')
         notice = self.store.message_save(TOPIC, 'restarted', 'Recovery notice.')
         self.service.restart_messages[TOPIC] = notice['id']
         owner = self.store.message_save(TOPIC, 'owner', 'Ask after recovery.')
-        opencode_recovery.save(self.store, session.key, {'phase': 'catchup', 'notice': notice['id']})
+        event = self.store.message_event(TOPIC, 'Worker finished.', preview=False)
+        opencode_recovery.save(self.store, session.key, {'phase': 'catchup', 'notice': notice['id'], 'rows': [owner['id']]})
+        await self.flush()
+        self.assertEqual(session.sent, [])
+        session.busy = False
         await self.flush()
         self.assertEqual(session.next_turn(), [notice['id']])
-        self.assertEqual([row['id'] for row in self.store.messages_pending()], [owner['id']])
-        opencode_recovery.save(self.store, session.key, None)
         await self.flush()
-        self.assertEqual(session.next_turn(), [owner['id']])
+        self.assertEqual(len(session.sent), 1)
+        self.assertEqual([row['id'] for row in self.store.messages_pending()], [owner['id'], event['id']])
+        opencode_recovery.completed(self.store, session.key, [notice['id']])
+        session.busy = False
+        await self.flush()
+        self.assertEqual(session.next_turn(), [owner['id'], event['id']])
+        self.assertEqual(self.store.messages_pending(), [])

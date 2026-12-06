@@ -28,6 +28,7 @@ TOLD_WINDOW = 600
 HANDOFF = 'CLAUDE_SIGNIN_CODE'
 FILL_START = 'fill'
 LIVE = ('open', 'armed')
+CARD_REPLY_INSTRUCTION = 'Reply to this message with the value. Torii deletes your reply at once.'
 NAME = re.compile(r'[A-Z][A-Z0-9_]{1,63}\Z')
 GENERIC_SECRET_WORDS = frozenset(
     'ACCESS API AUTH BEARER CLIENT CREDENTIAL CREDENTIALS DEV DEVELOPMENT ID KEY PASSWORD PRIVATE PROD '
@@ -93,10 +94,12 @@ def ask_text(store, envelope):
     if envelope['name'] == HANDOFF:
         return envelope['reason'] + '\n3. Paste it here as one message within 10 minutes. I delete it at once.'
     if envelope['state'] == 'armed':
-        instruction = ('\nThe prompt is in your private chat with me. Reply to it there with the value within '
-                       '24 hours, or tap Fill privately to open the chat.')
+        instruction = ('\n' + CARD_REPLY_INSTRUCTION + '\n'
+                       'Anyone in this group can see your reply before Torii deletes it.\n'
+                       'Or tap Fill privately and reply to the prompt there. The ask closes in 24 hours.')
     else:
-        instruction = '\nTap Fill privately within 24 hours and send the value there in one message.'
+        instruction = ('\nTap Fill privately within 24 hours and send the value there in one message.'
+                       '\nNever paste it in this channel.')
     filled, expired = store.db.execute("""SELECT MAX(filled_at IS NOT NULL OR state='filled'), MAX(state='expired')
         FROM envelopes WHERE name=? AND id<?""", (envelope['name'], envelope['id'])).fetchone()
     history = 'Torii has never stored a value under this name.'
@@ -104,7 +107,7 @@ def ask_text(store, envelope):
         history = 'Torii stored a value under this name earlier.'
     elif expired:
         history = 'An earlier request for this name expired without a value.'
-    return _details(store, envelope, history) + instruction + '\nNever paste it in this channel.'
+    return _details(store, envelope, history) + instruction
 
 
 def _private_chat_button(store):
@@ -126,12 +129,24 @@ def card_message(store, outbox_id):
 
 def update_card(store, envelope, text, reply_markup=None):
     """Clear the current card's buttons from the database, queue the edit, and follow it."""
-    store.db.execute('UPDATE outbox SET reply_markup=NULL WHERE id=?', (envelope['card_outbox'],))
+    previous = envelope['card_outbox']
+    _remember_card(store, envelope['id'], previous)
+    store.db.execute('UPDATE outbox SET reply_markup=NULL WHERE id=?', (previous,))
     outbox = store.enqueue_report(envelope['topic'], text, kind='envelope', reply_markup=reply_markup,
-                                  edit=card_message(store, envelope['card_outbox']))
-    store.db.execute('UPDATE envelopes SET card_outbox=? WHERE id=?', (outbox, envelope['id']))
+                                  edit=card_message(store, previous))
+    _set_card(store, envelope['id'], outbox)
     envelope['card_outbox'] = outbox
     return outbox
+
+
+def _set_card(store, envelope, outbox):
+    _remember_card(store, envelope, outbox)
+    store.db.execute('UPDATE envelopes SET card_outbox=? WHERE id=?', (outbox, envelope))
+
+
+def _remember_card(store, envelope, outbox):
+    store.db.execute('''INSERT INTO envelope_cards(outbox,envelope) SELECT id,? FROM outbox WHERE id=?
+        ON CONFLICT(outbox) DO NOTHING''', (envelope, outbox))
 
 
 CLOSED_TEXT = {'cancelled': 'Cancelled.', 'expired': 'Expired. Tap Ask again to request it again.',
@@ -222,7 +237,7 @@ def ask(store, topic, name, reason, consumer, task=None, source='cli', edit=None
         keyboard.insert(0, fill)
     outbox = store.enqueue_report(topic, ask_text(store, envelope), kind='envelope',
                                   reply_markup={'inline_keyboard': keyboard}, edit=edit)
-    store.db.execute('UPDATE envelopes SET card_outbox=? WHERE id=?', (outbox, envelope['id']))
+    _set_card(store, envelope['id'], outbox)
     return envelope['id']
 
 
@@ -321,6 +336,17 @@ REPLIES = {
     'vault_failed': 'The vault write failed. Your message was deleted. Send the value again.',
     'internal': 'Something failed while I handled your message. I deleted it. Send the value again.',
 }
+GROUP_RETRY_REASONS = {
+    'not_text': 'The value must be one text message.',
+    'too_long': 'The value must have at most 4096 characters.',
+    'multi_line': 'The value must be one line.',
+    'not_printable': 'The value has characters that cannot be printed.',
+    'command': 'The value cannot start with /.',
+    'vault_failed': 'The vault write failed.',
+    'internal': 'Something failed while I handled your message.',
+}
+GROUP_RETRY_SUFFIX = ' I deleted your message. Reply to the card again.'
+UNTRACKED_REPLY = 'I deleted your message and stored nothing. Reply to the current Envelope card.'
 SIGNIN_REPLIES = {
     'bare_start': ('To finish the Claude sign-in, paste the code in your Torii group, in the topic with the '
                    'sign-in card.'),
@@ -417,10 +443,7 @@ def _replied(store, message, now):
 
 
 def _target(store, message, now):
-    """The ask a value message fills: the prompt it replies to, else the oldest prompt sent before it.
-
-    A plain message never fills a newer ask when an older prompted ask was still open when it was sent.
-    """
+    """The ask a value fills: the prompt it replies to, else the only waiting ask if no other was open when sent."""
     replied = _replied(store, message, now)
     if replied is not None:
         if replied['live']:
@@ -430,13 +453,11 @@ def _target(store, message, now):
     waiting = _waiting(store, chat, now)
     if not waiting:
         return None, 'no_armed'
-    date = message.get('date')
-    if type(date) is not int:
-        return waiting[0], 'before_prompt'
-    target = next((row for row in waiting if type(row['prompt_date']) is int
-                   and 0 < row['prompt_date'] < date), None)
-    if target is None:
-        return waiting[0], 'before_prompt'
+    if len(waiting) > 1:
+        return None, 'several_waiting'
+    target, date = waiting[0], message.get('date')
+    if type(date) is not int or type(target['prompt_date']) is not int or not 0 < target['prompt_date'] < date:
+        return target, 'before_prompt'
     older = store.db.execute("""SELECT * FROM envelopes WHERE chat=? AND name!=? AND id<? AND prompt_date<?
         AND CASE WHEN state='armed' THEN expires WHEN state IN ('expired','cancelled','revoked') THEN MIN(updated,expires)
             WHEN state IN ('filled','superseded') THEN filled_at END>=? ORDER BY id LIMIT 1""",
@@ -458,28 +479,40 @@ def prepare_private(store, message):
         target, problem = _target(store, message, now)
         intake = {'now': now} if target is None else {'now': now, 'envelope': target['id'], 'name': target['name']}
         problem = problem or value_problem(message)
-        if problem:
-            return dict(intake, problem=problem)
-        if store.vault is None:
-            return dict(intake, problem='vault_failed:unavailable')
-        from .vault import VaultError
-        try:
-            return dict(intake, stored=store.vault.put(target['name'], message['text']))
-        except VaultError as error:
-            problems.record(store, 'secrets', 'vault-write-failed', 'name=%s code=%s' % (target['name'], error.code))
-            return dict(intake, problem='vault_failed:' + error.code)
+        return dict(intake, problem=problem) if problem else _seal(store, intake, message['text'])
     except Exception as error:
         problems.record(store, 'secrets', 'intake-failed', type(error).__name__, level=logging.ERROR, every=3600)
         return {'now': now, 'problem': 'internal'} if authorized else {'ignored': 'internal'}
 
 
-def _effect(store, envelope, kind, chat, message=None, text=None, thread=None):
-    store.db.execute('''INSERT INTO envelope_effects(envelope,kind,chat,message,text,created,thread)
-        VALUES (?,?,?,?,?,?,?)''', (envelope, kind, chat, message, text, time.time(), thread))
+def _seal(store, intake, value):
+    """Write the value to the vault under the intake's name. Record only the name and the error code."""
+    if store.vault is None:
+        return dict(intake, problem='vault_failed:unavailable')
+    from .vault import VaultError
+    try:
+        return dict(intake, stored=store.vault.put(intake['name'], value))
+    except VaultError as error:
+        problems.record(store, 'secrets', 'vault-write-failed', 'name=%s code=%s' % (intake['name'], error.code))
+        return dict(intake, problem='vault_failed:' + error.code)
 
 
-def _reply(store, envelope, chat, text, thread=None):
-    _effect(store, envelope, 'reply', chat, text=text, thread=thread)
+def _effect(store, envelope, kind, chat, message=None, text=None, thread=None, retry=False):
+    store.db.execute('''INSERT INTO envelope_effects(envelope,kind,chat,message,text,created,thread,retry)
+        VALUES (?,?,?,?,?,?,?,?)''', (envelope, kind, chat, message, text, time.time(), thread, retry))
+
+
+def _reply(store, envelope, chat, text, thread=None, retry=False):
+    _effect(store, envelope, 'reply', chat, text=text, thread=thread, retry=retry)
+
+
+def _reject_reply(store, message, intake, reason, text):
+    chat = message['chat']
+    detail = GROUP_RETRY_REASONS.get(reason) if chat['type'] != 'private' else None
+    if detail:
+        text = detail + GROUP_RETRY_SUFFIX
+    _reply(store, intake.get('envelope'), chat['id'], text, message.get('message_thread_id'),
+           retry=bool(detail) or reason == 'untracked_card')
 
 
 def _value_prompt(store, envelope):
@@ -563,7 +596,7 @@ def _cancel_private(store, message, chat, now):
     return 'envelope_cancel'
 
 
-def _fill(store, intake, chat):
+def _fill(store, intake, chat, thread=None):
     envelope = _row(store, intake['envelope'])
     if envelope['state'] != 'armed':
         raise RuntimeError('envelope left the armed state')
@@ -582,7 +615,7 @@ def _fill(store, intake, chat):
     facts = 'Length %d, fingerprint %s' % (length, fingerprint)
     waiting = _waiting(store, chat, now)
     rest = ' Still waiting: %s.' % ', '.join(row['name'] for row in waiting) if waiting else ''
-    _reply(store, envelope['id'], chat, '%s stored. %s.%s' % (envelope['name'], facts, rest))
+    _reply(store, envelope['id'], chat, '%s stored. %s.%s' % (envelope['name'], facts, rest), thread)
     update_card(store, envelope, 'Envelope: %s\nFilled. %s, at %s.' % (envelope['name'], facts, _clock(now)))
     return 'envelope_fill'
 
@@ -604,9 +637,10 @@ def _apply(store, message, intake, chat):
         return _start(store, message, chat, intake['now'])
     if command == '/cancel':
         return _cancel_private(store, message, chat, intake['now'])
-    _effect(store, intake.get('envelope'), 'delete', chat, message['message_id'])
+    thread = message.get('message_thread_id')
+    _effect(store, intake.get('envelope'), 'delete', chat, message['message_id'], thread=thread)
     if 'stored' in intake:
-        return _fill(store, intake, chat)
+        return _fill(store, intake, chat, thread)
     problem = intake['problem']
     store.envelope_event(intake.get('envelope'), intake.get('name'), 'reject', reason=problem, source='intake')
     reason = problem.split(':', 1)[0]
@@ -616,14 +650,19 @@ def _apply(store, message, intake, chat):
     elif reason == 'sent_while_open':
         reply = ('That message was sent while I was still waiting for %s. I deleted it and stored nothing. '
                  'Reply to the prompt you mean.') % intake['name']
+    elif reason == 'several_waiting':
+        reply = ('Several credential asks are waiting: %s. I deleted your message and stored nothing. Reply to '
+                 'the prompt you mean.') % ', '.join(row['name'] for row in _waiting(store, chat, intake['now']))
     elif reason == 'unknown_reply':
         waiting = _waiting(store, chat, intake['now'])
         reply = ('That reply does not match a waiting credential ask, so I deleted it and stored nothing. ' +
                  ('Waiting for %s. Reply to its prompt.' % ', '.join(row['name'] for row in waiting)
                   if waiting else 'No credential ask is waiting.'))
+    elif reason == 'untracked_card':
+        reply = UNTRACKED_REPLY
     else:
         reply = (_replies(store) if reason == 'no_armed' else REPLIES)[reason]
-    _reply(store, intake.get('envelope'), chat, reply)
+    _reject_reply(store, message, intake, reason, reply)
     return 'envelope_reject'
 
 
@@ -645,7 +684,7 @@ def accept_private(store, message, intake):
         if not intake.get('command'):
             _effect(store, intake.get('envelope'), 'delete', chat, message['message_id'], thread=message.get('message_thread_id'))
         store.envelope_event(intake.get('envelope'), intake.get('name'), 'reject', reason='internal', source='intake')
-        _reply(store, intake.get('envelope'), chat, REPLIES['internal'], message.get('message_thread_id'))
+        _reject_reply(store, message, intake, 'internal', REPLIES['internal'])
         return 'envelope_failed'
 
 
@@ -663,6 +702,8 @@ def _delete_failed(store, effect):
         return
     elif envelope:
         store.enqueue_report(envelope['topic'], 'I could not delete your reply in this channel. Delete it yourself' + advice)
+    else:
+        _reply(store, None, effect['chat'], 'I could not delete your reply. Delete it yourself.', effect['thread'])
     if envelope and envelope['card_outbox']:
         current = store.db.execute('SELECT text,reply_markup FROM outbox WHERE id=?',
                                    (envelope['card_outbox'],)).fetchone()
@@ -701,6 +742,7 @@ async def run_effects(store, telegram):
             with store.db:
                 store.db.execute("UPDATE envelope_effects SET state='done' WHERE id=?", (effect['id'],))
             continue
+        sent = {}
         try:
             if effect['kind'] == 'delete':
                 await telegram.call('deleteMessage', chat_id=effect['chat'], message_id=effect['message'])
@@ -709,40 +751,105 @@ async def run_effects(store, telegram):
                 if effect['thread']:
                     parameters['message_thread_id'] = effect['thread']
                 sent = await telegram.call('sendMessage', **parameters)
+                sent = sent if isinstance(sent, dict) else {}
         except TelegramError as error:
             with store.db:
                 _effect_error(store, effect, error)
             continue
         with store.db:
             store.db.execute("UPDATE envelope_effects SET state='done',attempts=attempts+1 WHERE id=?", (effect['id'],))
-            sent = sent if prompt and isinstance(sent, dict) else {}
-            if type(sent.get('message_id')) is int and type(sent.get('date')) is int and sent['date'] > 0:
+            if type(sent.get('message_id')) is not int:
+                continue
+            if effect['retry']:
+                store.db.execute('UPDATE envelope_effects SET message=? WHERE id=?', (sent['message_id'], effect['id']))
+            if prompt and type(sent.get('date')) is int and sent['date'] > 0:
                 store.db.execute("""UPDATE envelopes SET prompt_message=?,prompt_date=?
                     WHERE id=? AND state='armed' AND prompt_effect=?""",
                                  (sent['message_id'], sent['date'], envelope['id'], effect['id']))
     return bool(rows)
 
 
-def intercept_topic_reply(store, topic, message):
-    """A reply to a live Ask card never becomes an owner message. It may hold the value."""
-    reply = (message.get('reply_to_message') or {}).get('message_id')
+def _card_target(store, chat, reply):
+    return store.db.execute("""SELECT e.*, o.topic AS card_topic FROM outbox o JOIN topics t ON t.id=o.topic
+        LEFT JOIN envelope_cards c ON c.outbox=o.id
+        LEFT JOIN envelopes e ON e.id=COALESCE(c.envelope, (SELECT id FROM envelopes WHERE card_outbox=o.id))
+        WHERE t.chat=? AND o.kind='envelope'
+        AND ((o.delivered=1 AND o.telegram_message=?) OR (o.delivered=0 AND o.edit_message=?))
+        AND (e.id IS NOT NULL OR o.text GLOB 'Envelope: *') ORDER BY o.id DESC LIMIT 1""",
+                            (chat, reply, reply)).fetchone()
+
+
+def _reply_target(store, message):
+    chat = message['chat']['id']
+    reply = message.get('reply_to_message', {}).get('message_id')
     if type(reply) is not int or reply == message.get('message_thread_id'):
+        external = message.get('external_reply')
+        if not isinstance(external, dict) or not isinstance(external.get('chat'), dict):
+            return None
+        reply = external.get('message_id')
+        if external['chat'].get('id') != chat or type(reply) is not int:
+            return None
+    card = _card_target(store, chat, reply)
+    if card is not None:
+        return card
+    return store.db.execute("""SELECT e.*, e.topic AS card_topic FROM envelope_effects f
+        LEFT JOIN envelopes e ON e.id=f.envelope WHERE f.chat=? AND f.message=? AND f.kind='reply' AND f.retry=1""",
+                            (chat, reply)).fetchone()
+
+
+def _untracked_reply(store, message):
+    reply = message.get('reply_to_message', {})
+    sender = reply.get('from')
+    bot = store.get('bot_id')
+    text = reply.get('text')
+    if (type(bot) is not int or not isinstance(sender, dict) or sender.get('id') != bot
+            or type(reply.get('message_id')) is not int or not isinstance(text, str)):
         return False
-    for row in store.db.execute("SELECT * FROM envelopes WHERE topic=? AND state IN ('open','armed')",
-                                (topic,)).fetchall():
-        if row['name'] == HANDOFF:
-            from .signin import pending
-            record = pending(store)
-            if record and record.get('envelope') == row['id'] and record.get('state') in ('code', 'checking'):
-                continue
-        if card_message(store, row['card_outbox']) == reply:
-            _effect(store, row['id'], 'delete', message['chat']['id'], message['message_id'])
-            store.enqueue_report(topic, 'I removed your reply. ' + (
-                'Paste the code as one text message.' if row['name'] == HANDOFF else
-                'Reply to its prompt in your private chat with me, or tap Fill privately.'))
-            store.envelope_event(row['id'], row['name'], 'reject', reason='topic_reply', source='intake')
-            return True
-    return False
+    return (text == UNTRACKED_REPLY or
+            (text.startswith('Envelope: ') and '\n' + CARD_REPLY_INSTRUCTION + '\n' in text) or
+            (text.endswith(GROUP_RETRY_SUFFIX) and text.removesuffix(GROUP_RETRY_SUFFIX) in GROUP_RETRY_REASONS.values()))
+
+
+def intercept_card_reply(store, message):
+    """Delete group replies to cards and retry notices before routing. Only the owner can fill a live ask."""
+    chat, thread = message['chat']['id'], message.get('message_thread_id')
+    if (chat != store.chat() or type(message.get('message_id')) is not int
+            or (thread is not None and type(thread) is not int)):
+        return None
+    row = _reply_target(store, message)
+    if row is None:
+        if not _untracked_reply(store, message):
+            return None
+    if row is None or row['id'] is None:
+        return accept_private(store, message, {'now': time.time(), 'problem': 'untracked_card'})
+    envelope = dict(row)
+    sender = message.get('from')
+    owner = (isinstance(sender, dict) and not sender.get('is_bot') and not message.get('sender_chat')
+             and type(sender.get('id')) is int and sender['id'] == store.get('owner'))
+    if envelope['name'] == HANDOFF:
+        from .signin import pending
+        record = pending(store) or {}
+        topic = '%d:%d' % (chat, thread) if type(thread) is int else None
+        if topic in (envelope['card_topic'], record.get('topic')) and (
+                envelope['state'] not in LIVE or (record.get('envelope') == envelope['id']
+                                                   and record.get('state') in ('code', 'checking'))):
+            return None
+        store.enqueue_report(envelope['card_topic'], 'I removed your reply. Paste the code as one text message.')
+    if not owner or envelope['name'] == HANDOFF:
+        _effect(store, envelope['id'], 'delete', chat, message['message_id'], thread=thread)
+        store.envelope_event(envelope['id'], envelope['name'], 'reject', reason='topic_reply' if owner else 'not_owner',
+                             source='topic')
+        return 'envelope_intercept'
+    now = time.time()
+    intake = {'now': now, 'envelope': envelope['id'], 'name': envelope['name']}
+    problem = ('closed_prompt' if envelope['state'] != 'armed' or envelope['expires'] <= now
+               else value_problem(message))
+    try:
+        intake = dict(intake, problem=problem) if problem else _seal(store, intake, message['text'])
+    except Exception as error:
+        problems.record(store, 'secrets', 'intake-failed', type(error).__name__, level=logging.ERROR, every=3600)
+        intake = dict(intake, problem='internal')
+    return accept_private(store, message, intake)
 
 
 class SecretsPending(Exception):

@@ -323,6 +323,8 @@ async def launch(session, spec, fingerprint, private=None):
         session.store.consumed.pop(session.key + '_host_seq', None)
         session.store.put(session.key + '_turn', None)
     from .session_storage import launch_parent
+    from .extension import active
+    spec = dict(spec, env=active().topic_environment(session.store, key_topic(session.store, session.key), spec['env']))
     launch_parent(session, spec)
     directory = session.runner.state_dir / 'hosts' / session.host_id
     session.process = await HostClient.launch(
@@ -436,16 +438,33 @@ def restarted_prompt(open_tasks, uncertain_messages=None, store=None):
                 pass
         messages.append(row)
     uncertain = uncertain_summary(messages)
-    for row in uncertain['shown']:
-        text = row['text']
-        lines.append('Uncertain message %s (%s): %s' % (row['id'], row['kind'], text.replace('\n', ' ')))
-    if uncertain['not_shown']:
-        lines.append('%d uncertain messages not shown.' % uncertain['not_shown'])
+    shown = ['Uncertain message %s (%s): %s' % (row['id'], row['kind'], row['text'].replace('\n', ' '))
+             for row in uncertain['shown']]
+    while True:
+        omitted = uncertain['count'] - len(shown)
+        count_line = '%d uncertain messages not shown.' % omitted if omitted else ''
+        suffix = '\n'.join(shown + ([count_line] if count_line else []) + [guidance])
+        if len(suffix) <= RESTART_NOTICE_CHARS:
+            break
+        if not shown:
+            return count_line if len(count_line) <= RESTART_NOTICE_CHARS else ''
+        shown.pop()
+    job_limit = RESTART_NOTICE_CHARS - len(suffix) - 1
+    omission = ['Some entries omitted.']
     kept = []
     for line in lines:
-        candidate = '\n'.join(kept + [line, 'Some entries omitted.', guidance])
-        if len(candidate) > RESTART_NOTICE_CHARS:
-            kept.append('Some entries omitted.')
+        if len('\n'.join(kept + [line] + omission)) > job_limit:
+            if len('\n'.join(kept + omission)) <= job_limit:
+                kept.extend(omission)
             break
         kept.append(line)
-    return '\n'.join(kept + [guidance])[:RESTART_NOTICE_CHARS]
+    return '\n'.join(kept + [suffix])
+
+
+def owner_replied(store, topic, row):
+    """Whether a delivered send in this chat answers the owner row. A Torii notice has no sender and does not count."""
+    return store.db.execute('''SELECT 1 FROM outbox o WHERE o.topic=? AND o.delivered=1
+        AND (o.reply_to=? OR (o.kind='report' AND o.sender IS NOT NULL AND o.created>=?) OR EXISTS
+        (SELECT 1 FROM parent_reply_owners p JOIN parent_reply_turns t
+        ON t.host=p.host AND t.turn=p.turn WHERE p.message=? AND t.outbox=o.id)) LIMIT 1''',
+                            (topic, row['telegram_message'], row['created'], row['id'])).fetchone() is not None

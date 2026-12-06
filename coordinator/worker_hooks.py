@@ -1,4 +1,4 @@
-"""Install the worker secret-read hook without replacing account hooks."""
+"""The worker secret-read hook: launch settings for Claude, an account file entry for Antigravity, session flags for Codex."""
 
 import asyncio
 import fcntl
@@ -8,53 +8,91 @@ import os
 import re
 from pathlib import Path
 import shlex
-import shutil
 import stat
 import sys
 import tempfile
-import time
+
+from .adapters import CAPS
+
+
+AGY_GUARD = 'torii-secret-guard'
+MATCHERS = {
+    'claude': ('*', ''),
+    'codex': ('Bash|exec_command|unified_exec|shell|local_shell|shell_command', '|apply_patch'),
+    'antigravity': ('*', ''),
+}
+FILES = {'claude': ('settings.json', 'hooks'), 'antigravity': ('hooks.json', AGY_GUARD)}
+
+AGY_ROOTS = ('.agents', '.agent', '_agents', '_agent')
+
+
+def agy_guard_toggles(cwd, home):
+    """Hook files other than the installed one that name the Antigravity guard. agy merges hooks by name from the
+    customization roots between the workspace and its repository root and from plugins, so such a file can turn the
+    guard off at the next launch."""
+    roots, own = [Path(home)], (Path(home) / 'hooks.json').resolve()
+    for folder in (Path(cwd), *Path(cwd).parents):
+        roots += [folder / name for name in AGY_ROOTS]
+        if (folder / '.git').exists():
+            break
+    return [path for root in roots if root.is_dir() for path in sorted(root.rglob('hooks.json'))
+            if path.resolve() != own and _names_guard(path)]
+
+
+def _names_guard(path):
+    try:
+        text = path.read_text(encoding='utf-8-sig')
+        return AGY_GUARD in text or AGY_GUARD in json.loads(text)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def guard(provider):
+    from .extension import available
+    matcher, write_tools = MATCHERS[provider]
+    command = (shlex.quote(sys.executable) + ' -I '
+               + shlex.quote(str(Path(__file__).resolve().with_name('secret_guard.py'))) + ' --torii-worker-hook')
+    return matcher + (write_tools if available('docs') else ''), command
+
+
+def claude_hooks():
+    """The guard as a `--settings` hooks block for every Claude worker and coordinator launch. Launch settings outrank
+    every settings file, so a session that edits its account or project settings cannot drop the guard."""
+    matcher, command = guard('claude')
+    return {'PreToolUse': [{'matcher': matcher, 'hooks': [{'type': 'command', 'command': command}]}]}
 
 
 def install(provider, home, state_dir, temp_dir=None):
+    """Write the guard entry into the account hook file. For Claude, remove the entry older Torii versions wrote,
+    because the guard now comes from `claude_hooks`."""
     home = Path(home)
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = home / ('settings.json' if provider == 'claude' else 'hooks.json')
-    if provider == 'codex':
-        from .codex_accounts import default_home
-        if home.resolve() in (default_home(), (Path(os.path.expanduser('~')) / '.codex').resolve()):
-            raise RuntimeError('Codex worker hook requires a private account home')
-    path = home.resolve() / path.name if provider == 'codex' else path.resolve()
-    from .extension import available
-    writes = available('docs')
-    matcher = ('Bash|Read|Grep' + ('|Write' if writes else '') if provider == 'claude'
-               else 'Bash|exec_command|unified_exec|shell|local_shell|shell_command' + ('|apply_patch' if writes else ''))
-    command = (shlex.quote(sys.executable) + ' -I '
-               + shlex.quote(str(Path(__file__).resolve().with_name('secret_guard.py'))) + ' --torii-worker-hook')
+    name, key = FILES[provider]
+    path = (home / name).resolve()
+    matcher, command = guard(provider)
     hook = {'matcher': matcher, 'hooks': [{'type': 'command', 'command': command}]}
     lock_name = 'worker-hook-' + hashlib.sha256(os.fsencode(path)).hexdigest() + '.lock'
     with open(Path(state_dir) / lock_name, 'a+', encoding='utf-8') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            if provider == 'codex' and path.is_symlink():
-                current = path.lstat()
-                data, mode = {}, 0o600
-                identity = (current.st_ino, current.st_mtime_ns, current.st_size)
-            else:
-                with path.open(encoding='utf-8') as source:
-                    before = os.fstat(source.fileno())
-                    data = json.load(source)
-                    current = os.fstat(source.fileno())
-                mode = stat.S_IMODE(current.st_mode)
-                identity = (current.st_ino, current.st_mtime_ns, current.st_size)
-                if identity != (before.st_ino, before.st_mtime_ns, before.st_size):
-                    raise RuntimeError('Worker hook settings changed during installation')
+            with path.open(encoding='utf-8-sig') as source:
+                before = os.fstat(source.fileno())
+                data = json.load(source)
+                current = os.fstat(source.fileno())
+            mode = stat.S_IMODE(current.st_mode)
+            identity = (current.st_ino, current.st_mtime_ns, current.st_size)
+            if identity != (before.st_ino, before.st_mtime_ns, before.st_size):
+                raise RuntimeError('Worker hook settings changed during installation')
         except FileNotFoundError:
             data, mode, identity = {}, 0o600, None
         if not isinstance(data, dict):
             raise ValueError('Worker hook settings must be a JSON object')
-        hooks = data.setdefault('hooks', {})
+        hooks = data.setdefault(key, {})
         if not isinstance(hooks, dict):
             raise ValueError('Worker hooks must be a JSON object')
+        toggled = key == AGY_GUARD and 'enabled' in hooks
+        if toggled:
+            del hooks['enabled']
         entries = hooks.setdefault('PreToolUse', [])
         if not isinstance(entries, list):
             raise ValueError('Worker PreToolUse hooks must be an array')
@@ -64,12 +102,18 @@ def install(provider, home, state_dir, temp_dir=None):
                 and entry['hooks'][0].get('type') == 'command'
                 and str(entry['hooks'][0].get('command', '')).endswith(' --torii-worker-hook')]
         found = next((entry for entry in ours if entry.get('matcher') == matcher), ours[0] if ours else None)
-        if (found is not None and len(ours) == 1 and found.get('matcher') == matcher
+        launch_guard = CAPS[provider].launch_guard
+        if launch_guard:
+            if not ours:
+                return path, matcher, command
+            found = None
+        elif (not toggled and found is not None and len(ours) == 1 and found.get('matcher') == matcher
                 and found['hooks'][0].get('command') == command):
             return path, matcher, command
         entries[:] = [entry for entry in entries if entry is found or not any(entry is item for item in ours)]
         if found is None:
-            entries.append(hook)
+            if not launch_guard:
+                entries.append(hook)
         else:
             found['matcher'] = matcher
             found['hooks'][0]['command'] = command
@@ -85,7 +129,7 @@ def install(provider, home, state_dir, temp_dir=None):
                 json.dump(data, stream, ensure_ascii=False, indent=2)
                 stream.write('\n')
             try:
-                current = path.lstat() if provider == 'codex' else path.stat()
+                current = path.stat()
                 latest = (current.st_ino, current.st_mtime_ns, current.st_size)
             except FileNotFoundError:
                 latest = None
@@ -98,53 +142,32 @@ def install(provider, home, state_dir, temp_dir=None):
         return path, matcher, command
 
 
-_trust_cache = {}
+async def codex_guard_flags(binary, env):
+    """Session flags that add the guard to a Codex launch and trust only that hook.
 
-
-async def codex_trust_override(binary, env, cwd, installed):
-    """Trust only the installed guard definition for this Codex launch."""
+    Codex lists the hook in an empty folder, so no worktree file can change the answer. The check runs
+    for every launch because the account config can turn the hook off.
+    """
     from .codex_accounts import AppServer
-    path, matcher, command = installed
-    binary_path = shutil.which(binary, path=env.get('PATH')) or binary
-    binary_stat = os.stat(binary_path) if os.path.exists(binary_path) else None
-    path_stat = path.stat()
-    cache_key = (binary_path, binary_stat.st_mtime_ns if binary_stat else None, binary_stat.st_size if binary_stat else None,
-                 str(path), path_stat.st_mtime_ns, path_stat.st_size, matcher, command)
-    cached = _trust_cache.get(cache_key)
-    if cached is not None:
-        if isinstance(cached, tuple):
-            if time.monotonic() - cached[0] < 300:
-                raise RuntimeError('Codex secret hook trust check recently failed')
-        else:
-            return cached
-    server = AppServer(binary, env)
-    try:
+    matcher, command = guard('codex')
+    hook = 'hooks.PreToolUse=[{matcher=%s,hooks=[{type="command",command=%s}]}]' % (
+        json.dumps(matcher, ensure_ascii=False), json.dumps(command, ensure_ascii=False))
+    with tempfile.TemporaryDirectory(dir=env.get('TMPDIR')) as empty:
+        server = AppServer(binary, env)
         try:
-            await asyncio.wait_for(server.start(cwd=str(cwd), experimental=True), 10)
-            response = await asyncio.wait_for(server.request('hooks/list', {'cwds': [str(cwd)]}), 10)
+            await asyncio.wait_for(server.start(('-c', 'features.hooks=true', '-c', hook), cwd=empty, experimental=True), 10)
+            response = await asyncio.wait_for(server.request('hooks/list', {'cwds': [empty]}), 10)
         finally:
             await server.stop()
-    except Exception:
-        _trust_cache[cache_key] = (time.monotonic(),)
-        raise
-    try:
-        groups = response.get('data', [])
-        entries = [entry for group in groups if isinstance(group, dict)
-                   for entry in group.get('hooks', []) if isinstance(entry, dict)
-                   and entry.get('matcher') == matcher and entry.get('handlerType') == 'command'
-                   and entry.get('command') == command
-                   and entry.get('eventName') == 'preToolUse' and entry.get('enabled') is True
-                   and isinstance(entry.get('sourcePath'), str)
-                   and Path(entry['sourcePath']).resolve() == path]
-        if len(entries) != 1:
-            raise RuntimeError('Codex secret hook was not found or is disabled')
-        entry = entries[0]
-        key, digest = entry.get('key'), entry.get('currentHash')
-        if not isinstance(key, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', str(digest)):
-            raise RuntimeError('Codex secret hook trust identity is invalid')
-        override = 'hooks.state={' + json.dumps(key, ensure_ascii=False) + '={trusted_hash=' + json.dumps(digest) + '}}'
-    except Exception:
-        _trust_cache[cache_key] = (time.monotonic(),)
-        raise
-    _trust_cache[cache_key] = override
-    return override
+    entries = [entry for group in response.get('data', []) if isinstance(group, dict)
+               for entry in group.get('hooks', []) if isinstance(entry, dict)
+               and entry.get('source') == 'sessionFlags' and entry.get('matcher') == matcher
+               and entry.get('handlerType') == 'command' and entry.get('command') == command
+               and entry.get('eventName') == 'preToolUse' and entry.get('enabled') is True]
+    if len(entries) != 1:
+        raise RuntimeError('Codex did not list the secret hook, or the account config turns it off')
+    key, digest = entries[0].get('key'), entries[0].get('currentHash')
+    if not isinstance(key, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', str(digest)):
+        raise RuntimeError('Codex secret hook trust identity is invalid')
+    trust = 'hooks.state={' + json.dumps(key, ensure_ascii=False) + '={trusted_hash=' + json.dumps(digest) + '}}'
+    return ['-c', 'features.hooks=true', '-c', hook, '-c', trust]

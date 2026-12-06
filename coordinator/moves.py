@@ -134,14 +134,8 @@ def next_route(pool, worker, task, failed=False):
     return None
 
 
-def _home(store):
-    home = store.get('coordinator_home_topic')
-    topic = store.topic(home) if home else None
-    return home if topic and topic['enabled'] else None
-
-
 def move(pool, worker, entry, result=None):
-    """Requeue a worker on another route. Notify home once per outage of its provider.
+    """Requeue a worker on another route and record the move in the job notes.
 
     A started worker keeps its session when the new route is on its own provider, which must
     be Claude or ChatGPT. On another provider it starts a new session from a handoff: its
@@ -172,34 +166,9 @@ def move(pool, worker, entry, result=None):
              prompt, handoff, text(old), time.time(), worker['id'])).rowcount
         if not changed:
             return False
-        name = LABELS.get(worker['provider'], worker['provider'].title())
         if out and entry['provider'] != worker['provider']:
+            name = LABELS.get(worker['provider'], worker['provider'].title())
             store.task_note(worker['task'], '%s is out; worker %d runs on %s.' % (name, worker['id'], label(entry)))
-            since = dict(store.get('fallback_since') or {})
-            if since.get(worker['provider']) is None:
-                since[worker['provider']] = time.time()
-                store.put('fallback_since', since)
-                home = _home(store)
-                if home:
-                    store.enqueue_report(home, '%s is out. New %s work now runs on %s.' % (name, name, label(entry)))
         else:
             store.task_note(worker['task'], 'Worker %d runs on %s.' % (worker['id'], label(entry)))
     return True
-
-
-def check_recovery(pool):
-    """Send one notice for each provider that is back after an outage notice. True when one is back."""
-    store = pool.store
-    back = False
-    since = dict(store.get('fallback_since') or {})
-    for provider in sorted(since):
-        if not capacity(pool, {'provider': provider, 'model': None, 'effort': None}):
-            continue
-        del since[provider]
-        store.put('fallback_since', since)
-        home = _home(store)
-        name = LABELS.get(provider, provider.title())
-        back = True
-        if home:
-            store.enqueue_report(home, '%s is back. New %s work runs on %s again.' % (name, name, name))
-    return back

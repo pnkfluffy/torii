@@ -32,6 +32,34 @@ class AntigravityUsageTests(AntigravityCase):
         sign_in(self.account.parent / alias)
         self.assertTrue(self.cli('antigravity.account', alias=alias).ok)
 
+    def test_parent_model_labels_appear_in_health(self):
+        cases = (
+            ('gemini-4-neon-high', 'Neon high'),
+            ('gemini-4-neon-xhigh', 'Neon xhigh'),
+            ('gemini-4-neon-medium', 'Neon medium'),
+            ('gemini-4-neon-low', 'Neon low'),
+            ('gemini-4-argon-high', 'Argon high'),
+            ('gemini-4-hydrogen-high', 'Hydrogen high'),
+            ('gemini-3.8-flash-high', 'Flash 3.8 high'),
+        )
+        self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:2',1,2,'test','',1)")
+        self.store.put('coordinator_home_topic', '1:2')
+        for model, expected in cases:
+            with self.subTest(model=model):
+                self.store.put('coordinator_host', {'id': 'host', 'provider': 'antigravity', 'model': model})
+                with patch('coordinator.host.host_state', return_value='running'), \
+                        patch('coordinator.health.system_pressure', return_value=[]):
+                    text = self.cli('health.show').text
+                self.assertIn('parent live (%s)' % expected, text)
+        for model in ('claude-opus-5-5-low', 'custom-model-1'):
+            with self.subTest(model=model):
+                self.store.put('coordinator_host', {'id': 'host', 'provider': 'antigravity', 'model': model})
+                with patch('coordinator.host.host_state', return_value='running'), \
+                        patch('coordinator.health.system_pressure', return_value=[]):
+                    text = self.cli('health.show').text
+                expected = 'Opus 5.5 low' if model.startswith('claude-') else model
+                self.assertIn('parent live (%s)' % expected, text)
+
     def test_parse_reads_the_live_usage_reply(self):
         document = capture('usage')[0]['msg']
         groups = antigravity_accounts.parse_usage(document)
@@ -135,41 +163,61 @@ class AntigravityUsageTests(AntigravityCase):
         self.assertRegex(rows[0]['detail'], r'^item=one failures=1 Refused: Antigravity needs writable private home '
                                             r'folders\. at test_antigravity_accounts\.py:\d+ refresh')
 
-    def test_gemini_week_prefers_the_gemini_models_group(self):
+    def test_gemini_bucket_prefers_the_gemini_models_group(self):
         bucket = lambda window, left: {'id': window, 'window': window, 'remaining': left, 'resets_at': None}
         usage = {'groups': [{'name': 'Claude and GPT models', 'buckets': [bucket('weekly', 1.0)]},
                             {'name': 'Gemini 4 Argon', 'buckets': [bucket('weekly', 0.5)]},
                             {'name': 'Gemini Models', 'buckets': [bucket('5h', 0.2), bucket('weekly', 0.9)]}]}
-        self.assertEqual(antigravity_accounts.gemini_week(usage)['remaining'], 0.9)
-        self.assertEqual(antigravity_accounts.gemini_week({'groups': usage['groups'][:2]})['remaining'], 0.5)
-        self.assertIsNone(antigravity_accounts.gemini_week({'groups': usage['groups'][:1]}))
+        self.assertEqual(antigravity_accounts.gemini_bucket(usage, 'weekly')['remaining'], 0.9)
+        self.assertEqual(antigravity_accounts.gemini_bucket(usage, '5h')['remaining'], 0.2)
+        self.assertEqual(antigravity_accounts.gemini_bucket({'groups': usage['groups'][:2]}, 'weekly')['remaining'], 0.5)
+        self.assertIsNone(antigravity_accounts.gemini_bucket({'groups': usage['groups'][:1]}, 'weekly'))
+
+    async def test_summaries_show_both_gemini_windows_and_the_lower_windows_reset(self):
+        from coordinator import control_ui
+        now = 1800000000
+        usage = quota(Gemini_Models=0.61)
+        buckets = usage['groups'][0]['buckets']
+        buckets[0]['reset_time'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now + 572400))
+        buckets.append({'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': 0.07,
+                        'reset_time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now + 6300))})
+        heading = '**Antigravity** (left: 5-hour · week)'
+        for five_hour, expected in ((0.07, '7% · 61%, 5-hour resets in 1h 45m'),
+                                    (0.8, '80% · 61%, week resets in 6d 15h')):
+            with self.subTest(five_hour=five_hour), patch('time.time', return_value=now):
+                buckets[1]['remaining_fraction'] = five_hour
+                self.scenario(usage=usage)
+                await antigravity_accounts.refresh_usage(self.store, 'one')
+                summary = heading + '\n🟢 one: ' + expected
+                self.assertEqual(antigravity_accounts.health(self.store), summary)
+                self.assertIn(summary, control_ui._accounts_view(self.store, 0)[0])
 
     async def test_active_marker_shows_only_with_several_accounts(self):
         from coordinator import control_ui
         self.scenario(usage_by_home={'one': quota(Gemini_Models=0.9), 'two': quota(Gemini_Models=0.8)})
         await antigravity_accounts.refresh_usage(self.store, 'one')
-        self.assertEqual(antigravity_accounts.health(self.store).splitlines()[1], '🟢 one: 90%, week resets in 23h 59m')
+        self.assertEqual(antigravity_accounts.health(self.store).splitlines()[1], '🟢 one: ? · 90%, week resets in 23h 59m')
         self.assertNotIn('· active', control_ui._accounts_view(self.store, 0)[0])
         self.add('two')
         await antigravity_accounts.refresh_usage(self.store, 'two')
         self.assertEqual(antigravity_accounts.health(self.store).splitlines()[1:],
-                         ['🟢 one: 90%, week resets in 23h 59m · active', '🟢 two: 80%, week resets in 23h 59m'])
-        self.assertIn('🟢 one: 90%, week resets in 23h 59m · active\n', control_ui._accounts_view(self.store, 0)[0])
+                         ['🟢 one: ? · 90%, week resets in 23h 59m · active', '🟢 two: ? · 80%, week resets in 23h 59m'])
+        self.assertIn('🟢 one: ? · 90%, week resets in 23h 59m · active\n', control_ui._accounts_view(self.store, 0)[0])
 
     async def test_cards_show_usage_and_reset_times(self):
         self.add('two')
         self.scenario(usage_by_home={'one': quota(Gemini_Models=0.93, Claude_and_GPT_models=0.0),
                                      'two': quota(Gemini_Models=0.0)})
         self.assertEqual(antigravity_accounts.health(self.store).splitlines()[1],
-                         '🟡 one: ?, usage not read yet · active')
+                         '🟡 one: ? · ?, usage not read yet · active')
         for alias in ('one', 'two'):
             await antigravity_accounts.refresh_usage(self.store, alias)
         statuses = self.store.get('antigravity_account_status')
         statuses['one']['tier'] = 'Fixture Plan'
         self.store.put('antigravity_account_status', statuses)
         self.assertEqual(antigravity_accounts.health(self.store).splitlines(), [
-            '**Antigravity left** (week)',
-            '🟢 one: 93%, week resets in 23h 59m · active',
+            '**Antigravity** (left: 5-hour · week)',
+            '🟢 one: ? · 93%, week resets in 23h 59m · active',
             '🔴 two: 0%, back in 23h 59m'])
         card = antigravity_accounts.card(self.store, 'one').splitlines()
         self.assertEqual(card[:2], ['Antigravity one · active', 'Plan: Fixture Plan'])
@@ -178,7 +226,7 @@ class AntigravityUsageTests(AntigravityCase):
                          'At its usage limit; resets in 23h 59m.')
         listed = self.cli('accounts.list').text
         self.assertIn('Antigravity one · active', listed)
-        self.assertIn('**Antigravity left** (week)', control_api.call(self.store, 'health.show', {}).text)
+        self.assertIn('**Antigravity** (left: 5-hour · week)', control_api.call(self.store, 'health.show', {}).text)
         from coordinator.controls import _help
         self.assertIn('🔴 two: 0%, back in', _help(self.store))
 

@@ -8,19 +8,41 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
 
-from . import extension, host_os, native_ids, process_ownership as ownership
+from . import extension, host_os, host_stdout, native_ids, process_ownership as ownership, scope_usage
 from .scrub import Scrubber
 
 
 HOST_TIMEOUT = 10
 BACKGROUND_INFRASTRUCTURE = ('ssh', 'codex-code-mode-host', 'node_repl', 'node', 'python')
 _launchers = []
+_systemd_run = None
+
+
+async def probe_systemd_scope():
+    global _systemd_run
+    _systemd_run = None
+    if not host_os.linux() or not os.environ.get('INVOCATION_ID'):
+        return None
+    if not (runner := shutil.which('systemd-run')):
+        return None
+    runner = os.path.abspath(runner)
+    try:
+        result = await asyncio.to_thread(subprocess.run, [runner, '--user', '--scope', 'true'],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE, text=True, errors='replace', timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return str(error)
+    if result.returncode:
+        return result.stderr.strip() or 'systemd-run exited with status %d' % result.returncode
+    _systemd_run = runner
+    return None
 
 
 async def background_survivors(child_pid, owner, scrub):
@@ -140,9 +162,32 @@ def _write(path, value):
     os.replace(temporary, path)
 
 
+def _folder_hash(directory):
+    return hashlib.sha256(str(directory).encode()).hexdigest()[:16]
+
+
 def _socket_path(directory):
-    alias = host_os.short_socket_directory() / ('torii-' + hashlib.sha256(str(directory.resolve()).encode()).hexdigest()[:16])
+    alias = host_os.short_socket_directory() / ('torii-' + _folder_hash(directory.resolve()))
     return alias, alias / 'sock'
+
+
+async def _stop_worker_scope(directory):
+    if not host_os.linux():
+        return
+    from .session_storage import launch_spec
+    scope = launch_spec(directory / 'spec.json').get('scope')
+    if not isinstance(scope, str) or not re.fullmatch(r'torii-w[0-9]+-j[0-9]+-[0-9a-f]{8}', scope):
+        return
+    if (pid := directory / 'pid').is_file():
+        proc = Path('/proc') / pid.read_text().strip()
+        deadline = time.monotonic() + HOST_TIMEOUT
+        while (time.monotonic() < deadline and (proc / 'exe').exists()
+               and scope_usage.scope_cgroup(scope, proc / 'cgroup')):
+            await asyncio.sleep(.05)
+    result = await asyncio.to_thread(subprocess.run, ['systemctl', '--user', 'stop', '--', scope + '.scope'],
+                                     capture_output=True, text=True)
+    if result.returncode not in (0, 5):
+        raise RuntimeError(result.stderr.strip() or 'Could not stop worker scope ' + scope)
 
 
 async def _stop_failed_launch(launcher, directory):
@@ -178,6 +223,8 @@ async def _stop_failed_launch(launcher, directory):
             pass
     await asyncio.to_thread(launcher.wait)
     _reap_launchers()
+    if child_pid:
+        await _stop_worker_scope(directory)
 
 
 def _ownership_problem(directory, problem, code, error):
@@ -377,6 +424,10 @@ class HostClient:
             spec = dict(spec, cleanup_failed_launch=True)
         if stop_timeout != 5:
             spec = dict(spec, stop_timeout=stop_timeout)
+        if _systemd_run:
+            usage = spec.get('usage')
+            name = 'w%d-j%d' % (usage['worker'], usage['task']) if usage else 'host-' + _folder_hash(directory)
+            spec = dict(spec, scope='torii-%s-%s' % (name, os.urandom(4).hex()))
         _write(directory / 'spec.json', spec)
         if spec.get('ownership') == 'coalition':
             try:
@@ -404,10 +455,14 @@ class HostClient:
                 except Exception as error:
                     _ownership_problem(directory, on_problem, 'ownership-recovery', error)
                 raise
-        env = {key: value for key, value in spec['env'].items() if key != 'PYTHONPATH'}
-        env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
+        env = dict(spec['env'], PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+        argv = [sys.executable, '-m', 'coordinator', 'host', str(directory)]
+        if _systemd_run:
+            env.update({key: os.environ[key] for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')
+                        if key in os.environ})
+            argv = [_systemd_run, '--user', '--scope', '--collect', '--quiet', '--unit=' + spec['scope'], '--', *argv]
         try:
-            launcher = subprocess.Popen([sys.executable, '-m', 'coordinator', 'host', str(directory)],
+            launcher = subprocess.Popen(argv,
                                         cwd=str(Path(__file__).resolve().parents[1]), env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
@@ -474,6 +529,7 @@ class HostClient:
                     record['reported'] = True
                     _write(path, record)
             self._settled = True
+            scope_usage.record_end_later(self.directory)
 
     async def recover_state(self):
         if self.state != 'dead' or not (self.directory / 'spec.json').exists() or (self.directory / 'pid').exists():
@@ -560,6 +616,7 @@ class HostClient:
             return None
         if self._file is None:
             self._file = (self.directory / 'events.jsonl').open('rb')
+        exited = False
         while True:
             event = self._read_record(self._file)
             if event is not None:
@@ -567,11 +624,15 @@ class HostClient:
                     continue
                 self._pending = event['seq']
                 return event['data']
-            if self.returncode is not None:
+            if exited:
                 self._settle()
                 _reap_launchers()
                 return None
-            if self.state == 'dead':
+            state = self.state
+            if self.returncode is not None:
+                exited = True
+                continue
+            if state == 'dead':
                 self._settle()
                 raise HostDied('Provider host died without an exit record')
             await asyncio.sleep(.05)
@@ -679,15 +740,17 @@ class HostClient:
             self.last_seq = self._pending
             self._pending = None
 
-    async def wait(self):
-        while self.returncode is None:
-            if self.state == 'dead':
-                self._settle()
-                raise HostDied('Provider host died without an exit record')
+    async def wait(self, *, stop_scope=False):
+        while self.returncode is None and self.state != 'dead':
             await asyncio.sleep(.05)
         _reap_launchers()
         self._settle()
-        return self.returncode
+        returncode = self.returncode
+        if stop_scope:
+            await _stop_worker_scope(self.directory)
+        if returncode is None:
+            raise HostDied('Provider host died without an exit record')
+        return returncode
 
     async def stop(self):
         request_error = None
@@ -744,6 +807,8 @@ class HostClient:
                 if time.monotonic() >= deadline:
                     raise RuntimeError('Worker host did not exit after stop')
                 await asyncio.sleep(.02)
+        if self.state != 'running':
+            await _stop_worker_scope(self.directory)
 
     def detach(self):
         if self._file:
@@ -850,18 +915,19 @@ async def _serve(directory, private):
                 pass
         raise
     _write(directory / 'child.pid', child.pid)
+
+    def child_exited():
+        return child.returncode is not None
+
     copy_stderr = None
     if scrub.forms:
         async def scrubbed_stderr():
-            while True:
-                try:
-                    line = await child.stderr.readline()
-                except ValueError:
-                    line = await child.stderr.read(16 * 1024 * 1024)
-                if not line:
-                    break
-                stderr.write(scrub(line.decode(errors='replace')).encode())
-                stderr.flush()
+            try:
+                async for line in host_stdout.lines(child.stderr, child_exited):
+                    stderr.write(scrub(line.decode(errors='replace')).encode())
+                    stderr.flush()
+            finally:
+                host_stdout.close_pipe(child.stderr)
         copy_stderr = asyncio.create_task(scrubbed_stderr())
     write_lock = asyncio.Lock()
     write_seq = 0
@@ -953,33 +1019,9 @@ async def _serve(directory, private):
     cleanup = None
     native_lock = any(name.startswith(spec['provider'] + '-') for name in spec.get('locks', []))
     owned = owner is not None or spec.get('group_owned') is True
+    check_stdout_exit = child_exited if owned or spec.get('report_background_killed') else None
     try:
-        while True:
-            if not owned and not spec.get('report_background_killed'):
-                line = await child.stdout.readline()
-            else:
-                reading = asyncio.create_task(child.stdout.readline())
-                try:
-                    while not reading.done():
-                        await asyncio.wait((reading,), timeout=.05)
-                        if (not reading.done() and child.returncode is not None and
-                                (owned or stopping is not None or spec.get('report_background_killed') or
-                                 spec['provider'] not in ('claude', 'codex'))):
-                            reading.cancel()
-                            break
-                    if not reading.done():
-                        await asyncio.gather(reading, return_exceptions=True)
-                    if reading.cancelled():
-                        size = len(child.stdout._buffer)
-                        line = await child.stdout.read(size) if size else b''
-                    else:
-                        line = reading.result()
-                finally:
-                    if not reading.done():
-                        reading.cancel()
-                    await asyncio.gather(reading, return_exceptions=True)
-            if not line:
-                break
+        async for line in host_stdout.lines(child.stdout, check_stdout_exit):
             seq += 1
             raw = scrub.event(line.decode(errors='replace').rstrip('\n'))
             events.write(json.dumps({'seq': seq, 'data': raw}) + '\n')
@@ -1038,16 +1080,16 @@ async def _serve(directory, private):
                 await child.wait()
         if owner is None and spec.get('report_background_killed'):
             await child.wait()
-        if copy_stderr is not None:
-            if cleanup is not None and cleanup['status'] != 'ok':
-                copy_stderr.cancel()
-                await asyncio.gather(copy_stderr, return_exceptions=True)
-            else:
-                await copy_stderr
+        if copy_stderr is not None and (cleanup is None or cleanup['status'] == 'ok'):
+            await copy_stderr
     finally:
         if owner is not None and cleanup is None:
             await stop_child()
             cleanup = await asyncio.to_thread(ownership.cleanup, directory, (owner['pid'], owner['unique']))
+        if copy_stderr is not None:
+            copy_stderr.cancel()
+            await asyncio.gather(copy_stderr, return_exceptions=True)
+        host_stdout.close_pipe(child.stdout)
         server.close()
         await server.wait_closed()
         events.close()
@@ -1086,4 +1128,23 @@ def main(directory):
             channel.sendall(b'ok\n')
     else:
         private = json.loads(sys.stdin.read() or '{}')
-    asyncio.run(_serve(directory, private))
+    usage = scope_usage.Recorder.start(spec, directory)
+
+    def terminate(signum, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            usage.terminate(directory)
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+
+    if usage:
+        signal.signal(signal.SIGTERM, terminate)
+    try:
+        asyncio.run(_serve(directory, private))
+    finally:
+        if usage:
+            try:
+                usage.stop()
+            finally:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)

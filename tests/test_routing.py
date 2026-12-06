@@ -73,6 +73,35 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.spawn(kind='image').text,
                          'No route of kind image can take this worker now. See routing.show.')
 
+    def test_coordinator_spawns_workers_for_jobs_in_its_own_chat(self):
+        self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                              ('1:3', 1, 3, 'Writing', self.temp.name))
+        owner = self.store.message_save('1:2', 'owner', 'Draft a story')['id']
+        event = self.store.message_save('1:3', 'event', 'Draft a story')['id']
+
+        def tool(name, **arguments):
+            return mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
+                'name': name, 'arguments': arguments}}, topic='1:3')
+
+        def data(result):
+            self.assertFalse(result['isError'], result)
+            return json.loads(result['content'][0]['text'].splitlines()[-1])
+
+        other = data(tool('tasks_create', message=owner, cross_topic=True, title='Draft a story'))['id']
+        self.assertEqual(self.store.task_get(other)['topic'], '1:2')
+        for route in ({'kind': 'writing'}, {'provider': 'claude', 'message': owner}):
+            with self.subTest(route=route):
+                refused = tool('workers_spawn', task=other, prompt='Write a draft', **route)
+                self.assertTrue(refused['isError'], refused)
+                self.assertIn('Create the job in your own chat from your event message', refused['content'][0]['text'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM workers').fetchone()[0], 0)
+
+        own = data(tool('tasks_create', message=event, title='Draft a story'))['id']
+        worker = data(tool('workers_spawn', task=own, kind='writing', prompt='Write a draft'))['worker']
+        self.store.worker_complete(worker, {'success': True, 'text': 'Draft complete'})
+        self.assertEqual([(row['topic'], row['source_worker']) for row in self.store.messages_pending()
+                          if row['kind'] == 'worker_result'], [('1:3', worker)])
+
     def test_coordinator_spawn_requires_an_owner_citation_for_claude_or_codex_overrides(self):
         with self.store.db:
             self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
@@ -90,8 +119,7 @@ class RoutingTests(unittest.TestCase):
                 ('1:2', {'provider': 'codex', 'model': 'gpt-6-luna'}),
                 ('1:2', {'kind': 'design', 'model': 'haiku'}),
                 ('1:2', {'provider': 'claude', 'message': callback}),
-                ('1:2', {'provider': 'claude', 'message': other}),
-                ('1:3', {'provider': 'claude', 'message': owner})):
+                ('1:2', {'provider': 'claude', 'message': other})):
             with self.subTest(topic=topic, params=params):
                 result = spawn(topic, **params)
                 self.assertTrue(result['isError'], result)
@@ -117,9 +145,9 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(self.spawn(kind='writing')['model'], 'gemini-4-argon-high')
             with patch('coordinator.claude_settings.plugin_switches', return_value={'p': True}):
                 self.assertEqual(self.spawn(kind='image')['provider'], 'codex')
-            self.store.put('plugin_chats', {'plugin': ['3:4']})
+            self.store.put('chat_tags:3:4', ['dev_agent'])
             self.assertEqual(self.spawn(kind='image')['provider'], 'antigravity')
-            self.store.put('plugin_chats', {'plugin': ['1:2']})
+            self.store.put('chat_tags:1:2', ['dev_agent'])
             self.assertEqual(self.spawn(kind='image')['provider'], 'codex')
 
     def test_a_loadout_swap_sets_a_route_list_for_a_while(self):
@@ -239,7 +267,7 @@ class FallbackTests(unittest.TestCase):
         self.out.add('codex')
         self.assertIsNone(self.route(self.worker(provider='claude', model='claude-opus-5-5')))
 
-    def test_antigravity_enters_only_through_a_list_that_names_it_and_plugin_chats_skip_it(self):
+    def test_antigravity_enters_only_through_a_list_that_names_it_and_dev_chats_skip_it(self):
         for kind in (None, *routing.KINDS):
             for provider, model in (('claude', 'claude-opus-5-5'), ('codex', 'gpt-6.2-sol')):
                 named = {entry['provider'] for entry in routing.routes(self.store)[kind or 'general']}
@@ -305,7 +333,7 @@ class FallbackTests(unittest.TestCase):
         self.assertIsNone(self.route(self.worker(provider='claude', model='claude-opus-5-5')))
         self.assertIsNone(self.route(self.worker(provider='claude')))
 
-    def test_move_notifies_once_per_outage_and_once_at_recovery(self):
+    def test_worker_fallback_records_job_notes_without_sending_a_report(self):
         self.out.add('codex')
         for _ in range(2):
             worker = self.worker(kind='general', model='gpt-6.2-sol')
@@ -314,12 +342,9 @@ class FallbackTests(unittest.TestCase):
             moved = self.store.db.execute('SELECT provider,model,effort,routed_from,status FROM workers WHERE id=?',
                                           (worker['id'],)).fetchone()
             self.assertEqual(tuple(moved), ('claude', 'claude-opus-5-5', 'medium', 'codex/gpt-6.2-sol', 'queued'))
-        self.assertEqual(self.notices(), ['ChatGPT is out. New ChatGPT work now runs on Claude Opus 5.5.'])
-        self.assertFalse(moves.check_recovery(self.pool))
-        self.out.discard('codex')
-        self.assertTrue(moves.check_recovery(self.pool))
-        self.assertFalse(moves.check_recovery(self.pool))
-        self.assertEqual(self.notices()[1:], ['ChatGPT is back. New ChatGPT work runs on ChatGPT again.'])
+            self.assertIn('ChatGPT is out; worker %d runs on Claude Opus 5.5.' % worker['id'],
+                          self.store.task_get(self.task['id'])['notes'])
+        self.assertEqual(self.notices(), [])
 
     def test_a_model_window_outage_keeps_named_claude_work_and_sends_no_provider_notice(self):
         fable_out = set()
@@ -332,9 +357,7 @@ class FallbackTests(unittest.TestCase):
             entry = moves.next_route(self.pool, worker, self.store.task_get(self.task['id']))
             self.assertEqual(moves.text(entry), 'codex/gpt-6.2-sol')
             self.assertTrue(moves.move(self.pool, worker, entry))
-            self.assertFalse(moves.check_recovery(self.pool))
         self.assertEqual(self.notices(), [])
-        self.assertIsNone(self.store.get('fallback_since'))
 
     def test_owner_views_show_the_route_now_and_the_table(self):
         self.assertEqual(routing.order_line(self.pool), 'Route now: ChatGPT gpt-6.2-sol → Claude Opus 5.5')

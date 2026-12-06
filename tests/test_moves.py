@@ -79,11 +79,8 @@ class MoveRuleTests(unittest.TestCase):
                          ('codex', 'gpt-6.2-sol', None, 1, 'Brief', 'queued', 'claude/claude-opus-5-5'))
         self.assertIn('Claude is out; worker %d runs on ChatGPT gpt-6.2-sol.' % worker['id'],
                       self.store.task_get(self.task['id'])['notes'])
-        self.assertEqual(self.notices(), ['Claude is out. New Claude work now runs on ChatGPT gpt-6.2-sol.'])
-        self.assertFalse(moves.check_recovery(self.pool))
+        self.assertEqual(self.notices(), [])
         self.out.discard('claude')
-        self.assertTrue(moves.check_recovery(self.pool))
-        self.assertEqual(self.notices()[1:], ['Claude is back. New Claude work runs on Claude again.'])
         self.assertIsNone(self.route(self.worker()))
 
     def test_work_on_either_text_provider_moves_to_the_same_tier_on_the_other(self):

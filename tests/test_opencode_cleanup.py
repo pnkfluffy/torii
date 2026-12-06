@@ -28,7 +28,6 @@ class OpenCodeCleanupTests(unittest.TestCase):
         task = self.call('tasks.create', title='OpenCode').data
         with self.store.db:
             self.store.db.execute('UPDATE tasks SET status=? WHERE id=?', (status, task['id']))
-            self.store.db.execute("UPDATE tasks SET copy='cleared' WHERE id=?", (task['id'],))
         (self.state / 'scratch' / ('task-' + str(task['id']))).rmdir()
         worker = self.worker(task['id'], self.project, status=worker_status, provider='opencode')
         root = self.state / 'opencode' / 'workers' / str(worker)
@@ -52,8 +51,8 @@ class OpenCodeCleanupTests(unittest.TestCase):
 
     def run_sweep(self):
         with patch('coordinator.worker_storage._processes_gone', return_value=True), \
-             patch('coordinator.stray_report.process_paths', return_value=[]), \
-             patch('coordinator.stray_report.launch_paths', return_value=[]):
+             patch('coordinator.host_os.user_lsof_paths', return_value=[]), \
+             patch('coordinator.host_os.launch_agent_paths', return_value=[]):
             asyncio.run(opencode_cleanup.sweep(self.store))
 
     def test_old_worker_usage_saved_before_removal(self):
@@ -155,18 +154,17 @@ class OpenCodeCleanupTests(unittest.TestCase):
         self.assertFalse(remnants[0].exists())
         self.assertIsNone(self.store.db.execute('SELECT 1 FROM sweep_failures').fetchone())
 
-    def test_uncleared_copy_is_kept(self):
+    def test_a_job_whose_scratch_remains_keeps_the_worker(self):
         task, _, root, _ = self.make_worker()
-        with self.store.db:
-            self.store.db.execute("UPDATE tasks SET copy='saving' WHERE id=?", (task['id'],))
+        (self.state / 'scratch' / ('task-' + str(task['id']))).mkdir()
         self.run_sweep()
         self.assertTrue(root.exists())
 
     def test_open_file_keeps_worker(self):
         _, _, root, _ = self.make_worker()
         with patch('coordinator.worker_storage._processes_gone', return_value=True), \
-             patch('coordinator.stray_report.process_paths', return_value=[root / 'data' / 'opencode' / 'opencode.db']), \
-             patch('coordinator.stray_report.launch_paths', return_value=[]):
+             patch('coordinator.host_os.user_lsof_paths', return_value=[root / 'data' / 'opencode' / 'opencode.db']), \
+             patch('coordinator.host_os.launch_agent_paths', return_value=[]):
             asyncio.run(opencode_cleanup.sweep(self.store))
         self.assertTrue(root.exists())
 
@@ -268,12 +266,11 @@ class OpenCodeSessionCleanupTests(unittest.IsolatedAsyncioTestCase):
         await self.sweep()
         self.assertFalse(path.exists())
         self.store.put('session_delete', False)
-        self.store.db.execute("UPDATE tasks SET copy='cleared' WHERE id=?", (self.job['id'],))
         self.store.db.commit()
         shutil.rmtree(self.store.directory / 'scratch' / ('task-' + str(self.job['id'])), ignore_errors=True)
         home = path.parents[2]
         with patch('coordinator.worker_storage._processes_gone', return_value=True), \
-             patch('coordinator.stray_report.launch_paths', return_value=[]):
+             patch('coordinator.host_os.launch_agent_paths', return_value=[]):
             await opencode_cleanup.sweep(self.store)
         self.assertFalse(home.exists())
         self.assertTrue((self.trash / ('torii-opencode-worker-' + str(worker))).is_dir())
@@ -313,7 +310,7 @@ class OpenCodeSessionCleanupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_process_path_and_live_job_link_keep_database(self):
         _, path = self.finished_worker(((OPENCODE, None),))
-        with patch('coordinator.stray_report.process_paths', return_value=[path]):
+        with patch('coordinator.host_os.user_lsof_paths', return_value=[path]):
             await self.sweep()
         self.assertTrue(path.exists())
         active = self.store.task_create('1:2', 'Link to data')

@@ -3,7 +3,6 @@
 
 scenario.json beside the executable selects behavior. HOME is the profile: a
 file named signed-in marks a signed-in profile, and sessions.json keeps sessions.
-TORII_FAKE_SESSIONS stands for the session folder that Torii binds for a worker: the fake writes its sessions there.
 """
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -61,7 +60,7 @@ class Agent:
         self.here = here
         self.scenario = scenario
         self.home = Path(os.environ['HOME'])
-        self.writes = Path(os.environ.get('TORII_FAKE_SESSIONS') or self.home / '.gemini' / 'antigravity-cli')
+        self.writes = self.home / '.gemini' / 'antigravity-cli'
         self.lock = threading.Lock()
         self.pending = None
         self.model = MODELS[0][0]
@@ -108,10 +107,21 @@ class Agent:
         if self.scenario.get('prompt_error'):
             self.send({'id': request['id'], 'error': self.scenario['prompt_error']})
             return
-        if self.scenario.get('upstream_error'):
+        upstream_error = self.scenario.get('upstream_error')
+        upstream_turns = self.scenario.get('upstream_turns')
+        if upstream_error is not None and (upstream_turns is None or self.turns in upstream_turns):
+            if self.scenario.get('upstream_tool'):
+                self.update(session, {'sessionUpdate': 'tool_call', 'toolCallId': 'fixture',
+                                      'title': 'Fixture tool', 'status': 'completed'})
+            if self.scenario.get('upstream_thought'):
+                self.update(session, {'sessionUpdate': 'agent_thought_chunk',
+                                      'content': {'type': 'text', 'text': 'Fixture thought'}})
             self.update(session, {'sessionUpdate': 'agent_message_chunk',
-                                  'content': {'type': 'text', 'text': self.scenario['upstream_error']}})
-            self.send({'id': request['id'], 'result': {'stopReason': 'end_turn'}})
+                                  'content': {'type': 'text', 'text': upstream_error}})
+            result = {'stopReason': 'end_turn'}
+            if 'upstream_usage' in self.scenario:
+                result['usage'] = self.scenario['upstream_usage']
+            self.send({'id': request['id'], 'result': result})
             return
         report = []
         if self.scenario.get('image'):
@@ -265,7 +275,7 @@ def main():
         if scenario.get('models_error'):
             print('Error: ' + scenario['models_error'])
             return 1
-        for model, name in MODELS:
+        for model, name in scenario.get('models', MODELS):
             print(model + '\t' + name)
         return 0
     if '-p' in sys.argv and sys.argv[sys.argv.index('-p') + 1] == '/usage':

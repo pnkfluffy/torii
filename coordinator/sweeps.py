@@ -2,9 +2,9 @@
 
 Each item runs alone, so one failed item never stops the others. A failed item
 waits before its next try: FIRST seconds, twice as long after each further
-failure, and at most LIMIT seconds. Each failure writes one problem row, code
-`<sweep>-failed`, with the item, the exception type and message, and the
-innermost frames of its traceback. A success clears the item's failure state.
+failure, and at most LIMIT seconds. The first failure writes a `<sweep>-failed`
+problem row with the item, the exception type and message, and the innermost
+frames of its traceback. A success clears the item's failure state.
 """
 
 import inspect
@@ -69,8 +69,10 @@ def failed(store, sweep, item, error, area, refs):
             ON CONFLICT(sweep,item) DO UPDATE SET failures=excluded.failures,failed=excluded.failed,
             retry=excluded.retry,detail=excluded.detail''', (sweep, str(item), count, now, now, now + delay(count), detail))
     except sqlite3.Error as failure:
-        count = 0
         logger.warning('sweep failure not saved sweep=%s type=%s', sweep, type(failure).__name__)
+        return
+    if count != 1:
+        return
     try:
         problems.record(store, area, sweep + '-failed', 'item=%s failures=%d %s' % (item, count, detail),
                         limit=DETAIL, **refs)

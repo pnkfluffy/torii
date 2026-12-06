@@ -4,15 +4,21 @@ import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from coordinator import records
+from coordinator import records, records_documents, records_journal, records_redact
 from coordinator.store import Store
 from coordinator.vault import VaultError
 from tests.test_records import fake_pat
+
+
+def closed(store, title, **fields):
+    """A closed job, so its record is in the tree."""
+    job = store.task_create('-1:2', title, **fields)
+    store.task_update(job['id'], status='done')
+    return store.task_get(job['id'])
 
 
 TOKEN = 'test-provider-token-' + 'Zq9' * 8
@@ -109,7 +115,7 @@ class RemoteTests(unittest.TestCase):
 
     def sync(self, store=None, install='alpha', push=True, remote=None, known=()):
         store = store or self.store
-        records.write_chats(store)
+        records_documents.write_chats(store)
         return records.sync(store.directory, remote or str(self.remote), install, push=push, known=known)
 
     def git(self, store, *args):
@@ -127,7 +133,7 @@ class RemoteTests(unittest.TestCase):
         return self.remote_git('rev-parse', '--verify', '-q', 'refs/heads/install/' + install, check=False)
 
     def relative(self, store, job, suffix='.md'):
-        return str(records.path(store.directory, job).with_suffix(suffix).relative_to(store.directory / 'records'))
+        return str(records_journal.path(store.directory, job).with_suffix(suffix).relative_to(store.directory / 'records'))
 
     def enable(self, store=None, install='alpha'):
         store = store or self.store
@@ -144,7 +150,7 @@ class RemoteTests(unittest.TestCase):
         return [line for line in self.leaklog.read_text().splitlines() if '--staged' not in line]
 
     def test_install_pushes_to_its_own_branch_with_ledger(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         result = self.sync()
         self.assertEqual((result.get('push_error'), result['ahead']), (None, 0))
         self.assertEqual(self.remote_ref(), self.head())
@@ -152,29 +158,30 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(json.loads(self.remote_git('show', 'install/alpha:ledger.json')), {'format': 2, 'install': 'alpha'})
 
     def test_offline_for_three_ticks_then_online_delivers_all_commits_in_order(self):
-        job = self.store.task_create('-1:2', 'First')
+        job = closed(self.store, 'First')
         self.enable()
         state = {}
         with patch.object(records, 'sync_async', direct):
-            asyncio.run(records.commit_tick(self.store, state, now=0))
+            asyncio.run(records.commit_tick(self.store, state))
             self.assertEqual(self.remote_ref(), self.head())
             away = self.base / 'away.git'
             self.remote.rename(away)
-            for index, now in enumerate((100, 1000, 2000)):
-                self.store.task_update(job['id'], 'cli', note='offline %d' % index)
-                result = asyncio.run(records.commit_tick(self.store, state, now=now))
+            for index in range(3):
+                job = closed(self.store, 'offline %d' % index)
+                result = asyncio.run(records.commit_tick(self.store, state))
                 self.assertEqual((result['push_error'], result['ahead']), ('not_found', index + 1))
+                self.assertEqual(state['wait'], 60 * 2 ** index)
             self.assertEqual(self.store.get('records_sync_status')['error'], 'push failed: not_found')
             self.assertEqual(self.problems('push-failed'), 1)
             away.rename(self.remote)
-            result = asyncio.run(records.commit_tick(self.store, state, now=10000))
-        self.assertEqual((result.get('push_error'), result['ahead']), (None, 0))
+            result = asyncio.run(records.commit_tick(self.store, state))
+        self.assertEqual((result.get('push_error'), result['ahead'], state['wait']), (None, 0, records.PASS))
         self.assertEqual(self.remote_git('log', '--format=%H', 'install/alpha'), self.git(self.store, 'log', '--format=%H'))
         self.assertEqual(len(self.remote_git('log', '--format=%H', 'install/alpha').split()), 4)
         self.assertNotIn('error', self.store.get('records_sync_status'))
 
     def test_public_or_unreadable_visibility_refuses_push(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         for answer in ('PUBLIC\n', 'INTERNAL\n', ''):
             self.visibility.write_text(answer)
             result = self.sync()
@@ -184,7 +191,7 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(self.remote_ref(), '')
 
     def test_check_private_that_answers_public_or_raises_gives_no_push(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         with patch.object(LocalRemote, 'check_private', return_value='public'):
             self.assertEqual(self.sync()['push_error'], 'not_private')
         with patch.object(LocalRemote, 'check_private', side_effect=OSError('host api down')):
@@ -192,8 +199,8 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(self.remote_ref(), '')
 
     def test_github_remote_checks_visibility_with_gh(self):
-        self.store.task_create('-1:2', 'First')
-        records.write_chats(self.store)
+        closed(self.store, 'First')
+        records_documents.write_chats(self.store)
         records.sync(self.store.directory)
         self.visibility.write_text('PUBLIC\n')
         for remote in ('https://github.com/example/records.git', 'git://github.com/example/records',
@@ -204,7 +211,7 @@ class RemoteTests(unittest.TestCase):
                 self.assertGreater(result['ahead'], 0)
 
     def test_unknown_host_is_refused_without_network(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         with patch.object(records, 'PROVIDERS', (records.GitHubRemote,)):
             result = self.sync()
         self.assertEqual((result['push_error'], result['ahead']), ('unknown_host', 1))
@@ -215,46 +222,27 @@ class RemoteTests(unittest.TestCase):
             records.provider('https://gitlab.com/owner/ledger.git')
 
     def test_wiped_records_recover_from_install_branch_and_continue_fast_forward(self):
-        first = self.store.task_create('-1:2', 'First')
-        second = self.store.task_create('-1:2', 'Second')
-        self.store.task_update(first['id'], 'cli', note='before wipe')
-        append = records.journal_append
-        with patch.object(records, 'journal_append', side_effect=lambda store, task, entries: append(store, task, entries, 1)):
-            self.store.task_update(first['id'], 'cli', note='in remote part')
+        first = closed(self.store, 'First')
+        second = closed(self.store, 'Second')
         self.sync()
         pushed = self.head()
-        target = records.journal_path(self.store.directory, first)
-        self.assertTrue(records.journal_part_path(target, 1).exists())
         shutil.move(str(self.store.directory / 'records'), str(self.base / 'wiped'))
-        self.store.task_update(first['id'], 'cli', note='after wipe')
-        for text in ('in overlapping local part', 'in local-only part'):
-            append(self.store, first, [dict(at='x', by='cli', kind='note', text=text)], 1)
-        transfer = records.append_journal_parts
-
-        def fail_transfer(path, lines, limit):
-            transfer(path, lines[:1], limit)
-            raise OSError('interrupted transfer')
-
-        with patch.object(records, 'append_journal_parts', side_effect=fail_transfer):
-            with self.assertRaisesRegex(OSError, 'interrupted transfer'):
-                self.sync()
+        closed(self.store, 'First after wipe')
         result = self.sync()
         self.assertEqual((result['recovered'], result['restored'], result.get('push_error')), (pushed, [], None))
         self.assertGreaterEqual(result['commits'], 1)
         self.assertEqual(self.remote_ref(), self.head())
         self.git(self.store, 'merge-base', '--is-ancestor', pushed, 'HEAD')
-        self.assertTrue(records.path(self.store.directory, second).exists())
-        texts = [entry['text'] for entry in records.journal(target)]
-        self.assertEqual(texts, ['before wipe', 'in remote part', 'after wipe', 'in overlapping local part',
-                                 'in local-only part'])
+        self.assertTrue(records_journal.path(self.store.directory, second).exists())
         self.assertEqual(self.git(self.store, 'status', '--porcelain', '--', '*.md', '*.jsonl', 'chats.yaml', 'ledger.json'), '')
 
     def test_wiped_records_with_remote_offline_commit_nothing_until_recovered(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         self.sync()
         pushed = self.head()
         shutil.move(str(self.store.directory / 'records'), str(self.base / 'wiped'))
-        records.backfill(self.store)
+        records_documents.write_closes(self.store)
+        records_documents.write_chats(self.store)
         away = self.base / 'away.git'
         self.remote.rename(away)
         with self.assertRaises(records.GitFailed):
@@ -265,7 +253,7 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(self.remote_ref(), self.head())
 
     def test_diverged_remote_gives_no_push_and_one_problem_row(self):
-        job = self.store.task_create('-1:2', 'First')
+        job = closed(self.store, 'First')
         self.sync()
         other = self.base / 'other'
         subprocess.run(['git', 'init', '-q', str(other)], check=True)
@@ -279,39 +267,53 @@ class RemoteTests(unittest.TestCase):
         self.enable()
         state = {}
         with patch.object(records, 'sync_async', direct):
-            for index, now in enumerate((0, 100, 1000)):
-                self.store.task_update(job['id'], 'cli', note='change %d' % index)
-                result = asyncio.run(records.commit_tick(self.store, state, now=now))
+            for index in range(3):
+                job = closed(self.store, 'change %d' % index)
+                result = asyncio.run(records.commit_tick(self.store, state))
                 self.assertEqual(result['push_error'], 'diverged')
         self.assertEqual(self.remote_ref(), moved)
         self.assertEqual(self.problems('push-diverged'), 1)
         self.assertEqual(self.problems('push-failed'), 0)
         self.assertEqual(self.store.get('records_sync_status')['error'], 'push failed: diverged')
 
+    def test_pass_without_a_change_makes_no_commit_and_no_network_call(self):
+        closed(self.store, 'First')
+        self.enable()
+        state = {}
+        with patch.object(records, 'sync_async', direct):
+            asyncio.run(records.commit_tick(self.store, state))
+            head = self.head()
+            away = self.base / 'away.git'
+            self.remote.rename(away)
+            result = asyncio.run(records.commit_tick(self.store, state))
+        self.assertEqual((result['commits'], result['ahead'], result.get('push_error'), state['wait']), (0, 0, None, records.PASS))
+        self.assertEqual(self.head(), head)
+        self.assertEqual(self.problems('push-failed'), 0)
+
     def test_second_store_with_the_same_name_is_not_pushed(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         self.sync()
         pushed = self.remote_ref()
         other = self.make_store('other')
-        other.task_create('-1:2', 'Other history')
-        records.write_chats(other)
+        closed(other, 'Other history')
+        records_documents.write_chats(other)
         records.sync(other.directory)
         self.enable(other)
         with patch.object(records, 'sync_async', direct):
-            result = asyncio.run(records.commit_tick(other, {}, now=0))
+            result = asyncio.run(records.commit_tick(other, {}))
         self.assertEqual(result['push_error'], 'diverged')
         self.assertEqual(self.remote_ref(), pushed)
         self.assertEqual(self.problems('push-diverged', other), 1)
 
     def test_second_store_with_another_name_pushes_its_own_branch(self):
-        job = self.store.task_create('-1:2', 'First')
+        job = closed(self.store, 'First')
         other = self.make_store('other')
-        peer = other.task_create('-1:2', 'Peer')
+        peer = closed(other, 'Peer')
         for _ in range(2):
             self.assertIsNone(self.sync().get('push_error'))
             self.assertIsNone(self.sync(other, 'beta').get('push_error'))
-            self.store.task_update(job['id'], 'cli', note='more')
-            other.task_update(peer['id'], 'cli', note='more')
+            job = closed(self.store, 'more')
+            peer = closed(other, 'more')
         self.assertIsNone(self.sync().get('push_error'))
         self.assertIsNone(self.sync(other, 'beta').get('push_error'))
         self.assertEqual(self.remote_ref('alpha'), self.head())
@@ -320,28 +322,25 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(json.loads(self.remote_git('show', 'install/beta:ledger.json'))['install'], 'beta')
 
     def test_install_change_after_a_push_is_refused(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         self.sync()
         result = self.sync(install='beta')
         self.assertEqual(result['push_error'], 'install_changed')
         self.assertEqual(self.remote_ref('beta'), '')
 
     def test_restore_from_a_clone_of_the_install_branch_passes_check(self):
-        job = self.store.task_create('-1:2', 'First')
-        self.store.task_update(job['id'], 'cli', note='a note')
-        closed = self.store.task_create('-1:2', 'Done', parent=job['id'])
-        self.store.task_update(closed['id'], status='done')
+        job = closed(self.store, 'First')
+        closed(self.store, 'Done', parent=job['id'])
         self.sync()
         clone = self.base / 'clone'
         subprocess.run(['git', 'clone', '-q', '-b', 'install/alpha', str(self.remote), str(clone)], check=True)
         recovered = Store(self.base / 'restored')
         self.addCleanup(recovered.close)
-        self.assertEqual(records.restore(recovered, clone), {'records': 2, 'topics': 1})
-        self.assertEqual(records.check(recovered)['count'], 0, records.check(recovered))
-        self.assertEqual(recovered.task_get(job['id'])['notes'], 'a note')
+        self.assertEqual(records_documents.restore(recovered, clone), {'records': 2, 'jobs': 2, 'skipped': 0, 'topics': 1})
+        self.assertEqual(records_documents.check(recovered)['count'], 0, records_documents.check(recovered))
 
     def test_provider_token_stays_out_of_git_arguments_and_config(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         calls = []
         real = subprocess.run
         def spy(command, **kwargs):
@@ -359,11 +358,11 @@ class RemoteTests(unittest.TestCase):
         self.assertNotIn(TOKEN, json.dumps(result))
 
     def test_push_without_gitleaks_is_refused_and_local_commits_go_on(self):
-        job = self.store.task_create('-1:2', 'First')
+        job = closed(self.store, 'First')
         with self.without_gitleaks():
             result = self.sync()
             self.assertEqual((result['push_error'], result['commits'], result['ahead']), ('gitleaks_missing', 1, 1))
-            self.store.task_update(job['id'], 'cli', note='more')
+            job = closed(self.store, 'more')
             self.assertEqual(self.sync()['ahead'], 2)
         self.assertEqual(self.remote_ref(), '')
         self.assertFalse(self.leaklog.exists())
@@ -371,9 +370,9 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(self.remote_ref(), self.head())
 
     def test_full_history_scan_before_first_push_then_new_commits_only(self):
-        job = self.store.task_create('-1:2', 'First')
+        job = closed(self.store, 'First')
         with self.without_gitleaks():
-            records.write_chats(self.store)
+            records_documents.write_chats(self.store)
             records.sync(self.store.directory)
         self.finding.write_text(json.dumps([{'RuleID': 'github-pat', 'File': self.relative(self.store, job),
                                              'Commit': 'HEAD', 'StartLine': 1}]))
@@ -385,41 +384,41 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(self.remote_ref(), self.head())
         self.assertEqual([('--log-opts=refs/torii/scanned..' in line) for line in self.history_scans()], [False, False])
         pushed = self.head()
-        self.store.task_update(job['id'], 'cli', note='next')
+        job = closed(self.store, 'next')
         self.assertIsNone(self.sync().get('push_error'))
         self.assertIn('--log-opts=refs/torii/scanned..' + self.head(), self.history_scans()[-1])
         self.assertNotEqual(pushed, self.head())
 
     def test_history_secret_blocks_push_and_records_one_problem(self):
-        job = self.store.task_create('-1:2', 'First')
+        job = closed(self.store, 'First')
         self.finding.write_text(json.dumps([{'RuleID': 'github-pat', 'File': self.relative(self.store, job),
                                              'Commit': 'HEAD', 'StartLine': 1}]))
         self.enable()
         with patch.object(records, 'sync_async', direct):
-            result = asyncio.run(records.commit_tick(self.store, {}, now=0))
+            result = asyncio.run(records.commit_tick(self.store, {}))
         self.assertEqual(result['push_error'], 'secret_in_history')
         self.assertEqual(self.problems('push-blocked'), 1)
         self.assertEqual(self.remote_ref(), '')
 
     @unittest.skipUnless(shutil.which('gitleaks'), 'gitleaks required')
     def test_real_gitleaks_finds_a_secret_committed_without_gitleaks(self):
-        job = self.store.task_create('-1:2', 'First')
+        job = closed(self.store, 'First')
         secret = fake_pat()
-        with self.without_gitleaks(), patch.object(records, 'scan_content', return_value=False):
-            records.journal_append(self.store, job, [{'at': 'x', 'by': 'cli', 'kind': 'note', 'text': 'GITHUB=' + secret}])
-            records.write_chats(self.store)
+        with self.without_gitleaks(), patch.object(records_redact, 'scan_content', return_value=False):
+            records_journal.path(self.store.directory, job).open('a').write('> GITHUB=' + secret + '\n')
+            records_documents.write_chats(self.store)
             records.sync(self.store.directory)
         with patch.dict(os.environ, {'PATH': str(self.bare) + ':' + self.path}):
             result = self.sync()
         self.assertEqual((result['push_error'], result['history_blocked']),
-                         ('secret_in_history', self.relative(self.store, job, '.jsonl')))
+                         ('secret_in_history', self.relative(self.store, job)))
         self.assertEqual(self.remote_ref(), '')
 
     def test_known_token_value_blocks_only_that_job(self):
         secret = 'plain-known-value-' + 'q' * 12
-        self.assertEqual(records.redact('Deploy with ' + secret)[1], 0)
-        clean = self.store.task_create('-1:2', 'Clean job')
-        dirty = self.store.task_create('-1:2', 'Deploy with ' + secret)
+        self.assertEqual(records_redact.redact('Deploy with ' + secret)[1], 0)
+        clean = closed(self.store, 'Clean job')
+        dirty = closed(self.store, 'Deploy with ' + secret)
         self.store.vault = Vault([secret])
         with patch.object(records, 'sync_async', direct):
             result = asyncio.run(records.commit_tick(self.store, {}))
@@ -431,9 +430,9 @@ class RemoteTests(unittest.TestCase):
 
     def test_known_value_in_history_blocks_the_first_push(self):
         secret = 'plain-known-value-' + 'q' * 12
-        self.assertEqual(records.redact('Deploy with ' + secret)[1], 0)
-        job = self.store.task_create('-1:2', 'Deploy with ' + secret)
-        records.write_chats(self.store)
+        self.assertEqual(records_redact.redact('Deploy with ' + secret)[1], 0)
+        job = closed(self.store, 'Deploy with ' + secret)
+        records_documents.write_chats(self.store)
         records.sync(self.store.directory)
         self.assertIn(secret, self.git(self.store, 'log', '-p'))
         result = self.sync(known=[secret])
@@ -442,33 +441,33 @@ class RemoteTests(unittest.TestCase):
 
     def test_known_value_in_new_commits_blocks_an_incremental_push(self):
         secret = 'plain-known-value-' + 'w' * 12
-        job = self.store.task_create('-1:2', 'First')
+        job = closed(self.store, 'First')
         self.assertIsNone(self.sync().get('push_error'))
         pushed = self.remote_ref()
-        self.store.task_update(job['id'], 'cli', note='use ' + secret)
-        records.write_chats(self.store)
+        job = closed(self.store, 'use ' + secret)
+        records_documents.write_chats(self.store)
         records.sync(self.store.directory)
         result = records.sync(self.store.directory, str(self.remote), 'alpha', push=True, known=[secret], known_seen=True)
         self.assertEqual((result['push_error'], result['history_blocked']),
-                         ('secret_in_history', self.relative(self.store, job, '.jsonl')))
+                         ('secret_in_history', self.relative(self.store, job)))
         self.assertEqual(self.remote_ref(), pushed)
         self.assertNotIn(secret, self.remote_git('log', '-p', 'refs/heads/install/alpha'))
 
     def test_value_saved_in_the_vault_after_a_push_blocks_later_pushes(self):
         secret = 'plain-known-value-' + 'e' * 12
-        job = self.store.task_create('-1:2', 'First')
+        job = closed(self.store, 'First')
         self.enable()
         state = {}
         with patch.object(records, 'sync_async', direct):
-            asyncio.run(records.commit_tick(self.store, state, now=0))
-            self.store.task_update(job['id'], 'cli', note='use ' + secret)
-            self.assertIsNone(asyncio.run(records.commit_tick(self.store, state, now=100)).get('push_error'))
+            asyncio.run(records.commit_tick(self.store, state))
+            job = closed(self.store, 'use ' + secret)
+            self.assertIsNone(asyncio.run(records.commit_tick(self.store, state)).get('push_error'))
             pushed = self.remote_ref()
             self.store.vault = Vault([secret])
-            self.store.task_create('-1:2', 'Second')
-            result = asyncio.run(records.commit_tick(self.store, state, now=200))
+            closed(self.store, 'Second')
+            result = asyncio.run(records.commit_tick(self.store, state))
         self.assertEqual((result['push_error'], result['history_blocked']),
-                         ('secret_in_history', self.relative(self.store, job, '.jsonl')))
+                         ('secret_in_history', self.relative(self.store, job)))
         self.assertEqual(self.remote_ref(), pushed)
         detail = self.store.db.execute("SELECT detail FROM problems WHERE area='records' AND code='push-blocked'").fetchall()
         self.assertEqual(len(detail), 1)
@@ -477,22 +476,22 @@ class RemoteTests(unittest.TestCase):
         self.assertNotIn(secret, detail[0][0])
 
     def test_vault_that_cannot_load_refuses_the_push(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         self.enable()
         self.store.vault = BrokenVault()
         state = {}
         with patch.object(records, 'sync_async', direct):
-            result = asyncio.run(records.commit_tick(self.store, state, now=0))
+            result = asyncio.run(records.commit_tick(self.store, state))
             self.assertEqual((result['push_error'], result['commits'], result['ahead']), ('vault_unavailable', 1, 1))
             self.assertEqual(self.remote_ref(), '')
             self.assertEqual(self.problems('push-failed'), 1)
             self.store.vault = Vault([])
-            result = asyncio.run(records.commit_tick(self.store, state, now=1000))
+            result = asyncio.run(records.commit_tick(self.store, state))
         self.assertIsNone(result.get('push_error'))
         self.assertEqual(self.remote_ref(), self.head())
 
     def test_gitleaks_commit_count_that_differs_from_git_refuses_the_push(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         with patch.dict(os.environ, {'FAKE_GITLEAKS_COUNT': '0'}):
             self.assertEqual(self.sync()['push_error'], 'scan_incomplete')
         with patch.dict(os.environ, {'FAKE_GITLEAKS_COUNT': 'none'}):
@@ -515,7 +514,7 @@ class RemoteTests(unittest.TestCase):
 
     def add_and_delete_a_file(self):
         """A commit that adds a file, then one that only deletes it. Gitleaks counts no deletion-only commit."""
-        records.write_chats(self.store)
+        records_documents.write_chats(self.store)
         records.sync(self.store.directory)
         extra = self.store.directory / 'records' / 'extra.md'
         extra.write_text('one\ntwo\n')
@@ -527,26 +526,26 @@ class RemoteTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('gitleaks'), 'gitleaks required')
     def test_real_gitleaks_passes_a_span_with_a_deletion_only_commit(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         self.add_and_delete_a_file()
         with self.real_gitleaks():
             self.assertIsNone(self.sync().get('push_error'))
             self.assertEqual(self.remote_ref(), self.head())
-            self.store.task_create('-1:2', 'Second')
+            closed(self.store, 'Second')
             self.add_and_delete_a_file()
             self.assertIsNone(self.sync().get('push_error'))
         self.assertEqual(self.remote_ref(), self.head())
 
     @unittest.skipUnless(shutil.which('gitleaks'), 'gitleaks required')
     def test_real_gitleaks_that_skips_a_content_commit_refuses_the_push(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         self.add_and_delete_a_file()
         with self.real_gitleaks('--invert-grep', '--grep=extra-added'):
             self.assertEqual(self.sync()['push_error'], 'scan_incomplete')
         self.assertEqual(self.remote_ref(), '')
         with self.real_gitleaks():
             self.assertIsNone(self.sync().get('push_error'))
-            self.store.task_create('-1:2', 'Second')
+            closed(self.store, 'Second')
             self.add_and_delete_a_file()
         with self.real_gitleaks('--invert-grep', '--grep=extra-added'):
             self.assertEqual(self.sync()['push_error'], 'scan_incomplete')
@@ -554,7 +553,7 @@ class RemoteTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('gitleaks'), 'gitleaks required')
     def test_real_gitleaks_refuses_a_merge_that_adds_a_secret(self):
-        self.store.task_create('-1:2', 'First')
+        closed(self.store, 'First')
         with self.real_gitleaks():
             self.assertIsNone(self.sync().get('push_error'))
         pushed = self.remote_ref()
@@ -572,73 +571,48 @@ class RemoteTests(unittest.TestCase):
         (records_dir / 'evil.txt').write_text('GITHUB=' + fake_pat() + '\n')
         self.git(self.store, 'add', 'evil.txt')
         self.commit_by_hand('-m', 'merge')
-        self.store.task_create('-1:2', 'Second')
+        closed(self.store, 'Second')
         with self.real_gitleaks():
             self.assertEqual(self.sync()['push_error'], 'scan_incomplete')
         self.assertEqual(self.remote_ref(), pushed)
 
     @unittest.skipUnless(shutil.which('gitleaks'), 'gitleaks required')
     def test_real_gitleaks_scans_the_root_commit_when_config_hides_it(self):
-        job = self.store.task_create('-1:2', 'First')
-        with self.without_gitleaks(), patch.object(records, 'scan_content', return_value=False):
-            records.journal_append(self.store, job, [{'at': 'x', 'by': 'cli', 'kind': 'note', 'text': 'GITHUB=' + fake_pat()}])
-            records.write_chats(self.store)
+        job = closed(self.store, 'First')
+        with self.without_gitleaks(), patch.object(records_redact, 'scan_content', return_value=False):
+            records_journal.path(self.store.directory, job).open('a').write('> GITHUB=' + fake_pat() + '\n')
+            records_documents.write_chats(self.store)
             records.sync(self.store.directory)
-            self.store.task_create('-1:2', 'Second')
-            records.write_chats(self.store)
+            closed(self.store, 'Second')
+            records_documents.write_chats(self.store)
             records.sync(self.store.directory)
         self.assertEqual(self.git(self.store, 'rev-list', '--count', 'HEAD'), '2')
         self.git(self.store, 'config', 'log.showRoot', 'false')
         with self.real_gitleaks():
             result = self.sync()
         self.assertEqual((result['push_error'], result['history_blocked']),
-                         ('secret_in_history', self.relative(self.store, job, '.jsonl')))
+                         ('secret_in_history', self.relative(self.store, job)))
         self.assertEqual(self.remote_ref(), '')
 
     def test_record_title_and_ask_hold_no_known_value(self):
         secret = 'plain-known-value-' + 'r' * 12
         self.store.vault = Vault([secret])
-        job = self.store.task_create('-1:2', 'Deploy with ' + secret)
-        text = records.path(self.store.directory, job).read_text()
+        job = closed(self.store, 'Deploy with ' + secret)
+        text = records_journal.path(self.store.directory, job).read_text()
         self.assertNotIn(secret, text)
         self.assertEqual(text.count('Deploy with [token]'), 2)
 
-    def test_recovery_merge_keeps_a_journal_line_appended_during_the_merge(self):
-        job = self.store.task_create('-1:2', 'First')
-        self.store.task_update(job['id'], 'cli', note='before wipe')
-        self.sync()
-        shutil.move(str(self.store.directory / 'records' / '.git'), str(self.base / 'wiped.git'))
-        self.store.task_update(job['id'], 'cli', note='after wipe')
-        real, appends = records.entry_of, []
-
-        def racing(line):
-            if not appends:
-                entry = {'at': 'x', 'by': 'cli', 'kind': 'note', 'text': 'during merge'}
-                writer = threading.Thread(target=records.journal_append, args=(self.store, job, [entry]))
-                writer.start()
-                writer.join(0.3)
-                appends.append((writer, writer.is_alive()))
-            return real(line)
-        with patch.object(records, 'entry_of', racing):
-            result = self.sync()
-        writer, waited = appends[0]
-        writer.join(10)
-        self.assertTrue(result.get('recovered'))
-        self.assertTrue(waited, 'the append did not wait for the merge')
-        texts = [entry['text'] for entry in records.journal(records.journal_path(self.store.directory, job))]
-        self.assertEqual(texts, ['before wipe', 'after wipe', 'during merge'])
-
     def test_new_install_with_a_taken_name_is_refused_and_keeps_its_own_history(self):
-        self.store.task_create('-1:2', 'Alpha job of install one')
+        closed(self.store, 'Alpha job of install one')
         self.sync()
         before = self.remote_ref()
         other = self.make_store('other')
-        mine = other.task_create('-1:2', 'Unrelated job of install two')
+        mine = closed(other, 'Unrelated job of install two')
         self.enable(other)
         state = {}
         with patch.object(records, 'sync_async', direct):
-            for now in (0, 30, 100, 1000):
-                result = asyncio.run(records.commit_tick(other, state, now=now))
+            for _ in range(4):
+                result = asyncio.run(records.commit_tick(other, state))
                 self.assertNotIn('recovered', result)
             self.assertEqual(result['push_error'], 'install_name_taken')
             self.assertEqual(self.remote_ref(), before)
@@ -648,7 +622,7 @@ class RemoteTests(unittest.TestCase):
             self.assertIn('Unrelated job of install two', self.git(other, 'show', 'HEAD:' + self.relative(other, mine)))
             with other.db:
                 other.put('records_sync_install', 'beta')
-            result = asyncio.run(records.commit_tick(other, state, now=10000))
+            result = asyncio.run(records.commit_tick(other, state))
         self.assertIsNone(result.get('push_error'))
         self.assertEqual(self.remote_ref(), before)
         self.assertEqual(self.remote_ref('beta'), self.head(other))

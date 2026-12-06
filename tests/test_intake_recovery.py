@@ -9,7 +9,9 @@ from unittest.mock import AsyncMock, patch
 
 from coordinator import opencode_recovery, parent_state
 from coordinator.policy import chat_policy
+from coordinator.service import Service
 from coordinator.session import CoordinatorSession, message_uuid
+from coordinator.store import Store
 from tests.test_service import FakeSession, ServiceTestsSupport, TOPIC
 
 
@@ -77,6 +79,202 @@ class IntakeRecoveryTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase)
         with patch.object(native, 'movable', return_value=False):
             self.assertEqual(await native.send(wire, prompt, row_id=row['id']), 'received')
         return native._rows[wire], native._turn_rows
+
+    async def test_short_preparation_outage_holds_attachment_order(self):
+        session = await self.parent()
+        other_topic = '-10042:9'
+        other = await self.parent(other_topic)
+        first = self.store.message_save(TOPIC, 'owner', 'First attachment.', images=['photo'])
+        second = self.store.message_save(TOPIC, 'owner', 'Second message.')
+        self.assertTrue(self.store.message_batch_sending([first['id'], second['id']]))
+        self.store.requeue_messages([first['id'], second['id']])
+        with self.fail_preparation(first, 3):
+            await self.service.feed_once()
+            batch = self.service.feed_tasks[first['id']]
+            later = self.store.message_save(TOPIC, 'owner', 'Later message.')
+            elsewhere = self.store.message_save(other_topic, 'owner', 'Other topic.')
+            await self.service.feed_once()
+            await self.service.feed_tasks[elsewhere['id']]
+            await asyncio.wait({batch}, timeout=0.8)
+            await self.service.feed_once()
+            self.assertEqual(self.saved(first)['delivered'], 'pending')
+            self.assertEqual(session.sent, [])
+            self.assertEqual(self.saved(later)['delivered'], 'pending')
+            self.assert_received_once(other, [elsewhere])
+            self.assertFalse(await self.service.deliver_once())
+
+    async def test_repeated_preparation_failure_survives_restart_and_feed_keeps_running(self):
+        session = await self.parent()
+        other_topic = '-10042:9'
+        other = await self.parent(other_topic)
+        bad = self.store.message_save(TOPIC, 'owner', 'Broken attachment.', telegram_message=501, images=['bad'])
+        later = self.store.message_save(TOPIC, 'owner', 'Later in this chat.')
+        self.assertTrue(self.store.message_batch_sending([bad['id'], later['id']]))
+        self.store.requeue_messages([bad['id'], later['id']])
+        with self.store.db:
+            self.store.db.execute('UPDATE messages SET prepare_failures=2 WHERE id=?', (bad['id'],))
+        attempted = asyncio.Event()
+        attempts = []
+        start = now = time.time()
+        prepare = self.service._prepare_message
+
+        async def broken(row, *args, **kwargs):
+            if row['id'] == bad['id']:
+                attempts.append(now)
+                attempted.set()
+                raise ValueError('private fixture text')
+            return await prepare(row, *args, **kwargs)
+
+        with patch('coordinator.service.time.time', lambda: now), patch.object(
+                self.service, '_prepare_message', side_effect=broken):
+            await self.service.feed_once()
+            await asyncio.wait_for(attempted.wait(), 5)
+            await self.service.shutdown([])
+        self.store.close()
+        self.store = Store(self.root / 'state')
+        self.service = Service(self.store, self.telegram, self.runner, self.root,
+                               session_factory=self.service.session_factory)
+        self.service.sessions.update({TOPIC: session, other_topic: other})
+        self.service.last_turn.update({TOPIC: time.monotonic(), other_topic: time.monotonic()})
+        elsewhere = self.store.message_save(other_topic, 'owner', 'In another chat.')
+        last = self.store.message_save(TOPIC, 'owner', 'Last in this chat.')
+        self.service.task_restart_limit = 1
+        self.service.task_restart_backoff = 0
+        prepare = self.service._prepare_message
+
+        async def wait_for_delivery(feed):
+            while self.store.messages_pending():
+                if feed.done():
+                    await feed
+                await asyncio.sleep(0.01)
+
+        sleep = asyncio.sleep
+
+        async def advance_retry(delay):
+            nonlocal now
+            if delay >= 1:
+                now += delay
+                delay = 0
+            await sleep(delay)
+
+        with patch('coordinator.service.time.time', lambda: now), patch(
+                'coordinator.service.asyncio.sleep', advance_retry), patch.object(
+                self.service, '_prepare_message', side_effect=broken):
+            feed = asyncio.create_task(self.service.supervise('feed', self.service.feed))
+            try:
+                await asyncio.wait_for(wait_for_delivery(feed), 5)
+                self.assertFalse(feed.done())
+            finally:
+                feed.cancel()
+                await asyncio.gather(feed, return_exceptions=True)
+
+        self.assertEqual(attempts, [start, start + 15, start + 30])
+        self.assert_received_once(session, [later, last])
+        received = '\n'.join(text for _, text in session.sent)
+        self.assertLess(received.index(later['text']), received.index(last['text']))
+        self.assert_received_once(other, [elsewhere])
+        self.store.requeue_messages([bad['id']])
+        self.assertEqual(opencode_recovery.unanswered(self.store, session.key, [bad['id']]), [])
+        self.assertEqual((self.saved(bad)['delivered'], self.saved(bad)['receipt']), ('uncertain', 'prepare_failed'))
+        problem, = self.store.db.execute('SELECT code,detail,topic,message FROM problems').fetchall()
+        self.assertEqual((problem['code'], problem['topic'], problem['message']), ('prepare-failed', TOPIC, bad['id']))
+        self.assertIn('ValueError', problem['detail'])
+        self.assertNotIn('private fixture text', problem['detail'])
+        self.assertTrue(await self.service.deliver_once())
+        self.assertFalse(await self.service.deliver_once())
+        notice, = self.telegram.sent
+        self.assertEqual((notice['topic'], notice['reply_to']), (TOPIC, 501))
+        self.assertIn('could not deliver', notice['text'])
+
+    async def test_restart_notice_retry_yields_to_other_topics(self):
+        session = await self.parent()
+        other_topic = '-10042:9'
+        other = await self.parent(other_topic)
+        notice = self.store.message_save(TOPIC, 'restarted', 'Restart notice.')
+        self.service.restart_messages[TOPIC] = notice['id']
+        later = self.store.message_save(TOPIC, 'owner', 'After restart notice.')
+        elsewhere = self.store.message_save(other_topic, 'owner', 'Other topic.')
+        now = time.time()
+        with patch('coordinator.service.time.time', lambda: now), self.fail_preparation(notice, 1):
+            await self.flush()
+            self.assertEqual(session.sent, [])
+            self.assert_received_once(other, [elsewhere])
+            now += 15
+            await self.drain()
+        self.assert_received_once(session, [notice, later])
+        self.assertIn(notice['text'], session.sent[0][1])
+
+    async def test_single_preparation_failure_retries_in_order(self):
+        session = await self.parent()
+        first = self.store.message_save(TOPIC, 'owner', 'First message.')
+        second = self.store.message_save(TOPIC, 'owner', 'Second message.')
+        prepare = self.service._prepare_message
+        attempts = 0
+
+        async def fails_once(row, *args, **kwargs):
+            nonlocal attempts
+            if row['id'] == first['id']:
+                attempts += 1
+                if attempts == 1:
+                    raise OSError('try again')
+            return await prepare(row, *args, **kwargs)
+
+        with patch('coordinator.service.PREPARE_RETRY_INTERVAL', 0), patch.object(
+                self.service, '_prepare_message', side_effect=fails_once):
+            await self.drain()
+        self.assert_received_once(session, [first, second])
+        self.assertLess(session.sent[0][1].index(first['text']), session.sent[0][1].index(second['text']))
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM problems').fetchone()[0], 0)
+        self.assertFalse(await self.service.deliver_once())
+
+    def fail_preparation(self, row, failures):
+        prepare = self.service._prepare_message
+
+        async def fail(item, *args, **kwargs):
+            nonlocal failures
+            if item['id'] == row['id'] and failures:
+                failures -= 1
+                raise OSError('try again')
+            return await prepare(item, *args, **kwargs)
+
+        return patch.object(self.service, '_prepare_message', side_effect=fail)
+
+    async def prepare_then_close(self):
+        session = await self.parent()
+        row = self.store.message_save(TOPIC, 'owner', 'Recovered then closed.')
+        session.receipt = 'closed'
+        with patch('coordinator.service.PREPARE_RETRY_INTERVAL', 0), self.fail_preparation(row, 2):
+            await self.flush()
+        return row, session
+
+    async def test_r3a_success_resets_failure_count(self):
+        row, _ = await self.prepare_then_close()
+        self.assertEqual(self.saved(row)['delivered'], 'pending')
+        self.assertEqual(self.saved(row)['prepare_failures'], 0)
+
+    async def test_r3a_consequence_single_failure_after_success_quarantines(self):
+        row, session = await self.prepare_then_close()
+        session.receipt = 'received'
+        session.sent.clear()
+        with patch('coordinator.service.PREPARE_RETRY_INTERVAL', 0), self.fail_preparation(row, 1):
+            await self.drain()
+        self.assertEqual(self.saved(row)['receipt'], 'written')
+        self.assert_received_once(session, [row])
+        self.assertFalse(await self.service.deliver_once())
+
+    async def test_preparation_failure_notice_for_disabled_topic_goes_home(self):
+        await self.parent()
+        disabled = '-10042:9'
+        await self.parent(disabled)
+        with self.store.db:
+            self.store.db.execute('UPDATE topics SET enabled=0 WHERE id=?', (disabled,))
+        row = self.store.message_save(disabled, 'worker_result', 'Invalid worker result.', telegram_message=502)
+        with patch('coordinator.service.PREPARE_RETRY_INTERVAL', 0):
+            await self.drain()
+        self.assertEqual(self.saved(row)['receipt'], 'prepare_failed')
+        self.assertTrue(await self.service.deliver_once())
+        notice, = self.telegram.sent
+        self.assertEqual((notice['topic'], notice['reply_to']), (TOPIC, None))
 
     async def test_start_session_delivers_secret_requeued_from_uncertain_batch(self):
         session = await self.parent()

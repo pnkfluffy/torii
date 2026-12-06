@@ -236,6 +236,7 @@ assert sys.stdin.read()==''
 initial=read()
 assert initial['message']['content']=='initial task'
 emit({'type':'system','subtype':'init','session_id':sid})
+emit({'type':'result','subtype':'success','session_id':sid,'result':'Interim status.\\nRESULT: partial tests left'})
 goal=read()
 assert goal['message']['content']=='/goal checks pass'
 emit({**goal,'isReplay':True})
@@ -248,6 +249,50 @@ assert sys.stdin.read()==''
         self.assertTrue(result.success, result.error)
         self.assertEqual(result.goal_status,
                          {'status': 'met', 'condition': 'checks pass', 'reason': 'verified', 'iterations': 2})
+
+    async def test_a_turn_that_reports_done_or_blocked_ends_without_the_goal_turn(self):
+        for status in ('done', 'blocked', 'Done'):
+            with self.subTest(status=status):
+                self.fake("""
+read()
+emit({'type':'system','subtype':'init','session_id':sid})
+emit({'type':'result','subtype':'success','session_id':sid,'result':'Report.\\n**RESULT: %s**'})
+assert sys.stdin.read()==''
+""" % status)
+                control = RunControl()
+                result = await settle(self.run_native('claude', control, initial_steer='/goal checks pass'))
+                self.assertTrue(result.success, result.error)
+                self.assertIsNone(result.goal_status)
+                self.assertEqual(await control.steer('late', 'late'), 'closed')
+
+    async def test_a_goal_changed_during_the_first_turn_is_not_overwritten_by_the_spawn_goal(self):
+        for current in ('new goal', None):
+            with self.subTest(current=current):
+                self.fake("""
+read()
+emit({'type':'system','subtype':'init','session_id':sid})
+emit({'type':'result','subtype':'success','session_id':sid,'result':'Still working.'})
+assert sys.stdin.read()==''
+""")
+                result = await settle(self.run_native('claude', RunControl(), initial_steer='/goal checks pass',
+                                                      current_goal=lambda: current))
+                self.assertTrue(result.success, result.error)
+
+    async def test_a_goal_turn_that_cannot_be_sent_ends_the_run(self):
+        for failure in ('unechoed', 'raised'):
+            with self.subTest(failure=failure):
+                self.fake("""
+read()
+emit({'type':'system','subtype':'init','session_id':sid})
+emit({'type':'result','subtype':'success','session_id':sid,'result':'Still working.'})
+assert len(sys.stdin.read().splitlines())<=1
+""")
+                control = RunControl(receipt_timeout=.3 * SCALE)
+                if failure == 'raised':
+                    control.steer = AsyncMock(side_effect=RuntimeError('steer failed'))
+                result = await settle(self.run_native('claude', control, initial_steer='/goal checks pass'))
+                self.assertTrue(result.success, result.error)
+                self.assertIsNone(result.goal_status)
 
     async def test_claude_result_before_echo_requires_following_result(self):
         self.claude("emit(result)\nemit(echo)\nemit(result)\nassert sys.stdin.read()==''\n")
@@ -488,6 +533,21 @@ sys.stdin.read()
         self.assertIsNotNone(result.failure_detail)
         self.assertEqual(json.loads(result.failure_detail), error)
         self.assertFalse(result.quota_limited)
+        self.assertEqual(result.failure_code, 'overloaded')
+
+    async def test_codex_error_info_maps_to_shared_worker_codes(self):
+        cases = (('usageLimitExceeded', 'quota_limited'), ('serverOverloaded', 'overloaded'),
+                 ('internalServerError', 'overloaded'), ('responseStreamDisconnected', 'overloaded'),
+                 ('contextWindowExceeded', 'context_overflow'), ('unauthorized', 'auth_failed'),
+                 ('modelNotFound', 'model_unavailable'), ('cyberPolicy', 'provider_error'),
+                 ('other', 'provider_error'), (None, 'provider_error'))
+        for info, code in cases:
+            with self.subTest(info=info):
+                self.codex("emit(ack)\nterminal['params']['turn'].update(status='failed', error=" +
+                           repr({'message': 'failed', 'codexErrorInfo': info}) + ")\nemit(terminal)\nsys.stdin.read()\n")
+                _, receipt, result = await self.exercise('codex')
+                self.assertFalse(result.success)
+                self.assertEqual((result.failure_code, result.quota_limited), (code, code == 'quota_limited'))
 
     async def test_codex_tool_and_retry_errors_do_not_fail_a_completed_turn(self):
         self.codex("""
@@ -930,6 +990,20 @@ class NativeControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.protocol.terminal, 'Worker must finish after queued commands terminate.')
         self.assertTrue(closed.is_set())
         self.assertEqual(await self.protocol.control.steer('late', 'late'), 'closed')
+
+    async def test_replayed_goal_turn_ends_the_run_after_a_reattach(self):
+        closed = asyncio.Event()
+        self.process.stdin.close = closed.set
+        self.protocol.goal_after_turn = lambda: True
+        self.protocol.handle({'type': 'system', 'subtype': 'init', 'session_id': 'worker-session'})
+        self.protocol.handle({'type': 'result', 'subtype': 'success', 'result': 'RESULT: partial checks left'}, replay=True)
+        self.assertFalse(self.protocol.terminal)
+        self.protocol.handle({'type': 'user', 'isReplay': True, 'parent_tool_use_id': None, 'uuid': 'goal',
+                              'session_id': 'worker-session', 'message': {'content': '/goal checks pass'}}, replay=True)
+        self.protocol.handle({'type': 'result', 'subtype': 'success', 'result': 'Checks pass.'}, replay=True)
+        self.assertTrue(self.protocol.terminal)
+        self.assertTrue(closed.is_set())
+        self.assertFalse(await self.protocol.goal_due())
 
     async def test_control_request_goes_to_the_handler_and_is_consumed(self):
         calls = []

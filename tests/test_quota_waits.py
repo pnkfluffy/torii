@@ -1,12 +1,14 @@
 import asyncio
+import io
 import json
 import os
 from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+from coordinator import opencode_subscription, parent_replies
 from coordinator.account_status import refresh_accounts
 from coordinator.providers import ProviderRunner, RunResult
 from coordinator.service import Service
@@ -116,6 +118,43 @@ class QuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.callbacks(), [])
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM outbox WHERE topic=?', (TOPIC,)).fetchone()[0], 1)
+
+    async def test_an_overloaded_worker_retries_once_after_a_delay_across_a_restart(self):
+        from coordinator.workers import OVERLOAD_CONTINUATION
+        self.accounts(['primary'])
+        sid = '20000000-0000-4000-8000-000000000093'
+        transcript = self.root / 'primary' / 'projects' / 'test' / (sid + '.jsonl')
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text('{}\n')
+        calls = []
+
+        class Runner:
+            async def run(self, provider, prompt, cwd, session, **options):
+                calls.append(prompt)
+                return RunResult(session, failure_code='overloaded', error='API Error: 529 Overloaded',
+                                 transcript_path=str(transcript))
+
+        service = Service(self.store, None, Runner(), self.root)
+        worker = self.worker()
+        waiting = await service.workers.run(worker, self.store.topic(TOPIC))
+        self.assertEqual(waiting['status'], 'waiting_for_quota')
+        self.assertGreater(json.loads(waiting['result'])['retry_after'], time.time() + 20)
+        restarted = Service(self.store, None, Runner(), self.root)
+        await restarted.workers_once()
+        await asyncio.gather(*restarted.worker_tasks.values())
+        self.assertEqual((restarted.workers.get(worker['id'])['status'], len(calls)), ('waiting_for_quota', 1))
+        with self.store.db:
+            saved = json.loads(restarted.workers.get(worker['id'])['result'])
+            self.store.db.execute('UPDATE workers SET result=? WHERE id=?',
+                                  (json.dumps(dict(saved, retry_after=time.time() - 1)), worker['id']))
+        await restarted.workers_once()
+        await asyncio.gather(*restarted.worker_tasks.values())
+        final = restarted.workers.get(worker['id'])
+        self.assertEqual((final['status'], json.loads(final['result'])['failure_code'], len(calls)),
+                         ('done', 'overloaded', 2))
+        self.assertTrue(calls[1].startswith(OVERLOAD_CONTINUATION))
+        self.assertEqual(self.callbacks(), [])
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM outbox WHERE topic=?', (TOPIC,)).fetchone()[0], 0)
 
     async def test_a_worker_that_parks_after_its_job_closed_does_not_relaunch(self):
         self.accounts(['primary'])
@@ -293,19 +332,26 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         session = await self.chat.start()
         self.service.sessions['chat'] = session
         row = self.chat.row()
+        notices = self.auth_notices()
         try:
             await self.chat.send(session, row)
         finally:
             release.touch()
         await settle(session.wait_closed())
         receipt = self.chat.persisted(row)
-        self.assertEqual((receipt['delivered'], receipt['receipt']), ('received', 'written'))
+        settled = scenario.get('http_error') in (401, 403)
+        self.assertEqual((receipt['delivered'], receipt['receipt']), ('received', 'received' if settled else 'written'))
+        self.assertEqual(self.auth_notices() - notices, int(settled))
         self.assertTrue(session.closed)
         self.assertIsNotNone(session.process.returncode)
         self.assertIsNone(self.store.get(self.chat.session_key + '_host'))
         self.assertEqual(session.error, {'code': -32603, 'message': 'Internal error: synthetic rejection',
                                        'data': {'service': 'session', 'errorName': 'APIError'}})
         return session
+
+    def auth_notices(self):
+        return self.store.db.execute('SELECT count(*) FROM outbox WHERE text=?',
+                                     (parent_replies.notice('opencode', 'auth_failed'),)).fetchone()[0]
 
     async def paused(self, session, until):
         key = self.chat.session_key + '_selection'
@@ -325,6 +371,9 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
     async def wake(self, session, when):
         self.chat.scenario()
         with patch('coordinator.service.time.time', return_value=when + 1):
+            if opencode_subscription.credit_held(opencode_subscription.account_block(self.store, 'one')):
+                with patch.object(opencode_subscription, 'probe_credit', return_value=True):
+                    await opencode_subscription.probe_credit_due(self.store)
             resumed = await self.service.start_session('chat')
         self.assertIsNotNone(resumed)
         self.chat.parents.append(resumed)
@@ -336,7 +385,6 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         await resumed.stop()
 
     async def test_opencode_subscription_chat_pauses_until_reset_on_same_account(self):
-        from coordinator import opencode_subscription
         for clock in self.clock_patches:
             clock.start()
         now = int(time.time())
@@ -367,7 +415,6 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         await self.wake(session, reset)
 
     async def test_opencode_subscription_reset_keeps_store_clock_real(self):
-        from coordinator import opencode_subscription
         real_time = time.time
         entered, release = asyncio.Event(), asyncio.Event()
         refresh_accounts = opencode_subscription.refresh_accounts
@@ -428,10 +475,11 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_opencode_host_429_402_401_403_pause_and_recheck(self):
         from email.utils import formatdate
+        now = time.time()
         for status, reason in ((429, 'rate_limited'), (402, 'out_of_credit'), (401, 'auth'), (403, 'auth')):
             for header in ('seconds', 'date', 'absent', 'invalid'):
-                with self.subTest(status=status, header=header):
-                    now = time.time()
+                with self.subTest(status=status, header=header), \
+                        patch('coordinator.service.time.time', return_value=now):
                     completed = int((now - 75) * 1000)
                     absolute = int(now) + 600
                     headers = {'seconds': {'Retry-After': '600.5'}, 'date': {'retry-after': formatdate(absolute, usegmt=True)},
@@ -441,10 +489,15 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
                     block = self.store.get('opencode_account_blocks')['one']
                     expected = (completed / 1000 + 600.5 if header == 'seconds' else absolute
                                 if header == 'date' else block['observed_at'] + 300)
-                    self.assertEqual(block, {'reason': reason, 'until': expected, 'observed_at': block['observed_at'],
-                                             'reset_known': header in ('seconds', 'date')})
+                    expected_block = {'reason': reason, 'until': expected, 'observed_at': block['observed_at'],
+                                      'reset_known': header in ('seconds', 'date')}
+                    if status == 402 and not expected_block['reset_known']:
+                        self.assertEqual({name: block[name] for name in expected_block}, expected_block)
+                    else:
+                        self.assertEqual(block, expected_block)
                     await self.paused(session, expected)
                     await self.wake(session, expected)
+                    now = expected + 61
 
     def pause_notices(self):
         return [row['text'] for row in self.store.db.execute(
@@ -472,6 +525,10 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         failed, block = await self.credit_pause()
         self.chat.scenario()
         with patch('coordinator.service.time.time', return_value=block['until'] + 1):
+            self.assertFalse(self.service.parent_available('chat'))
+            self.assertEqual(len(self.chat.calls('session/prompt')), 1)
+            with patch.object(opencode_subscription, 'probe_credit', return_value=True):
+                await opencode_subscription.probe_credit_due(self.store)
             resumed = await self.feed_credit_retry()
         self.assertIsNot(resumed, failed)
         self.assertFalse(resumed.closed)
@@ -481,48 +538,98 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.get('coordinator:chat_selection_notice'))
         print('periodic credit retry: provider prompts=2, same native session, account block cleared')
 
-    async def test_due_chat_retry_is_not_postponed_by_a_shared_account_block(self):
+    async def test_another_credit_refusal_does_not_postpone_a_due_probe(self):
         from coordinator import opencode_runtime
         failed, block = await self.credit_pause()
         self.chat.scenario()
         with patch('coordinator.service.time.time', return_value=block['until'] + 1):
             opencode_runtime.record_parent_block(self.store, 'one', 'out_of_credit')
+            with patch.object(opencode_subscription, 'probe_credit', return_value=True) as probe:
+                await opencode_subscription.probe_credit_due(self.store)
+            probe.assert_called_once()
             resumed = await self.feed_credit_retry()
-            self.assertIsNot(resumed, failed, 'the due chat only re-read a renewed account block')
             self.assertEqual(len(self.chat.calls('session/prompt')), 2)
             self.assertNotIn('one', self.store.get('opencode_account_blocks', {}))
         self.assertEqual(resumed.session_id, failed.session_id)
-        print('due chat retry: renewed shared block did not postpone the provider call')
 
     async def test_new_owner_message_retries_credit_pause_immediately(self):
         failed, block = await self.credit_pause()
         self.chat.scenario()
         self.store.put('opencode_account_blocks', {'one': block, 'two': dict(block)})
         owner = self.chat.row('Credit is available. Continue.')
-        resumed = await self.feed_credit_retry()
+        with patch.object(opencode_subscription, 'probe_credit', return_value=True) as probe:
+            resumed = await self.feed_credit_retry()
+        self.assertEqual([call.args[1]['model'] for call in probe.call_args_list], ['example-model'])
         self.assertIsNot(resumed, failed, 'a new owner message did not retry the paused parent')
         self.assertLess(time.time(), block['until'])
         self.assertEqual(resumed.session_id, failed.session_id)
         self.assertEqual(self.chat.persisted(owner)['delivered'], 'received')
+        prompts = self.chat.calls('session/prompt')
+        self.assertEqual(len(prompts), 2)
+        retry_prompt = prompts[-1]['message']['params']['prompt'][0]['text']
+        self.assertLess(retry_prompt.index(owner['text']), retry_prompt.index('kind=callback'))
         self.assertNotIn('one', self.store.get('opencode_account_blocks', {}))
         self.assertEqual(self.store.get('opencode_account_blocks')['two'], block)
         print('owner credit retry: new message delivered before deadline on the same native session')
 
-    async def test_failed_owner_credit_retry_repauses_once_without_repeated_notice(self):
+    async def test_owner_message_starts_immediate_probe_during_six_hour_credit_hold(self):
         failed, block = await self.credit_pause()
+        deadline = block['observed_at'] + 300 + 900 + 3600 + 21600
+        self.store.put('opencode_account_blocks', {
+            'one': dict(block, until=deadline, probe_attempt=3)})
+        self.store.put(self.chat.session_key + '_selection_retry_at', deadline)
+        self.chat.scenario()
+        owner = self.chat.row('I added credit. Continue.')
+        response = io.BytesIO(b'{"choices":[{"message":{"role":"assistant","content":"OK"}}]}')
+        opener = Mock(open=Mock(return_value=response))
+        with patch('coordinator.service.time.time', return_value=deadline - 60), \
+                patch.object(opencode_subscription, 'build_opener', return_value=opener):
+            resumed = await self.feed_credit_retry()
+        self.assertEqual(opener.open.call_count, 1, 'Owner message did not start an immediate credit probe')
+        self.assertEqual(resumed.session_id, failed.session_id)
+        self.assertEqual(self.chat.persisted(owner)['delivered'], 'received')
+        prompts = [call['message']['params']['prompt'][0]['text'] for call in self.chat.calls('session/prompt')]
+        self.assertEqual(sum('I added credit. Continue.' in prompt for prompt in prompts), 1)
+
+    async def test_owner_credit_probe_retries_after_the_one_minute_limit(self):
+        failed, _ = await self.credit_pause()
         original = self.pause_notices()
-        owner = self.chat.row('Please try again now.')
-        await self.service.feed_once()
-        retried = self.service.sessions['chat']
-        self.assertIsNot(retried, failed, 'owner message never caused a provider retry')
-        await settle(retried.wait_closed())
-        for _ in range(3):
-            await self.service.feed_once()
-        self.assertEqual(len(self.chat.calls('session/prompt')), 2)
+        now = time.time()
+        with patch.object(opencode_subscription, 'probe_credit', return_value=False) as probe:
+            for elapsed in (0, 1, 59):
+                owner = self.chat.row('Please try again at offset %s.' % elapsed)
+                with patch('coordinator.service.time.time', return_value=now + elapsed):
+                    self.assertIs(await self.feed_credit_retry(), failed)
+                probe.assert_called_once()
+                self.assertEqual(self.chat.persisted(owner)['delivered'], 'pending')
+            with patch('coordinator.service.time.time', return_value=now + 60):
+                self.assertIs(await self.feed_credit_retry(), failed)
+            self.assertEqual(probe.call_count, 2)
+        self.assertEqual(len(self.chat.calls('session/prompt')), 1)
         self.assertEqual(self.pause_notices(), original)
         self.assertEqual(self.pause_problems(), 1)
-        self.assertEqual(self.store.get('opencode_account_blocks')['one']['reason'], 'out_of_credit')
-        self.assertEqual(self.chat.persisted(owner)['delivered'], 'pending')
+
+    async def test_failed_owner_credit_probes_keep_the_automatic_schedule(self):
+        failed, block = await self.credit_pause()
+        due = block['until']
+        with patch.object(opencode_subscription, 'probe_credit', return_value=False) as probe:
+            for count, offset in enumerate((240, 179, 118), start=1):
+                self.chat.row('Please check credit again.')
+                with patch('coordinator.service.time.time', return_value=due - offset):
+                    self.assertIs(await self.feed_credit_retry(), failed)
+                self.assertEqual(probe.call_count, count)
+            with patch('coordinator.service.time.time', return_value=due - 1):
+                await opencode_subscription.probe_credit_due(self.store)
+            self.assertEqual(probe.call_count, 3)
+            with patch('coordinator.service.time.time', return_value=due):
+                await opencode_subscription.probe_credit_due(self.store)
+            self.assertEqual(probe.call_count, 4, 'The automatic probe must keep its original deadline')
+            with patch('coordinator.service.time.time', return_value=due + 899):
+                await opencode_subscription.probe_credit_due(self.store)
+            self.assertEqual(probe.call_count, 4)
+            with patch('coordinator.service.time.time', return_value=due + 900):
+                await opencode_subscription.probe_credit_due(self.store)
+            self.assertEqual(probe.call_count, 5, 'The first automatic failure must advance one step')
 
     async def test_worker_and_event_messages_do_not_retry_credit_pause(self):
         failed, block = await self.credit_pause()
@@ -534,47 +641,63 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get('opencode_account_blocks')['one'], block)
         self.assertEqual(len(self.pause_notices()), 1)
 
-    async def test_periodic_failed_credit_retry_calls_provider_once_per_interval(self):
+    async def test_failed_credit_probe_backs_off_without_sending_turns(self):
         failed, block = await self.credit_pause()
-        for _ in range(2):
-            with patch('coordinator.service.time.time', return_value=block['until'] + 1):
-                await self.service.feed_once()
-                retried = self.service.sessions['chat']
-                self.assertIsNot(retried, failed)
-                await settle(retried.wait_closed())
-                await self.service.feed_once()
-                block = dict(self.store.get('opencode_account_blocks')['one'])
-                self.assertEqual(block['until'] - block['observed_at'], 300)
-                before = len(self.chat.calls('session/prompt'))
-                for _ in range(3):
-                    await self.service.feed_once()
-                self.assertEqual(len(self.chat.calls('session/prompt')), before)
-                failed = retried
-        self.assertEqual(len(self.chat.calls('session/prompt')), 3)
+        self.assertEqual(block['until'] - block['observed_at'], 300)
+        due = block['until']
+        with patch.object(opencode_subscription, 'probe_credit', return_value=False) as probe:
+            for count, delay in enumerate((900, 3600, 21600, 21600), 1):
+                with patch('coordinator.service.time.time', return_value=due - 1):
+                    await opencode_subscription.probe_credit_due(self.store)
+                self.assertEqual(probe.call_count, count - 1)
+                with patch('coordinator.service.time.time', return_value=due):
+                    await opencode_subscription.probe_credit_due(self.store)
+                    await opencode_subscription.probe_credit_due(self.store)
+                    self.assertIs(await self.feed_credit_retry(), failed)
+                self.assertEqual(probe.call_count, count)
+                due += delay
+                self.assertEqual(opencode_subscription.account_block(self.store, 'one')['until'], due)
+        self.assertEqual(len(self.chat.calls('session/prompt')), 1)
         self.assertEqual(len(self.pause_notices()), 1)
-        self.chat.scenario()
-        with patch('coordinator.service.time.time', return_value=block['until'] + 1):
-            resumed = await self.feed_credit_retry()
-        self.assertEqual(resumed.session_id, failed.session_id)
-        self.assertEqual(len(self.chat.calls('session/prompt')), 4)
-        self.assertNotIn('one', self.store.get('opencode_account_blocks', {}))
 
     async def test_owner_credit_retry_survives_service_restart(self):
         failed, block = await self.credit_pause()
         self.service = Service(self.store, None, self.chat.runner, self.chat.cwd)
         self.chat.scenario()
         owner = self.chat.row('Continue after credit was added.')
-        resumed = await self.feed_credit_retry()
+        with patch.object(opencode_subscription, 'probe_credit', return_value=True) as probe:
+            resumed = await self.feed_credit_retry()
+        probe.assert_called_once()
         self.assertEqual(resumed.session_id, failed.session_id)
         self.assertEqual(self.chat.persisted(owner)['delivered'], 'received')
         self.assertLess(time.time(), block['until'])
+
+    async def test_owner_credit_probe_stays_due_if_service_stops_before_starting_it(self):
+        failed, block = await self.credit_pause()
+        self.chat.scenario()
+        owner = self.chat.row('Continue after credit was added.')
+        with patch.object(self.service, 'parent_recheck', new_callable=AsyncMock, return_value=False) as interrupted:
+            self.assertIsNone(await self.service.start_session('chat'))
+        interrupted.assert_awaited_once()
+        self.assertEqual(self.chat.persisted(owner)['delivered'], 'pending')
+
+        self.service = Service(self.store, None, self.chat.runner, self.chat.cwd)
+        with patch.object(opencode_subscription, 'probe_credit', return_value=True) as probe:
+            await opencode_subscription.probe_credit_due(self.store)
+            resumed = await self.feed_credit_retry()
+        probe.assert_called_once()
+        self.assertLess(time.time(), block['until'])
+        self.assertEqual(resumed.session_id, failed.session_id)
+        self.assertEqual(self.chat.persisted(owner)['delivered'], 'received')
 
     async def test_owner_credit_retry_with_batched_intake(self):
         failed, block = await self.credit_pause()
         self.chat.scenario()
         owner = self.chat.row('Continue with the saved requests.')
-        for _ in range(3):
-            resumed = await self.feed_credit_retry()
+        with patch.object(opencode_subscription, 'probe_credit', return_value=True) as probe:
+            for _ in range(3):
+                resumed = await self.feed_credit_retry()
+        probe.assert_called_once()
         self.assertEqual(resumed.session_id, failed.session_id)
         self.assertEqual(self.chat.persisted(owner)['delivered'], 'received')
         self.assertLess(time.time(), block['until'])
@@ -585,7 +708,9 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.store.put('coordinator:chat_pause_owner', None)
         self.chat.scenario()
         owner = self.chat.row('Credit added after the earlier service stopped.')
-        resumed = await self.feed_credit_retry()
+        with patch.object(opencode_subscription, 'probe_credit', return_value=True) as probe:
+            resumed = await self.feed_credit_retry()
+        probe.assert_called_once()
         self.assertIsNot(resumed, failed)
         self.assertEqual(self.chat.persisted(owner)['delivered'], 'received')
         self.assertLess(time.time(), block['until'])
@@ -609,25 +734,25 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notices(), {'home': 1})
         prompts = len(self.chat.calls('session/prompt'))
         for _ in range(2):
-            due = max(self.store.get('coordinator:%s_selection_retry_at' % topic) for topic in ('chat', 'chat2'))
-            with patch('coordinator.service.time.time', return_value=due + 1):
+            due = opencode_subscription.account_block(self.store, 'one')['until']
+            with patch('coordinator.service.time.time', return_value=due + 1), \
+                    patch.object(opencode_subscription, 'probe_credit', return_value=False) as probe:
+                await opencode_subscription.probe_credit_due(self.store)
                 for _ in range(3):
                     await self.service.feed_once()
-                    for session in list(self.service.sessions.values()):
-                        await settle(session.wait_closed())
-            self.assertGreater(len(self.chat.calls('session/prompt')), prompts)
-            prompts = len(self.chat.calls('session/prompt'))
+            probe.assert_called_once()
+            self.assertEqual(len(self.chat.calls('session/prompt')), prompts)
             self.assertEqual(notices(), {'home': 1})
             self.assertEqual(self.pause_problems(), 2)
 
     async def test_owner_retries_on_different_opencode_accounts_recheck_each_account(self):
-        from coordinator import opencode_accounts, parent
+        from coordinator import parent
         with self.store.db:
             self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
                                   ('chat2', 1, 3, 'chat2', str(self.chat.cwd)))
             self.store.put('coordinator:chat2_selection',
                            {'provider': 'opencode', 'model': None, 'effort': None, 'revision': 1})
-        failed, block = await self.credit_pause()
+        _, block = await self.credit_pause()
         with self.store.db:
             self.store.put('opencode_active_account', 'two')
             self.store.put('opencode_account_blocks', {'one': block, 'two': dict(block)})
@@ -636,26 +761,24 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get('coordinator:chat2_selection_notice')['key'][:2], ['opencode', 'two'])
         self.store.put('opencode_active_account', 'one')
         release = asyncio.Event()
-        rechecked = []
         retry_paused = parent.retry_paused
 
         async def slow_retry(store, pause_key):
             await retry_paused(store, pause_key)
-            rechecked.append(opencode_accounts.active(store))
             await release.wait()
 
         try:
             with patch('coordinator.parent.retry_paused', slow_retry), \
-                    patch('coordinator.service.PARENT_RECHECK_WAIT', 0.01):
+                    patch('coordinator.service.PARENT_RECHECK_WAIT', 0.01), \
+                    patch.object(opencode_subscription, 'probe_credit', return_value=False) as probe:
                 self.chat.row('Credit was added to the first account.')
                 self.assertIsNone(await self.service.start_session('chat'))
+                await until(lambda: probe.call_count == 1)
                 self.store.put('opencode_active_account', 'two')
                 self.store.message_save('chat2', 'owner', 'Credit was added to the second account.')
                 self.assertIsNone(await self.service.start_session('chat2'))
-                self.assertEqual(rechecked, ['one', 'two'])
-                blocks = self.store.get('opencode_account_blocks')
-                self.assertLessEqual(blocks['one']['until'], time.time())
-                self.assertLessEqual(blocks['two']['until'], time.time())
+                await until(lambda: probe.call_count == 2)
+                self.assertEqual([call.args[1]['model'] for call in probe.call_args_list], ['example-model', 'other'])
         finally:
             release.set()
             await settle(asyncio.gather(*self.service.parent_rechecks.values()))
@@ -668,6 +791,8 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
             block = self.store.get('opencode_account_blocks')['one']
             self.assertFalse(block['reset_known'])
             with patch('coordinator.service.time.time', return_value=block['until'] + 1):
+                with patch.object(opencode_subscription, 'probe_credit', return_value=True):
+                    await opencode_subscription.probe_credit_due(self.store)
                 resumed = await self.service.start_session('chat')
                 self.assertIsNotNone(resumed)
                 self.chat.parents.append(resumed)
@@ -702,20 +827,24 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.pause_problems(), 1)
 
     async def test_relaunch_preserves_notice_before_another_402(self):
-        failed = await self.failed_turn(http_error=402)
-        self.assertIsNone(await self.service.start_session('chat'))
-        original = self.store.get('coordinator:chat_selection_notice')
-        until_reset = self.store.get('opencode_account_blocks')['one']['until']
-        with patch('coordinator.service.time.time', return_value=until_reset + 1):
+        failed, block = await self.credit_pause()
+        original = self.pause_notices()
+        with patch('coordinator.service.time.time', return_value=block['until'] + 1):
+            with patch.object(opencode_subscription, 'probe_credit', return_value=True) as probe:
+                await opencode_subscription.probe_credit_due(self.store)
+            probe.assert_called_once()
+            self.service = Service(self.store, None, self.chat.runner, self.chat.cwd)
             resumed = await self.service.start_session('chat')
             self.assertIsNotNone(resumed)
             self.chat.parents.append(resumed)
             self.assertEqual(resumed.session_id, failed.session_id)
-            self.assertEqual(self.store.get('coordinator:chat_selection_notice'), original)
             await self.chat.send(resumed, self.chat.row('still out of credit'))
-            await resumed.wait_closed()
+            await settle(resumed.wait_closed())
             self.assertIsNone(await self.service.start_session('chat'))
-        self.assertEqual(len(self.pause_notices()), 1)
+        self.assertEqual(len(self.chat.calls('session/prompt')), 2)
+        self.assertEqual(self.store.get('opencode_account_blocks')['one']['reason'], 'out_of_credit')
+        self.assertLessEqual(len(original), 1)
+        self.assertEqual(self.pause_notices(), original)
         self.assertEqual(self.pause_problems(), 1)
 
     async def test_unknown_reset_rechecks_keep_the_existing_notice_after_a_relaunch(self):
@@ -731,6 +860,8 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
                                response_body='synthetic rejection', error_release=str(release))
             with patch('coordinator.service.time.time', return_value=previous + 1):
                 opencode_runtime.record_parent_block(self.store, 'one', 'out_of_credit')
+                with patch.object(opencode_subscription, 'probe_credit', return_value=True):
+                    await opencode_subscription.probe_credit_due(self.store)
                 resumed = await self.service.start_session('chat')
                 self.assertIsNotNone(resumed)
                 self.chat.parents.append(resumed)
@@ -754,7 +885,8 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
             self.store.put('opencode_active_account', alias)
             self.store.put('coordinator:chat_selection_retry_at', None)
             with patch('coordinator.service.time.time', return_value=now):
-                opencode_runtime.record_parent_block(self.store, alias, reason)
+                opencode_runtime.record_parent_block(self.store, alias, reason,
+                                                     now + 300 if reason == 'out_of_credit' else None)
                 self.assertIsNone(await self.service.start_session('chat'))
                 self.assertIsNone(await self.service.start_session('chat'))
             self.assertEqual(len(self.pause_notices()), index + 1)
@@ -771,6 +903,8 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.chat.scenario()
         until_reset = self.store.get('opencode_account_blocks')['one']['until']
         with patch('coordinator.service.time.time', return_value=until_reset + 1):
+            with patch.object(opencode_subscription, 'probe_credit', return_value=True):
+                await opencode_subscription.probe_credit_due(self.store)
             resumed = await self.service.start_session('chat')
             self.chat.parents.append(resumed)
             self.assertEqual(resumed.session_id, failed.session_id)

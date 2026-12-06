@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 import runpy
 
 
@@ -21,7 +21,7 @@ def case(body, name='test_example'):
 
 
 class CiTestsTests(unittest.TestCase):
-    def run_tool(self, sources, *options):
+    def run_tool(self, sources, *options, grant=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -30,9 +30,13 @@ class CiTestsTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source)
         out = self.out = root / 'out'
+        env = dict(os.environ)
+        env.pop('HEAVY_CPUS', None)
+        if grant is not None:
+            env['HEAVY_CPUS'] = grant
         completed = subprocess.run([sys.executable, str(TOOL), '--root', str(root), '--out', str(out),
                                     '--parts', '2', *options],
-                                   capture_output=True, text=True, timeout=60)
+                                   capture_output=True, text=True, timeout=60, env=env)
         self.assertTrue((out / 'result.json').is_file(),
                         'no result.json (exit %d)\n%s%s' % (completed.returncode, completed.stdout, completed.stderr))
         record = json.loads((out / 'result.json').read_text())
@@ -41,8 +45,10 @@ class CiTestsTests(unittest.TestCase):
     def test_passing_modules_give_passed_rows_and_legacy_files(self):
         completed, record, rows = self.run_tool({'test_alpha.py': case(PASS), 'test_beta.py': case(PASS)})
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertEqual(rows, {name: {'spec': name, 'result': 'passed', 'tests': []}
+        self.assertEqual(rows, {name: {'spec': name, 'result': 'passed', 'tests': [], 'seconds': ANY}
                                 for name in ('test_alpha.py', 'test_beta.py')})
+        for row in rows.values():
+            self.assertGreater(row['seconds'], 0)
         self.assertEqual(record['infrastructure'], [])
         self.assertEqual(record['coverage_exit_code'], 0)
         self.assertEqual(record['test_count'], 2)
@@ -54,8 +60,12 @@ class CiTestsTests(unittest.TestCase):
                 '  marker.touch()\n  self.assertFalse(first, "first run fails")')
         completed, record, rows = self.run_tool({'test_flaky.py': case(body), 'test_fine.py': case(PASS)})
         self.assertEqual(completed.returncode, 1, completed.stdout)
+        test_id = 'test_flaky.Fixture.test_example'
+        receipts = [json.loads(path.read_text()) for path in (self.out / 'ids').glob('part-*.json')]
+        first_seconds = sum(part['seconds'].get(test_id, 0) for part in receipts)
+        self.assertGreater(first_seconds, 0)
         self.assertEqual(rows['test_flaky.py'], {'spec': 'test_flaky.py', 'result': 'flaky',
-                                                 'tests': ['test_flaky.Fixture.test_example']})
+                                                 'tests': [test_id], 'seconds': first_seconds})
         self.assertEqual(rows['test_fine.py']['result'], 'passed')
         self.assertEqual(record['infrastructure'], [])
 
@@ -63,7 +73,7 @@ class CiTestsTests(unittest.TestCase):
         completed, record, rows = self.run_tool({'test_red.py': case('self.fail("red")')})
         self.assertEqual(completed.returncode, 1)
         self.assertEqual(rows['test_red.py'], {'spec': 'test_red.py', 'result': 'failed',
-                                               'tests': ['test_red.Fixture.test_example']})
+                                               'tests': ['test_red.Fixture.test_example'], 'seconds': ANY})
         self.assertTrue((self.out / 'rerun/parts.json').is_file())
 
     def test_class_setup_and_import_errors_name_their_module(self):
@@ -84,7 +94,7 @@ class CiTestsTests(unittest.TestCase):
                 completed, record, rows = self.run_tool(sources, *options)
                 self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
                 self.assertEqual(rows['sample/test_import.py'],
-                                 {'spec': 'sample/test_import.py', 'result': result, 'tests': tests})
+                                 {'spec': 'sample/test_import.py', 'result': result, 'tests': tests, 'seconds': ANY})
                 self.assertEqual(rows['sample/test_fine.py']['result'], 'passed')
                 self.assertEqual(record['coverage_exit_code'], 0, completed.stdout)
                 self.assertEqual(record['test_count'], 2, completed.stdout)
@@ -108,7 +118,8 @@ class CiTestsTests(unittest.TestCase):
                                                 'test_zulu.py': 'import unittest\nraise unittest.SkipTest("fixture")\n'},
                                                 '--shard', '1/2')
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertEqual(rows, {'test_alpha.py': {'spec': 'test_alpha.py', 'result': 'passed', 'tests': []}})
+        self.assertEqual(rows, {'test_alpha.py': {'spec': 'test_alpha.py', 'result': 'passed', 'tests': [],
+                                                 'seconds': ANY}})
         self.assertEqual(record['discovered_modules'], ['test_alpha', 'test_zulu'])
         self.assertEqual(record['infrastructure'], [])
 
@@ -123,7 +134,8 @@ class CiTestsTests(unittest.TestCase):
         completed, record, rows = self.run_tool({'test_gone.py': case('os._exit(0)'), 'test_fine.py': case(PASS)},
                                                 '--files', 'test_gone.py', 'test_fine.py')
         self.assertEqual(completed.returncode, 1)
-        self.assertEqual(rows['test_gone.py'], {'spec': 'test_gone.py', 'result': 'infra', 'tests': []})
+        self.assertEqual(rows['test_gone.py'], {'spec': 'test_gone.py', 'result': 'infra', 'tests': [],
+                                                'seconds': 0})
         self.assertEqual(rows['test_fine.py']['result'], 'passed')
         self.assertIn('exact-ID coverage check failed', record['infrastructure'])
         self.assertTrue(any(reason.endswith('exited without a result') for reason in record['infrastructure']))
@@ -188,6 +200,15 @@ class CiTestsTests(unittest.TestCase):
     def test_shard_plan_without_timings_weighs_modules_equally(self):
         parts = CI_TESTS['shard_modules'](['tests.test_' + name for name in 'abcd'], 2, {})
         self.assertEqual([len(part) for part in parts], [2, 2])
+
+    def test_shard_caps_requested_parts_at_the_heavy_grant(self):
+        sources = {'test_%s.py' % name: case(PASS) for name in 'abcd'}
+        for grant, expected in ((None, 4), ('3', 3)):
+            with self.subTest(grant=grant):
+                completed, record, _ = self.run_tool(sources, '--shard', '1/1', '--parts', '4', grant=grant)
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                self.assertEqual(len(record['parts']), expected)
+                self.assertEqual(record['test_count'], 4)
 
     def test_parts_default_to_the_environment(self):
         with patch.dict(os.environ, TORII_TEST_PARTS='3'):

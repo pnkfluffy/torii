@@ -19,7 +19,7 @@ from coordinator.providers import ProviderRunner, RunResult
 from coordinator.signin import KEY, SignIns, _started
 from coordinator.store import Store
 from coordinator.workers import WorkerPool
-from tests.support import read_jsonl, until
+from tests.support import finish_background_tasks, read_jsonl, until
 from tests.test_store import update
 
 
@@ -186,6 +186,7 @@ class CodexFixture(unittest.IsolatedAsyncioTestCase):
             self.store.put('bot_username', 'torii_test_bot')
 
     async def asyncTearDown(self):
+        await finish_background_tasks()
         self.store.close()
         self.temp.cleanup()
 
@@ -1401,7 +1402,7 @@ class CodexStatusTests(CodexFixture):
                                    'credits': {'hasCredits': True, 'unlimited': False, 'balance': '12.5'}}})
         status = await collect_codex_status({'config_dir': str(self.default)}, binary=str(self.binary))
         self.assertEqual(status['identity'], {'email': 'Owner@Example.com', 'type': 'ChatGPT Pro', 'logged_in': True})
-        self.assertEqual(status['usage'], {'seven_day': {'utilization': 58, 'resets_at': reset}})
+        self.assertEqual(status['usage'], {'seven_day': {'utilization': 58, 'window_minutes': 10080, 'resets_at': reset}})
         self.assertEqual(status['credits'], {'has_credits': True, 'unlimited': False, 'balance': '12.5'})
         self.assertEqual(status['resets_available'], 2)
         self.assertIs(status['usage_allowed'], True)
@@ -1733,14 +1734,14 @@ class CodexAccountViewTests(CodexFixture):
             control_ui.view(self.store, TOPIC, 'accounts:0')
         row = self.store.db.execute('SELECT * FROM outbox ORDER BY id DESC LIMIT 1').fetchone()
         labels = [button['text'] for line in json.loads(row['reply_markup'])['inline_keyboard'] for button in line]
-        self.assertRegex(row['text'], r'\*\*ChatGPT\*\* · auto-switch off \(left: week\)\n🟢 owner@example\.com: 60%, week resets in \d+[dh] \d+[hm] · active · 2 resets banked')
+        self.assertRegex(row['text'], r'\*\*ChatGPT\*\* · auto-switch off \(usage left\)\n🟢 owner@example\.com: 60%, week resets in \d+[dh] \d+[hm] · active · 2 resets banked')
         self.assertNotIn('Turn on ChatGPT auto-switch', labels)
         self.assertIn('🟢 codex-second@example.com: 3%', row['text'])
         self.assertEqual(labels[:2], ['Remove owner (ChatGPT)', 'Remove codex-second (ChatGPT)'])
         self.assertIn('Add ChatGPT', labels)
         self.assertIn('Add Claude', labels)
         text, _ = self.view('/accounts')
-        self.assertRegex(text, r'auto-switch off \(left: week\)\n🟢 owner@example\.com: 60%, week resets in \d+[dh] \d+[hm] · active')
+        self.assertRegex(text, r'auto-switch off \(usage left\)\n🟢 owner@example\.com: 60%, week resets in \d+[dh] \d+[hm] · active')
         self.assertIn('🟢 codex-second@example.com: 3%', text)
         card = control_api.call(self.store, 'account.show', {'alias': 'codex'}).text
         self.assertIn('Type: ChatGPT Pro', card)
@@ -1788,7 +1789,7 @@ class CodexAccountViewTests(CodexFixture):
         with self.store.db:
             self.assertTrue(control_api.call(self.store, 'accounts.codex_auto', {'enabled': False}).ok)
         reply, _ = self.view('/accounts')
-        self.assertRegex(reply, r'auto-switch off \(left: week\)\n🟢 codex-second@example\.com: 80%, week resets in \d+[dh] \d+[hm] · active')
+        self.assertRegex(reply, r'auto-switch off \(usage left\)\n🟢 codex-second@example\.com: 80%, week resets in \d+[dh] \d+[hm] · active')
         with self.store.db:
             settings = control_api.call(self.store, 'settings.get', {})
         self.assertEqual((settings.data['codex_auto_switch'], settings.data['codex_active_account']),
@@ -1881,47 +1882,35 @@ class CodexClaudeFallbackTests(CodexFixture):
         self.assertEqual((provider, model, fresh, prompt), ('claude', 'claude-opus-5-5', True, 'build this'))
         self.assertEqual(finished['session'], session)
         self.assertIn('claude-opus-5-5', self.selected)
-        self.assertEqual(self.switch_notices(), ['ChatGPT is out. New ChatGPT work now runs on Claude Opus 5.5.'])
+        self.assertEqual(self.switch_notices(), [])
         self.assertEqual(self.problems(), 0)
 
-    async def test_fallback_toggle_notifies_once_for_outage_recovery_and_later_outage(self):
-        from coordinator import records
+    async def test_repeated_fallback_and_recovery_keep_job_notes_and_send_no_notice(self):
+        from coordinator import records_journal
         self.automatic()
         self.register({'codex': (self.default, 99, 24)})
-        home = self.separate_home_topic()
-        notice = 'ChatGPT is out. New ChatGPT work now runs on Claude Opus 5.5.'
+        self.separate_home_topic()
         for _ in range(3):
             finished, result = await self.run_fake()
             self.assertTrue(result['success'])
             self.assertEqual(finished['provider'], 'claude')
             job = self.store.task_get(finished['task'])
-            entries = records.journal(records.journal_path(self.store.directory, job))
+            entries = records_journal.journal(self.store, job['id'])
             self.assertNotIn('ChatGPT is out; worker %d runs on Claude Opus 5.5.' % finished['id'],
                              [entry['text'] for entry in entries])
             self.assertIn('ChatGPT is out; worker %d runs on Claude Opus 5.5.' % finished['id'], job['notes'])
-        self.assertEqual(self.switch_notices(), [notice])
+        self.assertEqual(self.switch_notices(), [])
         pool = WorkerPool(self.store, self.runner, AccountBroker(self.store))
-        for _ in range(3):
-            self.assertFalse(pool.check_recovery())
-        self.assertEqual(self.switch_notices(), [notice])
+        pool.check_recovery()
         self.register({'codex': (self.default, 50, 24)})
-        now = time.time()
-        self.store.put('codex_account_blocks', {'codex': {'reason': 'quota', 'until': now + 60}})
-        self.assertFalse(pool.check_recovery())
-        back = 'ChatGPT is back. New ChatGPT work runs on ChatGPT again.'
-        with patch('coordinator.codex_accounts.time.time', return_value=now + 61):
-            self.assertTrue(pool.check_recovery())
-            self.assertFalse(pool.check_recovery())
-        self.assertEqual(self.switch_notices(), [notice, back])
-        self.assertFalse(self.store.get('fallback_since'))
+        self.assertTrue(pool.codex_accounts.capacity('gpt-6.2-sol'))
+        pool.check_recovery()
+        self.assertEqual(self.switch_notices(), [])
         self.register({'codex': (self.default, 99, 24)})
         finished, result = await self.run_fake()
         self.assertTrue(result['success'])
         self.assertEqual(finished['provider'], 'claude')
-        self.assertEqual(self.switch_notices(), [notice, back, notice])
-        topics = [row[0] for row in self.store.db.execute(
-            "SELECT topic FROM outbox WHERE text LIKE 'ChatGPT is out.%' OR text LIKE 'ChatGPT is back.%'")]
-        self.assertEqual(topics, [home, home, home])
+        self.assertEqual(self.switch_notices(), [])
 
     async def test_worker_loop_checks_codex_recovery_each_minute(self):
         from types import SimpleNamespace
@@ -1956,7 +1945,7 @@ class CodexClaudeFallbackTests(CodexFixture):
                          [('codex', 'gpt-6.2-sol', True), ('claude', 'claude-opus-5-5', True)])
         self.assertNotEqual(self.runs[1][3], 'thread-1')
         self.assertEqual(self.runs[1][4], moves.HANDOFF + 'build this')
-        self.assertEqual(self.switch_notices(), ['ChatGPT is out. New ChatGPT work now runs on Claude Opus 5.5.'])
+        self.assertEqual(self.switch_notices(), [])
 
     async def test_a_started_codex_worker_waits_on_its_thread_when_opus_is_also_unavailable(self):
         self.automatic()

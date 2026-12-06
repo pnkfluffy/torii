@@ -216,7 +216,8 @@ class CodexCreditTests(CodexFixture):
         self.assertEqual(self.store.db.execute('SELECT topic FROM outbox WHERE text=?', (NOTICE,)).fetchone()[0], home)
         pool = WorkerPool(self.store, None, AccountBroker(self.store), codex_accounts=self.broker)
         for _ in range(3):
-            self.assertFalse(pool.check_recovery())
+            pool.check_recovery()
+            self.assertIsNotNone(self.store.get('codex_credits_since'))
         self.assertEqual(self.credit_notices(), [NOTICE])
         self.register({'codex': (self.default, 10, 24)})
         pool.check_recovery()
@@ -234,18 +235,14 @@ class CodexCreditTests(CodexFixture):
         self.broker.notify_credit_use('codex')
         self.assertEqual(self.credit_notices(), [NOTICE])
 
-    async def test_credits_keep_work_on_chatgpt_and_allow_chatgpt_recovery(self):
+    async def test_credits_keep_work_on_chatgpt_until_the_balance_is_zero(self):
         pool = WorkerPool(self.store, None, AccountBroker(self.store), codex_accounts=self.broker)
         with patch.object(pool.accounts, 'select', return_value='claude'):
             self.assertFalse(pool.can_move(self.worker()))
             self.fund('codex', '0')
             self.assertTrue(pool.can_move(self.worker()))
-        self.store.put('fallback_since', {'codex': time.time()})
-        self.assertFalse(pool.check_recovery())
-        self.fund('codex', '22849')
-        self.assertTrue(pool.check_recovery())
-        self.assertFalse(pool.check_recovery())
-        self.assertEqual(self.store.get('fallback_since'), {})
+            self.fund('codex', '22849')
+            self.assertFalse(pool.can_move(self.worker()))
 
     async def test_chat_pick_keeps_chatgpt_with_credits_and_moves_only_at_zero(self):
         key = 'coordinator'

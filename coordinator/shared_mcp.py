@@ -122,14 +122,16 @@ def write_config(store, scrub=None, *, topic=None):
     if not entries:
         return None
     content = json.dumps({'mcpServers': entries}, sort_keys=True, separators=(',', ':'))
-    path = store.directory / ('shared-mcp-' + hashlib.sha256(content.encode()).hexdigest() + '.json')
-    lock = store.directory / 'shared-mcp.lock'
+    folder = store.directory / 'shared-mcp'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    path = folder / ('shared-mcp-' + hashlib.sha256(content.encode()).hexdigest() + '.json')
+    lock = folder / 'shared-mcp.lock'
     with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), 'r+') as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
         if not path.exists():
             temporary = None
             try:
-                with tempfile.NamedTemporaryFile('w', dir=store.directory, prefix='shared-mcp-',
+                with tempfile.NamedTemporaryFile('w', dir=folder, prefix='shared-mcp-',
                                                  suffix='.tmp', delete=False) as stream:
                     temporary = Path(stream.name)
                     os.chmod(temporary, 0o600)
@@ -141,7 +143,8 @@ def write_config(store, scrub=None, *, topic=None):
         os.chmod(path, 0o600)
         os.utime(path, None)
         cutoff = time.time() - 3600
-        for stale in (*store.directory.glob('shared-mcp-*.json'), store.directory / 'shared-mcp.json'):
+        for stale in (*folder.glob('shared-mcp-*.json'), *store.directory.glob('shared-mcp-*.json'),
+                      store.directory / 'shared-mcp.json'):
             if stale != path and stale.exists() and stale.stat().st_mtime < cutoff:
                 stale.unlink()
     return path

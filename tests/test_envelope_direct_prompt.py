@@ -203,7 +203,7 @@ class EveryAskPromptsTests(DeliveredIntakeFixture):
             envelope = self.envelope(name)
             self.assertEqual((envelope['state'], envelope['chat']), ('armed', OWNER))
             card = self.card(name)
-            self.assertIn('The prompt is in your private chat with me. Reply to it there', card['text'])
+            self.assertIn('Reply to this message with the value. Torii deletes your reply at once.', card['text'])
             self.assertNotIn('behind', card['text'])
             self.assertEqual(card['markup']['inline_keyboard'], [
                 [{'text': 'Fill privately', 'url': 'https://t.me/' + BOT}],
@@ -277,16 +277,22 @@ class FillTargetTests(DeliveredIntakeFixture):
         self.assert_value_absent()
         self.assert_value_absent(VALUE + '-gh')
 
-    def test_plain_message_fills_the_oldest_and_names_it(self):
+    def test_plain_message_while_several_wait_stores_nothing_and_names_them(self):
         self.two()
+        self.assertEqual(self.send(VALUE), 'envelope_reject')
+        self.assertEqual(self.events()[-1], ('reject', 'several_waiting', 'intake'))
+        self.assertEqual(self.replies()[-1], 'Several credential asks are waiting: GITHUB_TOKEN, NPM_TOKEN. I deleted '
+                         'your message and stored nothing. Reply to the prompt you mean.')
+        self.assertEqual(self.deletes(), [101])
+        self.assertEqual(self.vault.calls, [])
+        self.assert_value_absent()
+        self.assertEqual(self.reply_to('NPM_TOKEN', VALUE + '-npm'), 'envelope_fill')
         self.assertEqual(self.send(VALUE), 'envelope_fill')
-        self.assertEqual(self.replies()[-1], self.stored('GITHUB_TOKEN') + ' Still waiting: NPM_TOKEN.')
-        self.assertEqual(self.send(VALUE + '-npm'), 'envelope_fill')
-        self.assertEqual(self.replies()[-1], self.stored('NPM_TOKEN', VALUE + '-npm'))
+        self.assertEqual(self.replies()[-1], self.stored('GITHUB_TOKEN'))
         self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE, 'NPM_TOKEN': VALUE + '-npm'})
 
     def test_reply_to_the_owners_own_message_counts_as_plain(self):
-        self.two()
+        self.ask()
         self.assertEqual(self.send(VALUE, reply_to_message={'message_id': 1, 'from': {'id': OWNER}}), 'envelope_fill')
         self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
 
@@ -380,10 +386,10 @@ class FillTargetTests(DeliveredIntakeFixture):
         for value in ('two\nlines-of-value', '/not-a-value-at-all', 'x' * 4097):
             self.assertEqual(self.reply_to('NPM_TOKEN', value), 'envelope_reject')
         self.vault.fail_next = 'io'
-        self.assertEqual(self.send(VALUE), 'envelope_reject')
+        self.assertEqual(self.reply_to('GITHUB_TOKEN', VALUE), 'envelope_reject')
         self.assertEqual((self.envelope()['state'], self.envelope('NPM_TOKEN')['state']), ('armed', 'armed'))
         self.assertEqual(self.deletes(), [101, 102, 103, 104])
-        self.assertEqual(self.send(VALUE), 'envelope_fill')
+        self.assertEqual(self.reply_to('GITHUB_TOKEN', VALUE), 'envelope_fill')
         self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
         self.assert_value_absent()
 
@@ -403,7 +409,8 @@ class FillTargetTests(DeliveredIntakeFixture):
 
     def test_duplicate_update_fills_once(self):
         self.two()
-        update = private(1, VALUE, date=self.telegram.date + 1)
+        update = private(1, VALUE, date=self.telegram.date + 1,
+                         reply_to_message={'message_id': self.envelope()['prompt_message']})
         self.assertEqual(self.store.accept(update), 'envelope_fill')
         self.assertEqual(self.store.accept(update), 'duplicate')
         self.assertEqual(self.envelope('NPM_TOKEN')['state'], 'armed')
@@ -506,7 +513,7 @@ class MisfileTests(DeliveredIntakeFixture):
         self.assertEqual(self.vault.values, {'NPM_TOKEN': VALUE})
 
     def test_value_sent_before_the_older_ask_was_filled_is_refused(self):
-        self.assertEqual(self.send(VALUE, date=self.sent), 'envelope_fill')
+        self.assertEqual(self.reply_to('GITHUB_TOKEN', VALUE), 'envelope_fill')
         self.assertEqual(self.send(VALUE + '-corrected', date=self.sent), 'envelope_reject')
         self.assertEqual(self.events()[-1], ('reject', 'sent_while_open', 'intake'))
         self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
@@ -529,7 +536,7 @@ class LifetimeTests(DeliveredIntakeFixture):
         self.ask()
         envelope = self.envelope()
         self.assertEqual(envelope['expires'], envelope['armed_at'] + envelopes.LIFETIME)
-        self.assertIn('within 24 hours', self.card()['text'])
+        self.assertIn('The ask closes in 24 hours.', self.card()['text'])
         self.assertIn('within 24 hours', self.replies()[-1])
         with self.store.db:
             self.assertEqual(envelopes.sweep(self.store, envelope['expires'] - 1), 0)
@@ -548,16 +555,24 @@ class LifetimeTests(DeliveredIntakeFixture):
 
 
 class CardTests(DeliveredIntakeFixture):
-    def test_reply_in_the_topic_is_deleted_and_points_to_the_private_prompt(self):
+    def test_reply_in_the_topic_fills_the_ask_and_its_private_prompt_closes(self):
         self.ask()
         self.store.delivered(self.envelope()['card_outbox'], 903)
-        self.assertEqual(self.store.accept(topic_reply(1, 903)), 'envelope_intercept')
-        self.assertEqual(self.vault.values, {})
-        self.assertIn(('delete', GROUP, 201, None, 'pending'), self.effects())
-        notice = self.store.db.execute("SELECT text FROM outbox WHERE kind='report' ORDER BY id DESC").fetchone()[0]
-        self.assertEqual(notice, 'I removed your reply. Reply to its prompt in your private chat with me, '
-                         'or tap Fill privately.')
-        self.assertEqual(self.count('messages'), 0)
+        self.assertEqual(self.store.accept(topic_reply(50, 903)), 'envelope_fill')
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        self.assertIn(('delete', GROUP, 250, None, 'pending'), self.effects())
+        self.assertEqual(self.send(VALUE + '-late'), 'envelope_reject')
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        self.assert_value_absent()
+
+    def test_group_card_reply_with_two_asks_waiting_fills_its_ask(self):
+        self.ask()
+        self.ask('NPM_TOKEN')
+        self.run_effects()
+        self.store.delivered(self.envelope('NPM_TOKEN')['card_outbox'], 903)
+        self.assertEqual(self.store.accept(topic_reply(50, 903)), 'envelope_fill')
+        self.assertEqual(self.vault.values, {'NPM_TOKEN': VALUE})
+        self.assertEqual(self.envelope()['state'], 'armed')
         self.assert_value_absent()
 
 

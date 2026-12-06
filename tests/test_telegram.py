@@ -116,11 +116,13 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp:
             image = Path(temp) / 'sample.png'
             image.write_bytes(b'\x00\xffimage-bytes')
-            body, content_type = multipart_body(
+            with multipart_body(
                 {'chat_id': -42, 'message_thread_id': 7, 'caption': 'A caption',
                  'reply_markup': {'inline_keyboard': []},
                  'reply_parameters': {'message_id': 9, 'allow_sending_without_reply': True}},
-                image, 'sendPhoto')
+                image, 'sendPhoto') as (chunks, content_type, size):
+                body = b''.join(chunks)
+            self.assertEqual(size, len(body))
             self.assertIn(b'\x00\xffimage-bytes', body)
             self.assertIn(b'A caption', body)
             self.assertIn(b'name="message_thread_id"\r\n\r\n7', body)
@@ -426,6 +428,13 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(call.call_args.args[1]['parse_mode'], 'HTML')
 
     async def test_motion_uploads_and_document_override(self):
+        bodies = []
+
+        def capture(method, body, content_type, timeout, *, content_length):
+            bodies.append(b''.join(body))
+            self.assertEqual(len(bodies[-1]), content_length)
+            return {'message_id': 12}
+
         with tempfile.TemporaryDirectory() as temp:
             token = Path(temp) / 'token'
             token.write_text('test-token')
@@ -435,18 +444,18 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 image = Path(temp) / ('clip' + suffix)
                 image.write_bytes(b'media')
                 row = {'chat': -42, 'thread': 7, 'text': 'Attached', 'image': str(image)}
-                with patch.object(api, '_request', return_value={'message_id': 12}) as request:
+                with patch.object(api, '_request', side_effect=capture) as request:
+                    bodies.clear()
                     await api.send(row)
                     await api.send(row)
-                    for invocation in request.call_args_list:
+                    for invocation, body in zip(request.call_args_list, bodies):
                         self.assertEqual(invocation.args[0], method)
-                        body = invocation.args[1]
                         self.assertIn(('name="%s"; filename=' % field).encode(), body)
                         self.assertEqual(b'name="supports_streaming"\r\n\r\ntrue' in body, method == 'sendVideo')
                     row['as_document'] = True
                     await api.send(row)
                     self.assertEqual(request.call_args.args[0], 'sendDocument')
-                    self.assertIn(b'name="document"; filename=', request.call_args.args[1])
+                    self.assertIn(b'name="document"; filename=', bodies[-1])
 
     async def test_media_rejection_falls_back_to_document_and_records_problem(self):
         with tempfile.TemporaryDirectory() as temp:

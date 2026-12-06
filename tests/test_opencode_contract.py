@@ -426,11 +426,11 @@ class OpenCodeContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_error_statuses_and_blank_key(self):
         for mode, code, message in (
-                ('401', 'auth', 'Invalid API key provided'),
+                ('401', 'auth_failed', 'Invalid API key provided'),
                 ('402', 'out_of_credit', 'Insufficient balance, please top up'),
                 ('429', 'rate_limited', 'Request capacity exhausted'),
                 ('400', 'provider_error', 'Request 401 could not be processed'),
-                ('key_blank', 'auth', 'Invalid API key provided')):
+                ('key_blank', 'auth_failed', 'Invalid API key provided')):
             with self.subTest(mode=mode), stub_servers(mode=mode) as (url, proxy, requests, egress):
                 root = self.root / mode
                 root.mkdir()
@@ -465,7 +465,7 @@ class OpenCodeContractTests(unittest.IsolatedAsyncioTestCase):
                 root.mkdir()
                 result, cwd = await capture_run(root, self.binary, url, proxy, mode)
                 self.assertFalse(result.success)
-                self.assertEqual(result.failure_code, 'auth')
+                self.assertEqual(result.failure_code, 'auth_failed')
                 self.assertIn('local', result.error)
                 self.assertIn('key file is missing or unreadable', result.error)
                 self.assertNotIn(str(root / 'dummy-account/key'), result.error)

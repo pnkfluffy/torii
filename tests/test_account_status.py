@@ -367,7 +367,7 @@ else:
                 result = await asyncio.wait_for(
                     collect_status({'config_dir': directory}, binary=str(binary), timeout=.3), 4)
                 self.assertEqual(result['error'], 'timeout')
-                pid = int((Path(directory) / 'pid').read_text())
+                pid = int(await until_text(Path(directory) / 'pid'))
                 os.kill(pid, 0)
                 await asyncio.wait_for(asyncio.gather(*list(account_status._detached)), 4)
             with self.assertRaises(ProcessLookupError):

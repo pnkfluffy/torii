@@ -102,9 +102,11 @@ def read_jsonl(path):
     return [json.loads(line) for line in lines if line.endswith('\n') and line.strip()]
 
 
+CODEX_GUARD_FIXTURE = ['-c', 'features.hooks=true', '-c', 'hooks.PreToolUse=[]', '-c', 'hooks.state={}']
+
+
 def fake_codex_hook_trust(test):
-    trust = patch('coordinator.worker_hooks.codex_trust_override', new_callable=AsyncMock,
-                  return_value='hooks.state."fixture".trusted_hash="sha256:fixture"')
+    trust = patch('coordinator.worker_hooks.codex_guard_flags', new_callable=AsyncMock, return_value=CODEX_GUARD_FIXTURE)
     trust.start()
     test.addCleanup(trust.stop)
     inherited = patch('coordinator.shared_mcp.codex_inherited', new_callable=AsyncMock, return_value={})
@@ -358,6 +360,13 @@ def install_test_host_cleanup():
     subprocess.Popen.__init__ = initialize_process
 
 
+async def stop_worker_storage(store):
+    storage = getattr(store, '_worker_storage', None)
+    if storage is not None:
+        storage.close()
+        await asyncio.gather(*storage.tasks.values(), return_exceptions=True)
+
+
 async def finish_background_tasks():
     """Cancel and await the service tasks and executor threads a test left running, so no scan writes after its folder is removed."""
     for _ in range(20):
@@ -479,3 +488,20 @@ def expected_codex_skills_pointer(home, codex_home):
     return (origin_codex_skills_pointer()
             .replace("If CODEX_HOME is unset, use ~/.codex for the paths below. ", "")
             .replace("$CODEX_HOME", str(codex_home)).replace("~/", str(home) + "/"))
+
+
+def restart_backup_bytes(path):
+    data = path.read_bytes()
+    if path.suffix != '.zst':
+        return data
+    try:
+        from compression import zstd
+    except ImportError:
+        return subprocess.run(['zstd', '-dcq'], input=data, stdout=subprocess.PIPE, check=True).stdout
+    return zstd.decompress(data)
+
+
+def restored_backup(path, directory):
+    target = Path(directory) / (path.name + '.restored.sqlite')
+    target.write_bytes(restart_backup_bytes(path))
+    return target

@@ -177,7 +177,7 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(self.retry_row(table, target)['reaction_sent'])
                 self.assertIsNone(self.retry_row(table, target)['reaction_first_failed'])
 
-    async def test_problem_records_only_mark_first_failure_and_give_up_per_row(self):
+    async def test_problem_records_mark_expiration_per_row(self):
         clock = SimpleNamespace(now=1000000)
         with patch('coordinator.reactions.time.time', side_effect=lambda: clock.now):
             for index, table in enumerate(('messages', 'outbox')):
@@ -191,14 +191,14 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
                     await deliver_reaction(self.store, self.telegram)
                 set_desired(self.store, message, '👌')
                 await deliver_reaction(self.store, self.telegram)
-                self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM problems').fetchone()[0], index * 2 + 1)
+                self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM problems').fetchone()[0], index)
                 clock.now = start + 86400
                 await deliver_reaction(self.store, self.telegram)
                 self.assertEqual(self.retry_row(table, target)['reaction_state'], 'disabled')
                 self.assertFalse(await deliver_reaction(self.store, self.telegram))
                 rows = self.store.db.execute('SELECT code,detail,message FROM problems ORDER BY id').fetchall()
-                self.assertEqual(len(rows), index * 2 + 2)
-                self.assertEqual([row['code'] for row in rows[-2:]], ['reaction-timeout', 'reaction-expired'])
+                self.assertEqual(len(rows), index + 1)
+                self.assertEqual(rows[-1]['code'], 'reaction-expired')
                 self.assertIn('disabled=True', rows[-1]['detail'])
 
     async def test_outbox_edit_keeps_retry_deadline_when_reaction_moves_to_replacement_row(self):
@@ -309,7 +309,7 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
                 set_desired(self.store, message, '👌' if code == 400 else None)
                 self.assertEqual(self.row(message)['reaction_state'], 'disabled')
         codes = [row[0] for row in self.store.db.execute('SELECT code FROM problems ORDER BY id')]
-        self.assertEqual(codes, ['reaction-failed', 'reaction-failed', 'reaction-failed'])
+        self.assertEqual(codes, ['reaction-failed', 'reaction-failed'])
 
     async def test_fifth_failure_keeps_delivery_pending(self):
         message = self.message()
@@ -344,8 +344,7 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(created.ok, created.text)
         self.assertIsNone(created.data['origin'])
         for status in ('done', 'dropped', 'open'):
-            self.assertTrue(self.call('tasks.update', {'task': created.data['id'], 'status': status, **({'summary': 'Closed in test.'} if status in ('done', 'dropped') else {}), 'note': 'No longer needed',
-                                                       **({'summary': 'Not needed.'} if status != 'open' else {})}).ok)
+            self.assertTrue(self.call('tasks.update', {'task': created.data['id'], 'status': status, **({'delivered': 'Closed in test.', 'decisions': [], 'open': []} if status in ('done', 'dropped') else {}), 'note': 'No longer needed'}).ok)
 
     def test_status_map_done_dropped_reopened_and_waiting(self):
         message = self.message()

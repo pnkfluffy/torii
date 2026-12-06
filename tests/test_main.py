@@ -70,11 +70,12 @@ class McpImportTests(unittest.TestCase):
 class RestartTests(unittest.TestCase):
     def test_watchdog_starts_a_daemon_and_exits_after_30_seconds(self):
         from coordinator.__main__ import restart_watchdog
+        from coordinator.service import RESTART_DEADLINE_SECONDS
         events = []
         with patch('coordinator.__main__.threading.Thread') as thread, \
                 patch('coordinator.__main__.time.sleep', side_effect=lambda value: events.append(('sleep', value))), \
                 patch('coordinator.__main__.os._exit', side_effect=lambda code: events.append(('exit', code))):
-            restart_watchdog()
+            restart_watchdog(RESTART_DEADLINE_SECONDS)
             self.assertEqual(thread.call_args.kwargs['name'], 'restart-watchdog')
             self.assertTrue(thread.call_args.kwargs['daemon'])
             thread.return_value.start.assert_called_once_with()
@@ -145,7 +146,7 @@ class CommandLineTests(unittest.TestCase):
                 owner.db.execute('BEGIN IMMEDIATE')
                 args = SimpleNamespace(command='ctl', state_dir=state, token_file=None)
                 with patch('coordinator.__main__.STARTUP_CODE', 'matching-code'), \
-                        patch.object(Store, '_migrate_task_uids', side_effect=AssertionError('unexpected migration')):
+                        patch('coordinator.records_keep.install_keep', side_effect=AssertionError('unexpected migration')):
                     opened = open_store(args)
                 try:
                     self.assertFalse(opened.db.in_transaction)
@@ -156,7 +157,7 @@ class CommandLineTests(unittest.TestCase):
                 owner.db.rollback()
                 owner.close()
 
-    def test_cli_migrates_when_service_code_differs(self):
+    def test_only_the_service_migrates_a_database_a_service_ran_on(self):
         from coordinator.__main__ import open_store
         from coordinator.store import Store
         with tempfile.TemporaryDirectory() as directory:
@@ -164,12 +165,39 @@ class CommandLineTests(unittest.TestCase):
             owner = Store(state)
             with owner.db:
                 owner.put('service_run', {'state': 'running', 'code': 'older-code'})
+                owner.put('plugin_chats', ['kept'])
             owner.close()
-            args = SimpleNamespace(command='ctl', state_dir=state, token_file=None)
-            with patch('coordinator.__main__.STARTUP_CODE', 'new-code'), \
-                    patch.object(Store, '_migrate_task_uids', side_effect=RuntimeError('migration reached')):
+            with patch('coordinator.__main__.STARTUP_CODE', 'newer-code'), \
+                    patch('coordinator.records_keep.install_keep', side_effect=RuntimeError('migration reached')):
+                for command in ('ctl', 'mcp', 'status', 'records', 'pair'):
+                    open_store(SimpleNamespace(command=command, state_dir=state, token_file=None)).close()
                 with self.assertRaisesRegex(RuntimeError, 'migration reached'):
-                    open_store(args)
+                    open_store(SimpleNamespace(command='serve', state_dir=state, token_file=None))
+            reader = Store(state, read_only=True)
+            try:
+                self.assertEqual(reader.get('plugin_chats'), ['kept'])
+            finally:
+                reader.close()
+
+    def test_worker_cli_ignores_a_coordinator_package_in_the_current_directory(self):
+        from coordinator import policy
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory) / 'worktree'
+            (tree / 'coordinator').mkdir(parents=True)
+            marker = Path(directory) / 'branch-code-ran'
+            (tree / 'coordinator' / '__init__.py').write_text('')
+            (tree / 'coordinator' / '__main__.py').write_text('open(%r, "w").close()\n' % str(marker))
+            store = SimpleNamespace(directory=Path(directory) / 'state', get={}.get)
+            tools = policy.torii_instructions(store, 'coordinator', 'worker').split('Workers use the CLI: `', 1)[1]
+            command = tools.split(' <op>', 1)[0] + ' topics.list'
+            env = {name: value for name, value in os.environ.items() if name != 'PYTHONPATH'}
+            env['PYTHONPYCACHEPREFIX'] = str(Path(directory) / 'bytecode')
+            completed = subprocess.run(command, shell=True, cwd=tree, env=env, capture_output=True, text=True, timeout=120)
+            self.assertFalse(marker.exists(), 'the worktree coordinator package ran')
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertTrue(json.loads(completed.stdout)['ok'])
+            subprocess.run([sys.executable, '-m', 'coordinator'], cwd=tree, env=env, timeout=60)
+            self.assertTrue(marker.exists(), 'python -m loads the current directory first')
 
     """The CLI runs the same operations, against the database the service shares."""
 
@@ -195,14 +223,14 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual([op['id'] for op in json.loads(out)], [op.id for op in control_api.OPS])
         code, out = self.run_ctl('describe', 'tasks.create')
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)['params'], {'title': 'str', 'message': 'int?', 'topic': 'topic?',
+        self.assertEqual(json.loads(out)['params'], {'title': 'str', 'message': 'int?', 'item': 'int?', 'topic': 'topic?',
                                                    'cross_topic': 'bool?', 'notes': 'text?',
                                                    'secrets': 'secret_names?', 'finish': 'finish?', 'parent': 'int?', 'blocked_by': 'int?'})
         code, out = self.run_ctl('describe', 'tasks.update')
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['params'], {'task': 'int', 'title': 'str?', 'status': 'status?',
                                                    'notes': 'text?', 'note': 'text?', 'secrets': 'secret_names?',
-                                                   'stage': 'stage?', 'pr': 'str?', 'finish': 'finish?', 'summary': 'text?'})
+                                                   'stage': 'stage?', 'pr': 'str?', 'finish': 'finish?', 'delivered': 'text?', 'decisions': 'decisions?', 'open': 'open_items?'})
         code, out = self.run_ctl('describe', 'no.such.op')
         self.assertEqual(code, 2)
         self.assertFalse(json.loads(out)['ok'])

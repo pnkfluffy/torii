@@ -15,7 +15,8 @@ from coordinator.service import Service
 from coordinator.store import Store
 from coordinator.telegram import TelegramError
 from coordinator.vault import FileVault, vault_from_environment
-from tests.support import FakeVault, finish_background_tasks, isolate_shared_mcp_home, stop_test_hosts
+from tests.support import (FakeVault, finish_background_tasks, isolate_shared_mcp_home, restart_backup_bytes,
+                           stop_test_hosts)
 
 
 TOPIC = '-10042:4'
@@ -118,9 +119,9 @@ class AskTests(EnvelopeFixture):
         self.assertEqual(card['text'], 'Envelope: GITHUB_TOKEN\nWhy: Push the release branch\n'
                          'Torii has never stored a value under this name.\n'
                          'Used by: release worker\nJob: any job\n'
-                         'The prompt is in your private chat with me. Reply to it there with the value within 24 hours, '
-                         'or tap Fill privately to open the chat.\n'
-                         'Never paste it in this channel.')
+                         'Reply to this message with the value. Torii deletes your reply at once.\n'
+                         'Anyone in this group can see your reply before Torii deletes it.\n'
+                         'Or tap Fill privately and reply to the prompt there. The ask closes in 24 hours.')
         self.assertEqual(self.vault.calls, [])
 
     def test_ask_names_its_task(self):
@@ -359,9 +360,9 @@ class CancelAndExpiryTests(EnvelopeFixture):
         self.assertEqual(card['text'], 'Envelope: GITHUB_TOKEN\nWhy: Push the release branch\n'
                          'An earlier request for this name expired without a value.\n'
                          'Used by: release worker\nJob: any job\n'
-                         'The prompt is in your private chat with me. Reply to it there with the value within 24 hours, '
-                         'or tap Fill privately to open the chat.\n'
-                         'Never paste it in this channel.')
+                         'Reply to this message with the value. Torii deletes your reply at once.\n'
+                         'Anyone in this group can see your reply before Torii deletes it.\n'
+                         'Or tap Fill privately and reply to the prompt there. The ask closes in 24 hours.')
         self.assertEqual(card['markup'], {'inline_keyboard': [
             [{'text': 'Fill privately', 'url': 'https://t.me/' + BOT}],
             [{'text': 'Cancel', 'callback_data': 'envelope:%d:cancel' % fresh['id']}]]})
@@ -502,10 +503,9 @@ class IntakeFixture(EnvelopeFixture):
         return private(number, text, date=self.telegram.date + 1, **extra)
 
     def assert_value_absent(self, value=VALUE):
-        for table in ('messages', 'outbox', 'updates', 'settings', 'envelopes', 'envelope_events',
-                      'envelope_effects', 'tasks', 'workers', 'service_requests'):
-            for row in self.store.db.execute('SELECT * FROM ' + table):
-                self.assertNotIn(value, json.dumps(list(row)), table)
+        for (table,) in self.store.db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+            for row in self.store.db.execute('SELECT * FROM "' + table + '"'):
+                self.assertNotIn(value, json.dumps(list(row), default=str), table)
 
 
 class IntakeTests(IntakeFixture):
@@ -716,12 +716,13 @@ class IntakeTests(IntakeFixture):
 
 
 class ArmedCardTests(IntakeFixture):
-    def test_armed_card_says_the_value_goes_to_the_private_chat(self):
+    def test_armed_card_asks_for_a_reply_and_keeps_the_private_chat(self):
         self.armed()
         card = self.outbox(self.envelope()['card_outbox'])
-        self.assertTrue(card['text'].endswith('\nThe prompt is in your private chat with me. Reply to it there with the '
-                                              'value within 24 hours, or tap Fill privately to open the chat.\n'
-                                              'Never paste it in this channel.'), card['text'])
+        self.assertTrue(card['text'].endswith('\nReply to this message with the value. Torii deletes your reply at once.\n'
+                                              'Anyone in this group can see your reply before Torii deletes it.\n'
+                                              'Or tap Fill privately and reply to the prompt there. '
+                                              'The ask closes in 24 hours.'), card['text'])
 
 
 class EffectTests(IntakeFixture):
@@ -787,10 +788,10 @@ class TelegramReasonTests(unittest.TestCase):
         self.assertIsNone(_reason(None))
 
 
-def topic_reply(update_id, reply, text=VALUE):
+def topic_reply(update_id, reply, text=VALUE, sender=OWNER, **extra):
     return {'update_id': update_id, 'message': {
-        'message_id': 200 + update_id, 'message_thread_id': 4, 'text': text, 'from': {'id': OWNER},
-        'chat': {'id': GROUP, 'type': 'supergroup'}, 'reply_to_message': {'message_id': reply}}}
+        'message_id': 200 + update_id, 'message_thread_id': 4, 'text': text, 'from': {'id': sender},
+        'chat': {'id': GROUP, 'type': 'supergroup'}, 'reply_to_message': {'message_id': reply}, **extra}}
 
 
 class TopicReplyTests(IntakeFixture):
@@ -798,36 +799,224 @@ class TopicReplyTests(IntakeFixture):
         self.ask()
         self.store.delivered(self.envelope()['card_outbox'], 900)
 
-    def test_reply_to_a_live_card_is_deleted_and_never_saved(self):
+    def topic_effects(self):
+        return [tuple(row) for row in self.store.db.execute(
+            'SELECT kind,chat,message,text,thread FROM envelope_effects WHERE chat=? ORDER BY id', (GROUP,))]
+
+    def last_group_reply(self):
+        return [(5000 + count, params) for count, (method, params) in enumerate(self.telegram.calls, 1)
+                if method == 'sendMessage' and params['chat_id'] == GROUP][-1]
+
+    def test_owner_reply_to_an_armed_card_fills_it_and_is_deleted(self):
         self.delivered_card()
-        for number, text in ((1, VALUE), (2, '/settings-looking-value')):
-            self.assertEqual(self.store.accept(topic_reply(number, 900, text)), 'envelope_intercept')
-        self.assertEqual(self.count('messages'), 0)
-        self.assertEqual([row[:3] for row in self.effects() if row[0] == 'delete'],
-                         [('delete', GROUP, 201), ('delete', GROUP, 202)])
-        notices = [row[0] for row in self.store.db.execute("SELECT text FROM outbox WHERE kind='report'")]
-        self.assertEqual(notices, ['I removed your reply. Reply to its prompt in your private chat with me, '
-                                   'or tap Fill privately.'] * 2)
-        self.assertEqual(self.events()[-1], ('reject', 'topic_reply', 'intake'))
+        self.assertEqual(self.store.accept(topic_reply(1, 900)), 'envelope_fill')
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        fingerprint = self.vault.fingerprint(VALUE)
+        self.assertEqual(self.topic_effects(), [
+            ('delete', GROUP, 201, None, 4),
+            ('reply', GROUP, None, 'GITHUB_TOKEN stored. Length 30, fingerprint %s.' % fingerprint, 4)])
+        self.assertEqual([row[0] for row in self.store.db.execute('SELECT kind FROM messages')], ['secret_filled'])
+        filled = self.envelope()
+        self.assertEqual((filled['state'], filled['length']), ('filled', 30))
+        self.assertIn('Filled. Length 30', self.outbox(filled['card_outbox'])['text'])
+        self.assertEqual(self.events()[-2:], [('fill', None, 'intake'), ('use', None, 'intake:readback')])
+        self.assert_value_absent()
+        self.run_effects()
+        self.assertIn(('deleteMessage', {'chat_id': GROUP, 'message_id': 201}), self.telegram.calls)
+        self.assertEqual(self.telegram.calls[-1][1]['message_thread_id'], 4)
+
+    def test_reply_to_the_card_after_its_edit_fills_it(self):
+        self.delivered_card()
+        with self.store.db:
+            edited = envelopes.update_card(self.store, self.envelope(), 'Updated card')
+        self.store.delivered(edited, 900)
+        self.assertEqual(self.store.accept(topic_reply(2, 900)), 'envelope_fill')
+        self.assert_value_absent()
+
+    def test_old_card_after_failed_edit_still_fills_its_ask(self):
+        self.delivered_card()
+        with self.store.db:
+            envelopes.update_card(self.store, self.envelope(), 'Updated card')
+        replacement = self.envelope()['card_outbox']
+        self.store.edit_failed(replacement)
+        self.store.delivered(replacement, 950)
+        self.ask('NPM_TOKEN')
+        self.assertEqual(self.store.accept(topic_reply(1, 900)), 'envelope_fill')
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        self.assertEqual(self.deletes(), [201])
+        self.assert_value_absent()
+
+    def test_reply_to_card_from_another_topic_fills_it(self):
+        self.delivered_card()
+        with self.store.db:
+            self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                                  ('%d:5' % GROUP, GROUP, 5, 'Other', str(self.root)))
+        self.assertEqual(self.store.accept(topic_reply(1, 900, message_thread_id=5)), 'envelope_fill')
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        self.assertEqual(self.topic_effects()[0], ('delete', GROUP, 201, None, 5))
+        self.assert_value_absent()
+
+    def test_external_reply_uses_the_source_chat_and_message_id(self):
+        self.delivered_card()
+        with self.store.db:
+            self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                                  ('%d:5' % GROUP, GROUP, 5, 'Other', str(self.root)))
+        for update_id, source, text, outcome in ((1, GROUP - 1, 'other group', 'queued'),
+                                                 (2, GROUP, VALUE, 'envelope_fill')):
+            update = topic_reply(update_id, 900, text, message_thread_id=5, external_reply={
+                'origin': {'type': 'user', 'date': 1, 'sender_user': {'id': 1, 'is_bot': True}},
+                'chat': {'id': source, 'type': 'supergroup'}, 'message_id': 900})
+            del update['message']['reply_to_message']
+            self.assertEqual(self.store.accept(update), outcome)
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        self.assertEqual(self.topic_effects()[0], ('delete', GROUP, 202, None, 5))
+        self.assert_value_absent()
+
+    def test_reply_to_the_delivered_retry_fills_its_ask(self):
+        self.delivered_card()
+        self.ask('NPM_TOKEN')
+        self.assertEqual(self.store.accept(topic_reply(1, 900, VALUE + '\nmore')), 'envelope_reject')
+        self.run_effects()
+        retry, params = self.last_group_reply()
+        self.assertEqual(self.store.accept(topic_reply(2, retry)), 'envelope_fill')
+        self.assertIn('Reply to the card again', params['text'])
+        self.assertNotIn('Send the value again', params['text'])
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        self.assertEqual(self.deletes(), [201, 202])
+        self.assert_value_absent()
+
+    def test_late_reply_to_a_retry_cannot_fill_a_new_ask(self):
+        self.delivered_card()
+        self.assertEqual(self.store.accept(topic_reply(1, 900, VALUE + '\nmore')), 'envelope_reject')
+        self.run_effects()
+        retry, _ = self.last_group_reply()
+        self.click_cancel(2, self.envelope())
+        self.ask()
+        self.assertEqual(self.store.accept(topic_reply(3, retry)), 'envelope_reject')
+        self.assertEqual(self.vault.values, {})
+        self.assertEqual(self.envelope()['state'], 'armed')
+        self.assertEqual(self.deletes(), [201, 203])
+        self.assert_value_absent()
+
+    def test_reply_to_a_retry_without_a_delivery_id_is_deleted(self):
+        self.delivered_card()
+        with self.store.db:
+            self.store.put('bot_id', 1)
+        self.assertEqual(self.store.accept(topic_reply(1, 900, VALUE + '\nmore')), 'envelope_reject')
+        retry = {'message_id': 901, 'from': {'id': 1, 'is_bot': True}, 'text': self.replies()[-1]}
+        self.assertEqual(self.store.accept(topic_reply(2, 901, reply_to_message=retry)), 'envelope_reject')
+        self.assertEqual(self.envelope()['state'], 'armed')
+        self.assertEqual(self.vault.values, {})
+        self.assertEqual(self.deletes(), [201, 202])
+        self.assert_value_absent()
+
+    def test_failed_delete_of_an_untracked_reply_warns_in_its_topic(self):
+        self.delivered_card()
+        with self.store.db:
+            self.store.put('bot_id', 1)
+        retry = {'message_id': 901, 'from': {'id': 1, 'is_bot': True}, 'text': self.outbox(
+            self.envelope()['card_outbox'])['text']}
+        self.assertEqual(self.store.accept(topic_reply(1, 901, reply_to_message=retry)), 'envelope_reject')
+        self.telegram.failures['deleteMessage'] = [TelegramError(400)]
+        self.run_effects()
+        self.run_effects()
+        _, warning = self.last_group_reply()
+        self.assertEqual(warning['message_thread_id'], 4)
+        self.assertEqual(warning['text'], 'I could not delete your reply. Delete it yourself.')
+        self.assertEqual(self.vault.values, {})
+        self.assert_value_absent()
+
+    def test_reply_to_the_confirmation_reaches_the_agent(self):
+        self.delivered_card()
+        self.assertEqual(self.store.accept(topic_reply(1, 900)), 'envelope_fill')
+        self.run_effects()
+        confirmation, _ = self.last_group_reply()
+        self.assertEqual(self.store.accept(topic_reply(2, confirmation, 'thanks')), 'queued')
+        self.assertEqual(self.deletes(), [201])
+        self.assert_value_absent()
+
+    def test_caption_and_vault_failure_do_not_record_a_value(self):
+        self.delivered_card()
+        caption = topic_reply(1, 900, caption=VALUE, photo=[{'file_id': 'x', 'width': 1, 'height': 1}])
+        del caption['message']['text']
+        self.assertEqual(self.store.accept(caption), 'envelope_reject')
+        self.vault.fail_next = 'io'
+        self.assertEqual(self.store.accept(topic_reply(2, 900)), 'envelope_reject')
+        self.assertEqual(self.deletes(), [201, 202])
+        self.assertEqual(self.vault.values, {})
         self.assertEqual(self.envelope()['state'], 'armed')
         self.assert_value_absent()
 
-    def test_reply_to_an_armed_card_after_its_edit_is_intercepted(self):
+    def test_forwarded_text_reply_to_card_fills_without_a_message_record(self):
         self.delivered_card()
-        self.run_effects()
-        self.assertEqual(self.store.accept(topic_reply(2, 900)), 'envelope_intercept')
+        update = topic_reply(1, 900, forward_origin={'type': 'user', 'sender_user': {'id': 55}, 'date': 1})
+        self.assertEqual(self.store.accept(update), 'envelope_fill')
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        self.assertEqual(self.deletes(), [201])
+        self.assert_value_absent()
 
-    def test_reply_to_a_closed_card_and_plain_messages_pass_through(self):
+    def test_group_fill_failure_still_deletes_and_points_to_the_card(self):
         self.delivered_card()
-        before = self.effects()
-        self.click_cancel(1, self.envelope())
-        self.assertEqual(self.store.accept(topic_reply(2, 900, 'thanks')), 'queued')
-        plain = topic_reply(3, 900, 'hello')
+        with patch('coordinator.envelopes._fill', side_effect=RuntimeError('test failure')):
+            self.assertEqual(self.store.accept(topic_reply(1, 900)), 'envelope_failed')
+        self.assertEqual(self.deletes(), [201])
+        self.assertEqual(self.envelope()['state'], 'armed')
+        self.assertIn('Reply to the card again', self.replies()[-1])
+        self.assert_value_absent()
+
+    def test_other_senders_replies_are_deleted_and_ignored(self):
+        self.delivered_card()
+        replies = (topic_reply(1, 900, sender=99), topic_reply(2, 900, sender=OWNER, sender_chat={'id': GROUP}),
+                   dict(topic_reply(3, 900), message=dict(topic_reply(3, 900)['message'],
+                                                          **{'from': {'id': OWNER, 'is_bot': True}})))
+        for update in replies:
+            self.assertEqual(self.store.accept(update), 'envelope_intercept')
+        self.assertEqual(self.topic_effects(), [('delete', GROUP, number, None, 4) for number in (201, 202, 203)])
+        self.assertEqual(self.vault.values, {})
+        self.assertEqual(self.envelope()['state'], 'armed')
+        self.assertEqual(self.events()[-1], ('reject', 'not_owner', 'topic'))
+        self.assertEqual(self.count('messages'), 0)
+        self.assert_value_absent()
+
+    def test_reply_to_a_closed_or_filled_card_stores_nothing(self):
+        self.delivered_card()
+        self.assertEqual(self.store.accept(topic_reply(1, 900)), 'envelope_fill')
+        self.assertEqual(self.store.accept(topic_reply(2, 900, 'FAKE-SECOND-VALUE')), 'envelope_reject')
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        self.ask(name='NPM_TOKEN')
+        npm = self.envelope('NPM_TOKEN')
+        self.store.delivered(npm['card_outbox'], 901)
+        self.click_cancel(3, npm)
+        self.assertEqual(self.store.accept(topic_reply(4, 901)), 'envelope_reject')
+        self.assertNotIn('NPM_TOKEN', self.vault.values)
+        closed = envelopes.REPLIES['closed_prompt']
+        self.assertEqual([row for row in self.topic_effects() if row[2] in (202, 204) or row[3] == closed],
+                         [('delete', GROUP, 202, None, 4), ('reply', GROUP, None, closed, 4),
+                          ('delete', GROUP, 204, None, 4), ('reply', GROUP, None, closed, 4)])
+        self.assertEqual(self.count('messages'), 1)
+        self.assert_value_absent('FAKE-SECOND-VALUE')
+
+    def test_a_bad_value_is_deleted_and_the_card_stays_armed(self):
+        self.delivered_card()
+        self.assertEqual(self.store.accept(topic_reply(1, 900, VALUE + '\nmore')), 'envelope_reject')
+        self.assertEqual(self.store.accept(topic_reply(2, 900, '/settings-looking-value')), 'envelope_reject')
+        self.assertEqual(self.deletes(), [201, 202])
+        self.assertEqual([row[3] for row in self.topic_effects() if row[0] == 'reply'], [
+            'The value must be one line. I deleted your message. Reply to the card again.',
+            'The value cannot start with /. I deleted your message. Reply to the card again.'])
+        self.assertEqual(self.envelope()['state'], 'armed')
+        self.assertEqual(self.vault.values, {})
+        self.assert_value_absent()
+
+    def test_plain_messages_and_replies_to_other_messages_pass_through(self):
+        self.delivered_card()
+        plain = topic_reply(1, 900, 'hello')
         del plain['message']['reply_to_message']
         self.assertEqual(self.store.accept(plain), 'queued')
-        self.assertEqual(self.effects(), before)
+        self.assertEqual(self.store.accept(topic_reply(2, 555, 'thanks')), 'queued')
+        self.assertEqual(self.topic_effects(), [])
 
-    def test_group_delete_refusal_tells_the_owner_in_the_topic(self):
+    def test_failed_delete_records_a_problem_and_tells_the_owner(self):
         self.delivered_card()
         self.store.accept(topic_reply(1, 900))
         self.telegram.failures['deleteMessage'] = [TelegramError(400)]
@@ -835,9 +1024,11 @@ class TopicReplyTests(IntakeFixture):
         notices = [row[0] for row in self.store.db.execute("SELECT text FROM outbox WHERE kind='report'")]
         self.assertEqual(notices[-1], 'I could not delete your reply in this channel. '
                                       'Delete it yourself and consider rotating GITHUB_TOKEN.')
-        card = self.outbox(self.envelope()['card_outbox'])
-        self.assertIn('consider rotating GITHUB_TOKEN', card['text'])
-        self.assertEqual(card['markup']['inline_keyboard'][1][0]['text'], 'Cancel')
+        self.assertIn('consider rotating GITHUB_TOKEN', self.outbox(self.envelope()['card_outbox'])['text'])
+        problem, = self.store.db.execute("SELECT code,detail FROM problems WHERE area='secrets'").fetchall()
+        self.assertEqual(problem['code'], 'effect-failed')
+        self.assertIn('kind=delete telegram=400', problem['detail'])
+        self.assert_value_absent()
 
 
 class OperationTests(IntakeFixture):
@@ -1180,7 +1371,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         return result
 
     def files(self):
-        return {str(path.relative_to(self.state)): path.read_bytes()
+        return {str(path.relative_to(self.state)): restart_backup_bytes(path)
                 for path in sorted(self.state.rglob('*')) if path.is_file()}
 
     def holding(self, needle):
@@ -1237,6 +1428,19 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(path.name for path in envelope.iterdir()), ['master.key', 'vault.enc'])
         self.assertEqual(FileVault(self.state).names(), [])
         self.assertEqual(self.store.db.execute('SELECT state FROM service_requests').fetchone()[0], 'done')
+
+    async def test_a_card_reply_value_reaches_the_vault_and_no_other_file(self):
+        self.call('secret.ask', name='GITHUB_TOKEN', reason='Push the release branch', consumer='release worker')
+        card = self.store.db.execute('SELECT card_outbox FROM envelopes').fetchone()[0]
+        self.store.delivered(card, 900)
+        self.assertEqual(await self.service.accept_update(topic_reply(5, 900)), 'envelope_fill')
+        await self.service.envelopes_once()
+        self.assertIn(('deleteMessage', {'chat_id': GROUP, 'message_id': 205}), self.telegram.calls)
+        self.assertEqual(FileVault(self.state).get('GITHUB_TOKEN'), VALUE)
+        self.store.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        self.assertIn('logs/service.log', self.files())
+        for form in self.forms(VALUE):
+            self.assertEqual(self.holding(form), set(), form)
 
     async def test_worker_receives_another_jobs_key_without_a_sharing_setting(self):
         self.assertIsNone(self.store.db.execute("SELECT 1 FROM settings WHERE key='secret_sharing'").fetchone())
@@ -1374,9 +1578,9 @@ class ReplyCompatibilityTests(EnvelopeFixture):
                            'Torii has never stored a value under this name.\n'
                            'Used by: release worker\n'
                            'Job: any job\n'
-                           'The prompt is in your private chat with me. Reply to it there with the value within '
-                           '24 hours, or tap Fill privately to open the chat.\n'
-                           'Never paste it in this channel.'},
+                           'Reply to this message with the value. Torii deletes your reply at once.\n'
+                           'Anyone in this group can see your reply before Torii deletes it.\n'
+                           'Or tap Fill privately and reply to the prompt there. The ask closes in 24 hours.'},
          'cancelled': {'markup': None, 'state': 'cancelled', 'text': 'Envelope: GITHUB_TOKEN\nCancelled.'},
          'handoff': {'markup': {'inline_keyboard': [[{'callback_data': 'envelope:1:cancel', 'text': 'Cancel'}]]},
                      'state': 'open',

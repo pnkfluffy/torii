@@ -582,7 +582,7 @@ class ControlTests(unittest.TestCase):
 /help - this list"""
         self.assertEqual(_HELP, expected)
         from coordinator.health import _subscription
-        balances = '\n\n' + _subscription(self.store) + '\n\n**ChatGPT left** (week)\nNo accounts'
+        balances = '\n\n' + _subscription(self.store) + '\n\n**ChatGPT left**\nNo accounts'
         self.assertEqual(self.command('/help'), expected + balances)
 
     def test_usage_keeps_only_top_commands_and_hidden_aliases(self):
@@ -712,7 +712,7 @@ class ControlTests(unittest.TestCase):
         rendered = markdown_to_html(text)
         self.assertEqual([line for line in rendered.splitlines() if line.startswith('<b>')],
                          ['<b>Accounts</b>', '<b>Projects</b>', '<b>Work</b>', '<b>Service</b>',
-                          '<b>Subscriptions left</b> (week · Fable)', '<b>ChatGPT left</b> (week)'])
+                          '<b>Subscriptions left</b> (week · Fable)', '<b>ChatGPT left</b>'])
         self.assertEqual(re.findall(r'<(/?)([a-z]+)(?: [^>]*)?>', rendered),
                          [('', 'b'), ('/', 'b'), ('', 'b'), ('/', 'b'),
                           ('', 'b'), ('/', 'b'), ('', 'b'), ('/', 'b'),

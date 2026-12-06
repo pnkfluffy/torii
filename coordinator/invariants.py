@@ -7,36 +7,29 @@ import shutil
 import subprocess
 import time
 
-from . import host_os, problems, records, sweeps, workspaces
+from . import host_os, problems, records, records_journal, sweeps, workspaces
 from .store import Store
 
 
 DAY = 86400
 GIB = 1024 ** 3
 CHECKS = (
-    ('saving', 3600, "SELECT MIN(i.closed) FROM tasks t JOIN task_iterations i ON i.task=t.id AND i.k=t.iteration WHERE t.status IN ('done','dropped') AND t.copy='saving'"),
-    ('record-rewrite', 600, 'SELECT MIN(since) FROM stale_records'),
+    ('record-missing', 600, None),
     ('outbox', 900, 'SELECT MIN(created) FROM outbox WHERE delivered=0 AND retired=0'),
     ('worker-temp', 3600, "SELECT MIN(w.updated) FROM worker_temp_state s JOIN workers w ON w.id=s.worker WHERE s.pending!=0 AND w.status IN ('done','interrupted')"),
-    ('held', DAY, "SELECT MIN(t.updated) FROM tasks t WHERE t.copy='held'"),
     ('sweep', DAY, 'SELECT MIN(since) FROM sweep_failures WHERE failed>?'),
     ('finish', 21600, "SELECT MIN(s.created) FROM tasks t JOIN task_stamps s ON s.task=t.id AND s.iteration=t.iteration AND s.stage=t.finish WHERE t.status='open'"),
 )
 PENDING_TEXT = {
-    'saving': 'Finished jobs not saved after 1 h',
-    'record-rewrite': 'Job records not updated after 10 min',
+    'record-missing': 'Closed jobs without a record after 10 min',
     'outbox': 'Messages not delivered after 15 min',
     'worker-temp': 'Finished workers with temporary files not cleared after 1 h',
-    'held': 'Job records not saved for over a day',
     'sweep': 'Periodic cleanup has failed for over a day',
     'finish': 'Jobs reached their finish stage but are still open after 6 h',
 }
 PENDING_JOBS = {
-    'saving': "SELECT t.id, MIN(i.closed) AS since FROM tasks t JOIN task_iterations i ON i.task=t.id AND i.k=t.iteration WHERE t.status IN ('done','dropped') AND t.copy='saving' GROUP BY t.id",
-    'record-rewrite': 'SELECT task AS id, since FROM stale_records',
     'outbox': 'SELECT task AS id, MIN(created) AS since FROM outbox WHERE delivered=0 AND retired=0 AND task IS NOT NULL GROUP BY task',
     'worker-temp': "SELECT w.task AS id, MIN(w.updated) AS since FROM worker_temp_state s JOIN workers w ON w.id=s.worker WHERE s.pending!=0 AND w.status IN ('done','interrupted') AND w.task IS NOT NULL GROUP BY w.task",
-    'held': "SELECT id, updated AS since FROM tasks WHERE copy='held'",
     'finish': "SELECT t.id, MIN(s.created) AS since FROM tasks t JOIN task_stamps s ON s.task=t.id AND s.iteration=t.iteration AND s.stage=t.finish WHERE t.status='open' GROUP BY t.id",
 }
 
@@ -127,9 +120,26 @@ def check_pending(store, now):
 
 
 def pending_check(store, now, code, budget, query):
+    if code == 'record-missing':
+        check_missing_records(store, now, budget)
+        return
     oldest = store.db.execute(query, (recent(now),) if code == 'sweep' else ()).fetchone()[0]
     if oldest is not None and oldest <= now - budget:
         notice(store, code, pending_text(store, code, budget, now), now)
+
+
+def check_missing_records(store, now, budget):
+    rows = store.db.execute("""SELECT t.id,t.number,COALESCE(p.name,t.topic) AS name,i.record
+        FROM task_iterations i JOIN tasks t ON t.id=i.task LEFT JOIN topics p ON p.id=t.topic
+        WHERE i.closed<=? AND i.outcome IN ('done','dropped')
+        GROUP BY t.id,i.record ORDER BY MIN(i.closed),t.id""", (now - budget,))
+    missing = {}
+    for row in rows:
+        if row['id'] not in missing and (row['record'] is None or not (store.directory / row['record']).is_file()):
+            missing[row['id']] = row
+    if missing:
+        code = 'record-missing'
+        notice(store, code, PENDING_TEXT[code] + ': ' + job_list(list(missing.values())), now)
 
 
 def check_git(store, now):
@@ -139,8 +149,8 @@ def check_git(store, now):
     result = subprocess.run(['git', '-C', str(root), 'status', '--porcelain', '--untracked-files=all', '--', *records.TRACKED],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True)
     since = pending_since(store, 'uncommitted', bool(result.stdout), now)
-    if since is not None and since <= now - 3600:
-        notice(store, 'uncommitted', 'Job records have remained uncommitted for over one hour.', now)
+    if since is not None and since <= now - 3 * 3600:
+        notice(store, 'uncommitted', 'Job records have remained uncommitted for over three hours.', now)
     status = store.get('records_sync_status', {}) or {}
     since = pending_since(store, 'unpushed', bool(store.get('records_sync', False) and status.get('ahead')), now)
     if since is not None and since <= now - DAY:
@@ -151,8 +161,8 @@ def check_disk(store, now):
     usage = shutil.disk_usage(store.directory)
     if usage.free / usage.total < 0.15:
         notice(store, 'disk', 'Free disk space is below 15 percent.', now)
-    if workspaces.volume_mounted(store.directory):
-        usage = shutil.disk_usage(workspaces.cow_root(store.directory))
+    if workspaces.volume_available(store.directory) and (root := workspaces.cow_root(store.directory)).stat().st_dev != store.directory.stat().st_dev:
+        usage = shutil.disk_usage(root)
         if usage.free / usage.total < 0.15:
             notice(store, 'cow-disk', 'Free space on the copy-on-write worktree volume is below 15 percent.', now)
 
@@ -174,7 +184,7 @@ def check_idle(store, now):
         paths = [store.directory / 'scratch' / name, store.directory / 'results' / name,
                  Path(task.get('worktree') or store.directory / 'worktrees' / name)]
         errors = []
-        sizes = [records.storage_bytes(path, errors) if os.path.lexists(path) else 0 for path in paths]
+        sizes = [records_journal.storage_bytes(path, errors) if os.path.lexists(path) else 0 for path in paths]
         if any(size is None for size in sizes):
             detail = '; '.join('%s (%s)' % (error.filename, errno.errorcode.get(error.errno, type(error).__name__))
                                for error in errors)

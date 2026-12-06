@@ -1,4 +1,7 @@
 import asyncio
+import contextlib
+import importlib.abc
+import io
 import os
 import subprocess
 import sys
@@ -12,12 +15,44 @@ from tests.test_service import ServiceTestsSupport, TOPIC
 from tests.test_updates import TemporaryStore, tool
 
 
+STARTUP_IMPORTS = ("import runpy, sys; runpy.run_module('coordinator', run_name='torii_startup'); "
+                   "import coordinator.service; print(' '.join(name for name in sys.modules if name.startswith('coordinator')))")
+
+
+class NewCodeOnDisk(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == 'coordinator' or name.startswith('coordinator.'):
+            raise ImportError("cannot import name 'service_running' from 'coordinator.host_os' (%s changed on disk)" % name)
+        return None
+
+
 class RestartRecoveryTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
     def request_update_restart(self, age=61):
         self.store.put(updates.KEY, dict(id='test', phase='restart', old_pid=os.getpid(), old_process='service'))
         request = dict(reason='Telegram update', update_id='test', created=time.time() - age)
         self.store.put('restart_requested_v2', request)
         return request
+
+    async def test_update_restart_loads_no_module_from_disk(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        startup = set(subprocess.run([sys.executable, '-c', STARTUP_IMPORTS], cwd=root, check=True,
+                                     capture_output=True, text=True).stdout.split())
+        self.assertIn('coordinator.service', startup)
+        self.assertNotIn('coordinator.__main__', startup)
+        self.request_update_restart()
+        unloaded = {name: sys.modules.pop(name) for name in list(sys.modules)
+                    if name.startswith('coordinator.') and name not in startup}
+        try:
+            with patch.object(sys, 'meta_path', [NewCodeOnDisk(), *sys.meta_path]), \
+                    patch.object(updates.watch, 'process_identity', return_value='service'):
+                with self.assertRaises(_Restart):
+                    await self.service.restart_once()
+                self.service.record_exit('restart reason=Telegram update')
+                await self.service.shutdown([])
+        finally:
+            sys.modules.update(unloaded)
+        self.assertIsNotNone(self.store.get(updates.KEY)['restart_started'])
+        self.assertEqual(self.store.get('service_run')['cause'], 'restart reason=Telegram update')
 
     async def test_update_restart_bounds_outbox_wait_and_keeps_pending_rows(self):
         self.request_update_restart(age=59)
@@ -90,7 +125,12 @@ class RestartRecoveryTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase
 
 
 class WatchdogRecoveryTests(TemporaryStore):
-    def run_watchdog(self, record, exit_at=0, health_at=None, health_commit=None, timeout=240, restart_start_at=None):
+    def setUp(self):
+        super().setUp()
+        self.watchdog_log = io.StringIO()
+
+    def run_watchdog(self, record, exit_at=0, health_at=None, health_commit=None, timeout=240, restart_start_at=None,
+                     ignores_term=False):
         self.store.put(updates.KEY, record)
         clock = [0]
         head = [record['target']]
@@ -99,7 +139,8 @@ class WatchdogRecoveryTests(TemporaryStore):
         versions = {item['binary']: item['latest'] for item in record.get('attempted', [])}
         def identity(pid):
             if pid == 111:
-                return 'old' if clock[0] < exit_at and not killed else None
+                stopped = [sig for pid, sig in killed if sig == updates.watch.signal.SIGKILL or not ignores_term]
+                return 'old' if clock[0] < exit_at and not stopped else None
             return {222: 'new', 333: 'back', os.getpid(): 'watchdog'}.get(pid)
         def sleep(seconds):
             clock[0] += 1
@@ -135,7 +176,8 @@ class WatchdogRecoveryTests(TemporaryStore):
                             with patch.object(updates.watch, 'rollback_code', side_effect=rollback):
                                 with patch.object(updates.watch, 'restore_runtime', side_effect=restore, create=True):
                                     with patch.object(updates.watch, 'version', side_effect=lambda binary: versions[binary]):
-                                        with patch.object(updates.watch.os, 'kill', side_effect=lambda *args: killed.append(args)):
+                                        with patch.object(updates.watch.os, 'kill', side_effect=lambda *args: killed.append(args)), \
+                                                contextlib.redirect_stdout(self.watchdog_log):
                                             updates.watch.watchdog(self.store.db, 'test', restart_timeout=timeout)
         return self.store.get(updates.KEY), head[0], installs, killed, clock[0]
 
@@ -147,8 +189,17 @@ class WatchdogRecoveryTests(TemporaryStore):
         current, head, installs, killed, elapsed = self.run_watchdog(record, exit_at=500, health_at=112)
         self.assertEqual(current['phase'], 'updated')
         self.assertEqual(head, record['target'])
-        self.assertEqual(killed, [(111, updates.watch.signal.SIGKILL)])
+        self.assertEqual(killed, [(111, updates.watch.signal.SIGTERM)])
         self.assertEqual(current['restart_from'], dict(pid=111, process='old'))
+        self.assertIn('did not start its restart within 110s; sending SIGTERM', self.watchdog_log.getvalue())
+
+    def test_backstop_kills_only_after_term_grace(self):
+        record = self.pending()
+        current, head, installs, killed, elapsed = self.run_watchdog(record, exit_at=500, health_at=200, ignores_term=True)
+        self.assertEqual(current['phase'], 'updated')
+        self.assertEqual(killed, [(111, updates.watch.signal.SIGTERM), (111, updates.watch.signal.SIGKILL)])
+        self.assertIn('still running %ss after SIGTERM; sending SIGKILL' % updates.watch.STOP_GRACE,
+                      self.watchdog_log.getvalue())
 
     def test_backstop_race_cannot_kill_shutdown_started_by_service(self):
         record = self.pending()

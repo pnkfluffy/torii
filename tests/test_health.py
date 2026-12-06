@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import time
@@ -30,23 +31,108 @@ class HealthTestsSupport:
 
 
 class HealthTests(HealthTestsSupport, unittest.TestCase):
+    def test_pstack_health_checks_registered_homes(self):
+        from coordinator.claude_settings import PSTACK, PSTACK_VERSION
+
+        claude = Path(self.temp.name)
+        plugins = claude / 'plugins'
+        install = plugins / 'pstack'
+        skills = install / 'skills/poteto-mode'
+        skills.mkdir(parents=True)
+        (skills / 'SKILL.md').touch()
+        (plugins / 'installed_plugins.json').write_text(json.dumps({'plugins': {PSTACK: [
+            {'scope': 'user', 'version': PSTACK_VERSION, 'installPath': str(install)}]}}))
+        codex = claude / 'codex'
+        cache = codex / 'plugins/cache/pstack-claude/pstack/0.9.45'
+        (cache / 'skills/poteto-mode').mkdir(parents=True)
+        (cache / 'skills/poteto-mode/SKILL.md').touch()
+        (cache / '.codex-plugin').mkdir()
+        (cache / '.codex-plugin/plugin.json').write_text('{"version":"0.9.45"}')
+        self.store.put('codex_accounts', {'drifted': {'config_dir': str(codex)}, 'absent': {'config_dir': str(codex / 'absent')}})
+        result = control_api.call(self.store, 'health.pstack')
+        self.assertTrue(result.ok, result.text)
+        self.assertEqual(result.data['version'], PSTACK_VERSION)
+        self.assertEqual(result.data['accounts'], [
+            {'provider': 'claude', 'alias': 'work', 'versions': [PSTACK_VERSION], 'at_pin': True},
+            {'provider': 'codex', 'alias': 'absent', 'versions': [], 'at_pin': False},
+            {'provider': 'codex', 'alias': 'drifted', 'versions': ['0.9.45'], 'at_pin': False},
+        ])
+
     def test_live_opencode_parent_label(self):
         self.store.put('coordinator_home_topic', '1:2')
+        self.store.put('coordinator:1:3_host', {
+            'id': 'host', 'provider': 'opencode', 'account': 'example-host', 'model': 'provider/example-model'})
+        with patch('coordinator.host.host_state', return_value='running'), \
+                patch('coordinator.health.system_pressure', return_value=[]):
+            text = control_api.call(self.store, 'health.show').text
+        self.assertIn('**Orbit**: 1 running · parent live (example-model)', text)
+        self.assertNotIn('example-host', text)
+        self.assertIn('Agents running: 1', text)
         self.store.put('coordinator:1:3_host', {'id': 'host', 'provider': 'opencode', 'account': 'example-host'})
         with patch('coordinator.host.host_state', return_value='running'), \
                 patch('coordinator.health.system_pressure', return_value=[]):
             text = control_api.call(self.store, 'health.show').text
-        self.assertIn('**Orbit**: 1 running · parent live (OpenCode example-host)', text)
-        self.assertIn('Agents running: 1', text)
+        self.assertIn('parent live (OpenCode)', text)
+        self.assertNotIn('example-host', text)
+
+    def test_live_parent_model_labels(self):
+        cases = (
+            ('claude', 'claude-opus-5-5', 'Opus 5.5'),
+            ('claude', 'claude-fable-5-2', 'Fable 5.2'),
+            ('claude', 'claude-sonnet-4-5-20250929', 'Sonnet 4.5'),
+            ('antigravity', 'claude-opus-5-5-low', 'Opus 5.5 low'),
+            ('antigravity', 'custom-model-1', 'custom-model-1'),
+            ('antigravity', 'custom-model-20250929', 'custom-model-20250929'),
+            ('antigravity', 'custom_model-1', 'custom\\_model-1'),
+            ('codex', 'gpt-6.2-sol', 'GPT-6.2 Sol'),
+            ('codex', 'gpt-6-luna', 'GPT-6 Luna'),
+            ('codex', 'gpt-6-astra', 'GPT-6 Astra'),
+            ('codex', 'gpt-6.2-astra', 'GPT-6.2 Astra'),
+            ('opencode', 'provider/vendor-model', 'vendor-model'),
+        )
+        for provider, model, expected in cases:
+            with self.subTest(provider=provider, model=model):
+                self.store.put('coordinator_home_topic', '1:2')
+                self.store.put('coordinator_host', {'id': 'host', 'provider': provider, 'model': model})
+                with patch('coordinator.host.host_state', return_value='running'), \
+                        patch('coordinator.health.system_pressure', return_value=[]):
+                    text = control_api.call(self.store, 'health.show').text
+                self.assertIn('parent live (%s)' % expected, text)
+
+    def test_live_parent_model_fallbacks(self):
+        for provider, model, expected in (
+                ('antigravity', None, 'Antigravity'),
+                ('antigravity', 'native-default', 'Antigravity'),
+                ('antigravity', '', 'Antigravity'),
+                ('claude', None, 'Claude'),
+                ('claude', 'native-default', 'Claude'),
+                ('claude', '', 'Claude'),
+                ('codex', None, 'ChatGPT'),
+                ('codex', 'native-default', 'ChatGPT'),
+                ('opencode', None, 'OpenCode'),
+                ('opencode', 'native-default', 'OpenCode')):
+            with self.subTest(provider=provider, model=model):
+                self.store.put('coordinator_home_topic', '1:2')
+                host = {'id': 'host', 'provider': provider}
+                if model is not None:
+                    host['model'] = model
+                self.store.put('coordinator_host', host)
+                with patch('coordinator.host.host_state', return_value='running'), \
+                        patch('coordinator.health.system_pressure', return_value=[]):
+                    text = control_api.call(self.store, 'health.show').text
+                self.assertIn('parent live (%s)' % expected, text)
 
     def test_parent_provider_and_pause_are_visible_and_counted(self):
         self.store.put('coordinator_home_topic', '1:2')
-        self.store.put('coordinator_host', {'id': 'host', 'provider': 'codex', 'account': 'gpt'})
+        self.store.put('coordinator_host', {
+            'id': 'host', 'provider': 'codex', 'account': 'gpt', 'model': 'gpt-6.2-sol'})
         self.store.put('codex_account_status', {'gpt': {'identity': {'email': 'gpt@example.test'}}})
         with patch('coordinator.host.host_state', return_value='running'), \
                 patch('coordinator.health.system_pressure', return_value=[]):
             text = control_api.call(self.store, 'health.show').text
-        self.assertIn('parent live (ChatGPT gpt@example.test)', text)
+        self.assertIn('parent live (GPT-6.2 Sol)', text)
+        self.assertNotIn('gpt@example.test', text)
+        self.assertNotIn('gpt)', text)
         self.assertIn('Agents running: 1', text)
         self.store.put('coordinator_account_retry_at', time.time() + 3600)
         with patch('coordinator.host.host_state', return_value='exited'), \
@@ -138,6 +224,23 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
         self.assertIn('**Subscriptions left** (week · Fable)\n🟡 work: 19% · ?, stale since unknown', row['text'])
         self.assertNotRegex(row['text'], r'/[A-Za-z]')
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM workers').fetchone()[0], 1)
+
+    def test_health_leads_with_cached_update_only_for_the_checked_head(self):
+        from coordinator import updates
+        head = updates.git(updates.ROOT, 'rev-parse', 'HEAD')
+        cases = ((dict(available=True, head=head, target='f' * 40, tag='v3.1.0'),
+                  '**Torii update available:** v3.1.0 — run /update\n\n**Agents running'),
+                 (dict(available=True, head=head, target='f' * 40, tag=None),
+                  '**Torii update available** — run /update\n\n**Agents running'),
+                 (dict(available=True, head='e' * 40, target='f' * 40, tag='v3.1.0'), '**Agents running'),
+                 (dict(available=True, head=head, target=head, tag='v3.1.0'), '**Agents running'),
+                 (dict(available=False, head=head, target='f' * 40, tag=None), '**Agents running'),
+                 (None, '**Agents running'))
+        for check, start in cases:
+            with self.subTest(check=check), patch('coordinator.health.system_pressure', return_value=[]):
+                with self.store.db:
+                    self.store.put(updates.CHECK, check)
+                self.assertTrue(control_api.call(self.store, 'health.show').text.startswith(start))
 
     def test_health_hides_closed_idle_chat_and_keeps_enabled_idle_chat(self):
         with self.store.db:
@@ -361,7 +464,7 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
         with patch('coordinator.health.time.time', return_value=now):
             text = _codex(self.store)
         self.assertEqual(text.split('\n'), [
-            '**ChatGPT left** (week)',
+            '**ChatGPT left**',
             '🟢 orbit@example.com: 26%, week resets in 1d 17h · active · 3 resets banked · 0 credits',
             text.split('\n')[2],
             '🔴 full@example.com: 0%, back in 5h 0m · 2 resets banked · 0 credits',
@@ -370,7 +473,7 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
         self.assertRegex(text, r'\n🟡 old@example\.com: 60%, stale since 20\d\d-[^\n]*UTC, week resets in 20h 0m · 0 credits\n')
         with patch('coordinator.health.system_pressure', return_value=['CPU: test']):
             shown = control_api.call(self.store, 'health.show').text
-        self.assertIn('**ChatGPT left** (week)\n🟢 orbit@example.com: 26%', shown)
+        self.assertIn('**ChatGPT left**\n🟢 orbit@example.com: 26%', shown)
         self.assertIn('\n🟢 orbit@example.com: 26%, week resets in 1d 17h · active', shown)
 
     def test_health_keeps_original_host_owner_after_home_changes_and_clears(self):
@@ -399,6 +502,18 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
         row = self.store.db.execute('SELECT text FROM outbox ORDER BY id DESC LIMIT 1').fetchone()
         self.assertIn('**Agents running: 1**\n**Torii**: 1 running · parent live', row['text'])
         self.assertIn('**Orbit**: 0 running · parent wound down', row['text'])
+
+    def test_health_shows_live_antigravity_parent_without_account_alias(self):
+        self.store.put('coordinator_home_topic', '1:2')
+        self.store.put('coordinator_host', {
+            'id': 'host', 'provider': 'antigravity', 'account': 'antigravity-work'})
+        with patch('coordinator.health.system_pressure', return_value=[]), patch(
+                'coordinator.host.host_state', return_value='running'):
+            self.assertTrue(handle_control(self.store, '1:2', 42, '/health'))
+        text = self.store.db.execute('SELECT text FROM outbox ORDER BY id DESC LIMIT 1').fetchone()['text']
+        self.assertIn('**Torii**: 1 running · parent live (Antigravity)', text.splitlines())
+        self.assertNotIn('antigravity-work', text)
+        self.assertIn('**Agents running: 1**', text.splitlines())
 
 
 class PressureReaderTests(unittest.TestCase):

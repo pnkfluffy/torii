@@ -54,6 +54,8 @@ class PublicLaunchBoundaryTests(session_tests.CoordinatorSessionTestsSupport, un
                 patch.object(HostClient, 'launch', AsyncMock(side_effect=original_launch)) as launches, \
                 patch('builtins.open', side_effect=open_file), patch.object(Path, 'read_text', read_file), \
                 patch('subprocess.Popen', side_effect=popen):
+            for name in forbidden - set(inherited):
+                os.environ.pop(name, None)
             parent = await self.start(topic='home')
             worker = await self.runner.run('claude', 'hello', self.root, None, fresh=True, account_alias='a', control=RunControl())
             self.assertTrue(worker.success, worker.error)

@@ -23,20 +23,15 @@ def public_content(name, data):
     if name == 'coordinator/defaults/Torii.md':
         data = re.sub(
             rb'(?m)^- [^\n]*`trash\.move`[^\n]*$',
-            b'- Never hard-delete. Move the target to the Trash at `{trash}`. Add a suffix if the name exists.\n'
+            b'- Never hard-delete. Move the target to the Trash. Add a suffix if the name exists.\n'
             b'- Hard-delete only regenerable git-ignored build output (`node_modules`, `dist`), or when the owner insists after a reminder.',
             data,
         )
         return re.sub(rb'<!--.*?-->', b'', data, flags=re.DOTALL)
     if name == 'AGENTS.md':
-        return re.sub(rb'Run the full gate,\n`python3 scripts/verify-\w+\.py`.*?`\.agents/skills/verify/SKILL\.md` shows\.\n',
+        return re.sub(rb'Run the full gate,\n`python3 scripts/verify-\w+\.py`.*?once on main before each update\.\n',
                       b'Run the full suite,\n`python3 scripts/verify-local.py`, for risky changes (cleanup, secrets,\n'
                       b'startup, accounts, worker launch).\n', data, flags=re.DOTALL)
-    if name == '.agents/skills/verify/SKILL.md':
-        return re.sub(rb'For a risky PR, and on\nmain once before each update, run `/usr/bin/python3 scripts/verify-\w+\.py`.*?'
-                      rb'scripts/verify-local\.py`\.\n',
-                      b'For a risky PR, run\n`/usr/bin/python3 scripts/verify-local.py` from the repository root.\n',
-                      data, flags=re.DOTALL)
     return data
 
 

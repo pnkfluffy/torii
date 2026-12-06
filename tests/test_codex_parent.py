@@ -158,7 +158,7 @@ class CodexParentTests(unittest.IsolatedAsyncioTestCase):
                                if item.get('method') in ('thread/start', 'thread/resume')][-1]
                     note = request['params']['developerInstructions'].split('\n## Codex skills\n\n')[1]
                     notes.append(note)
-                    self.assertEqual(note, expected_codex_skills_pointer(env['HOME'], home))
+                    self.assertEqual(note, self.skills_pointer())
                     self.assertNotIn('$CODEX_HOME', note)
                     self.assertNotIn('~/', note)
                     self.assertNotIn('If CODEX_HOME is unset', note)
@@ -167,9 +167,10 @@ class CodexParentTests(unittest.IsolatedAsyncioTestCase):
                     await session.stop()
         self.assertNotEqual(*notes)
 
-    def skills_pointer(self):
+    def skills_pointer(self, enabled=False):
         alias = self.store.get('codex_active_account') or 'gpt'
-        return expected_codex_skills_pointer(os.environ['HOME'], self.store.get('codex_accounts')[alias]['config_dir'])
+        note = expected_codex_skills_pointer(os.environ['HOME'], self.store.get('codex_accounts')[alias]['config_dir'])
+        return note if enabled else note.replace('For pstack, <source>/<plugin> is pstack-claude/pstack. ', '')
 
     async def test_codex_skills_pointer_is_outside_this_chat_section(self):
         from coordinator.policy import chat_policy, personal_path
@@ -211,15 +212,16 @@ class CodexParentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(starts[-1]['params']['developerInstructions'],
                          'policy\nCurrent usage policy:\n' + chat_policy(self.store, 'coordinator:plain') + '\n## Codex skills\n\n' + self.skills_pointer())
 
-    def expected_parent_overrides(self, effort='medium'):
+    def expected_parent_overrides(self, effort='medium', pstack=False):
         values = {'model_reasoning_effort': effort, 'mcp_servers.torii.command': sys.executable,
-                  'mcp_servers.torii.args': ['-m', 'coordinator', '--state-dir', str(self.store.directory),
+                  'mcp_servers.torii.args': [str(Path(__file__).resolve().parents[1] / 'scripts' / 'torii-cli.py'),
+                                            '--state-dir', str(self.store.directory),
                                             'mcp', '--topic=home'],
                   'mcp_servers.torii.env': {'PYTHONPATH': str(Path(__file__).resolve().parents[1])},
                   'mcp_servers.torii.required': True, 'mcp_servers.torii.startup_timeout_sec': 30,
                   'mcp_servers.torii.default_tools_approval_mode': 'approve',
                   'mcp_servers.torii.omit_tools_from': ['deferred', 'code_mode'],
-                  'skills.include_instructions': False}
+                  'skills.include_instructions': False, 'plugins.pstack@pstack-claude.enabled': pstack}
         return [part for key, value in values.items() for part in ('-c', key + '=' + toml(value))]
 
     def expected_parent_fingerprint(self, effort='medium'):
@@ -267,33 +269,24 @@ class CodexParentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('work', servers)
         self.assertNotIn('personal', servers)
         self.assertNotIn('native', servers)
-        self.assertNotIn('enabled', json.dumps(argv))
+        self.assertNotIn('enabled', servers)
 
-    def test_parent_overrides_follow_plugin_chats(self):
-        base = self.expected_parent_overrides()
-        self.assertEqual(CodexCoordinatorSession.overrides(self.store, topic='home'), base)
-        self.store.put('plugin_chats', {'pstack@pstack-claude': ['home'], 'other@market': ['elsewhere']})
-        self.assertEqual(CodexCoordinatorSession.overrides(self.store, topic='home'),
-                         base + ['-c', 'plugins.pstack@pstack-claude.enabled=true',
-                                 '-c', 'plugins.other@market.enabled=false'])
-
-    async def test_plugin_off_chat_launches_without_pstack_and_relaunches_on_change(self):
+    async def test_pstack_launch_follows_the_dev_chat_tag(self):
         session = await self.start()
-        original = self.store.get('coordinator_host')['fingerprint']
-        self.assertEqual(original, self.expected_parent_fingerprint())
+        disabled = self.store.get('coordinator_host')['fingerprint']
+        self.assertEqual(disabled, self.expected_parent_fingerprint())
         await session.detach()
-        self.store.put('plugin_chats', {'pstack@pstack-claude': ['elsewhere']})
+        self.store.put('chat_tags:home', ['dev_agent'])
         session = await self.start()
         self.assertTrue(session.outdated)
         await settle(session.wait_closed())
-        session = await self.start()
-        self.assertEqual(read_jsonl(self.root / 'launches')[-1], self.expected_parent_overrides() + [
-            '-c', 'plugins.pstack@pstack-claude.enabled=false', 'app-server', '--listen', 'stdio://'])
+        await self.start()
+        self.assertEqual(read_jsonl(self.root / 'launches')[-1], self.expected_parent_overrides(pstack=True) + [
+            'app-server', '--listen', 'stdio://'])
         request = [item for item in read_jsonl(self.root / 'requests')
                    if item.get('method') in ('thread/start', 'thread/resume')][-1]
-        note = request['params']['developerInstructions'].split('\n## Codex skills\n\n')[1]
-        self.assertEqual(note, self.skills_pointer().replace('For pstack, <source>/<plugin> is pstack-claude/pstack. ', ''))
-        self.assertNotEqual(self.store.get('coordinator_host')['fingerprint'], original)
+        self.assertIn('\n## Codex skills\n\n' + self.skills_pointer(enabled=True), request['params']['developerInstructions'])
+        self.assertNotEqual(self.store.get('coordinator_host')['fingerprint'], disabled)
 
     async def test_parent_gets_full_coordinators_usage_section(self):
         from coordinator.policy import personal_path
@@ -325,7 +318,7 @@ class CodexParentTests(unittest.IsolatedAsyncioTestCase):
             for old, new in ((str(self.root), '<worktree>'), (str(Path(__file__).resolve().parents[1]), '<repo>'),
                              (sys.executable, '<python>')):
                 command = command.replace(old, new)
-            self.assertEqual(hashlib.sha256(command.encode()).hexdigest(), '043c01187b0e4a5c86391fdb7caadbd96a6b380c1497fe923444bbf56eb44b5c')
+            self.assertEqual(hashlib.sha256(command.encode()).hexdigest(), 'cc11592ec4b787be7fe70783cb4e73ed60cf30d23505617fa0984b6f03f62a3b')
             requests = read_jsonl(self.root / 'requests')
             prompt = [item['params']['developerInstructions'] for item in requests
                       if item.get('method') in ('thread/start', 'thread/resume')][-1]
@@ -730,6 +723,8 @@ class CodexParentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.get('coordinator_lost'))
         callbacks = [row['text'] for row in self.store.messages_pending() if row['kind'] == 'callback']
         self.assertTrue(any('message=%d' % row['id'] in text for text in callbacks))
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM problems WHERE code='parent-turn-failed'").fetchone())
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM outbox WHERE kind='parent-reply'").fetchone())
 
     async def test_stale_turn_id_still_delivers_into_the_active_turn(self):
         session = await self.start()

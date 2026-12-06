@@ -7,20 +7,6 @@ CREATE TABLE attachments (
 CREATE TABLE cli_calls (
                     id INTEGER PRIMARY KEY, created REAL NOT NULL, op TEXT NOT NULL,
                     from_name TEXT, topic TEXT, state TEXT NOT NULL, process TEXT);
-CREATE TABLE code_request_writes (
-            id INTEGER PRIMARY KEY, request_id INTEGER NOT NULL REFERENCES code_requests(id),
-            kind TEXT NOT NULL CHECK(kind IN ('picked_up','ready','done','dropped','waiting','approved')), payload TEXT NOT NULL,
-            state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','sent','dropped')),
-            attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, next_attempt REAL NOT NULL DEFAULT 0,
-            needs_readback INTEGER NOT NULL DEFAULT 0, failure_event INTEGER NOT NULL DEFAULT 0,
-            merge_event INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, sent REAL,
-            cycle INTEGER NOT NULL DEFAULT 0, UNIQUE(request_id,kind,cycle));
-CREATE TABLE code_requests (
-            id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, server TEXT NOT NULL, agent TEXT NOT NULL,
-            page_id TEXT NOT NULL, job INTEGER UNIQUE REFERENCES tasks(id), topic TEXT NOT NULL REFERENCES topics(id),
-            repo TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('linked','ignored','closed')),
-            reason TEXT, host TEXT, chat TEXT, creator TEXT, build TEXT, request TEXT, created REAL NOT NULL, gate_state TEXT NOT NULL DEFAULT 'none' CHECK(gate_state IN ('none','waiting','approved')), required_areas TEXT NOT NULL DEFAULT '[]', approved_areas TEXT NOT NULL DEFAULT '[]', approval_message INTEGER REFERENCES messages(id), waiting_since REAL, gate_cycle INTEGER NOT NULL DEFAULT 0, checked_pr TEXT, gate_next REAL NOT NULL DEFAULT 0, gate_error TEXT, gate_pr TEXT, gate_merge_event INTEGER NOT NULL DEFAULT 0, gate_failures INTEGER NOT NULL DEFAULT 0,
-            UNIQUE(tenant,page_id));
 CREATE TABLE envelope_effects (
                     id INTEGER PRIMARY KEY, envelope INTEGER REFERENCES envelopes(id),
                     kind TEXT NOT NULL CHECK(kind IN ('delete','reply')), chat INTEGER NOT NULL,
@@ -182,7 +168,6 @@ CREATE TRIGGER worker_temp_finish AFTER UPDATE OF status ON workers
                     ON CONFLICT(worker) DO UPDATE SET finished=1,pending=1,retry_at=0,attempts=0,
                         epoch=worker_temp_state.epoch+1;
                     END;
-CREATE INDEX code_request_pending ON code_request_writes(state,request_id,id);
 CREATE UNIQUE INDEX workers_resume_of ON workers(resume_of) WHERE resume_of IS NOT NULL;
 CREATE INDEX native_sessions_identity
         ON native_sessions(provider,session);

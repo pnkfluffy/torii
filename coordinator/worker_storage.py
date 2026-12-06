@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import logging
 import os
 from pathlib import Path
 import re
@@ -30,7 +29,6 @@ def results_directory(store, task_id, create=False):
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         path.chmod(0o700)
     return str(path)
-
 
 
 def handoff_brief(store, task_id):
@@ -66,19 +64,6 @@ def temp_base():
 
 def temp_directory(worker_id):
     return temp_base() / ('torii-w' + str(worker_id))
-
-
-def lease_paths(store, task_id):
-    """List recorded worker roots without creating or detaching any folder."""
-    paths = []
-    for row in store.db.execute('SELECT id,provider FROM workers WHERE task=?', (task_id,)):
-        paths.append(temp_directory(row['id']))
-        saved = store.db.execute('SELECT path FROM worker_temp_state WHERE worker=?', (row['id'],)).fetchone()
-        if saved and saved['path']:
-            path = Path(saved['path'])
-            if path.is_absolute() and '..' not in path.parts and path.name == 'torii-w' + str(row['id']):
-                paths.append(path)
-    return tuple(dict.fromkeys(paths))
 
 
 class DeleteFailed(OSError):
@@ -400,7 +385,7 @@ def _scratch_paths(directory, worker, state, hosts):
         spec = json.loads(spec_path.read_text())
         if not spec.get('worker_temp'):
             continue
-        if worker['provider'] != 'opencode':
+        if spec.get('provider', worker['provider']) != 'opencode':
             saved = Path(spec['env']['TMPDIR'])
             if (not saved.is_absolute() or saved.name != 'torii-w' + str(worker['id'])
                     or saved.parent != saved.parent.resolve()):
@@ -581,10 +566,6 @@ class WorkerStorage:
             repositories = set(self.store.get(repository_key, []))
             registration_roots = set(self.store.get(roots_key, []))
             if state['finished'] and worker['status'] in FINAL:
-                from .close_saves import preserve_worker_proofs
-                if not await preserve_worker_proofs(self.store, worker):
-                    self.retry(worker_id)
-                    return
                 hosts = await self.host_paths(worker)
                 if not await self.inspect(_processes_gone, hosts):
                     self.retry(worker_id)
@@ -657,7 +638,7 @@ class WorkerStorage:
             self.failed(worker_id, error)
 
     async def save(self, worker):
-        """Commit the job work tree once its worker ended. A failed save keeps nothing from cleanup: the close save still runs."""
+        """Commit the job work tree once its worker ended. Cleanup saves the tree again before it evicts it."""
         from . import cleanup
         try:
             await cleanup.save(self.store, worker)

@@ -85,20 +85,22 @@ class MessageDietTests(unittest.TestCase):
         self.assertIn('Worker 1: Job %s (#1, other [1:3])' % other['id'], rendered)
         messages = [{'id': n, 'kind': 'owner', 'text': 'x' * 10000} for n in range(100)]
         with patch.object(parent_state, 'RESTART_NOTICE_CHARS', 500):
-            self.assertLessEqual(len(parent_state.restarted_prompt(rows, messages, self.store)), 500)
+            prompt = parent_state.restarted_prompt(rows, messages, self.store)
+            self.assertLessEqual(len(prompt), 500)
+            self.assertIn('100 uncertain messages not shown.', prompt.splitlines())
 
     def test_write_fields(self):
         for op_id, data in (('tasks.create', {'id': 1, 'scratch': '/scratch', 'notes': 'private'}),
                             ('worktree.create', {'worktree': '/work', 'scratch': '/scratch', 'base_commit': 'abc'}),
                             ('workers.spawn', {'worker': 1, 'results': '/results'})):
-            result = mcp._tool_result(control_api.Result(True, 'ok', data), self.store, control_api.BY_ID[op_id])
+            result = mcp._tool_result(control_api.Result(True, 'ok', data), self.store, control_api.BY_ID[op_id], None)
             shaped = json.loads(result['content'][0]['text'].split('\n')[-1])
             self.assertEqual(shaped, {k: v for k, v in data.items() if k != 'notes'})
 
     def test_worktree_and_spawn_calls(self):
         workspace = {'cwd': self.temp.name, 'worktree': self.temp.name, 'base_commit': 'abc', 'base_ref': 'main'}
         with patch('coordinator.workspaces.prepare_task_workspace', return_value=workspace), \
-             patch('coordinator.close_saves.scratch', return_value=Path('/scratch')):
+             patch('coordinator.workspaces.scratch', return_value=Path('/scratch')):
             created = json.loads(self.call('tasks_create', {'topic': '1:2', 'message': 1, 'title': 'Scratch job', 'notes': 'hidden'}).split('\n')[-1])
             self.assertEqual(created['scratch'], '/scratch')
             self.assertNotIn('notes', created)

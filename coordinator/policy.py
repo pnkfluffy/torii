@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import stat
 
+from . import extension
+
 TAG_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 
 
@@ -62,7 +64,8 @@ def _without_coordinators(text):
             level = len(heading.group(1))
         if level is None:
             lines.append(line)
-    return ''.join(lines)
+    kept = ''.join(lines)
+    return kept if rule_lines(kept) else ''
 
 
 def atomic_rule_write(path, text, *, overwrite=True):
@@ -118,9 +121,9 @@ def _read_layer(store, path, topic, shared=False):
     return text
 
 
-def _rule_stat(path, dir_fd=None):
+def _rule_stat(path):
     try:
-        details = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+        details = os.stat(path, follow_symlinks=False)
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(details.st_mode):
@@ -153,31 +156,35 @@ def torii_instructions(store, key, audience, create_scratch=True):
     import shlex
     import sys
     template = (Path(__file__).parent / 'defaults' / 'Torii.md').read_text()
-    ctl = 'PYTHONPATH=%s %s -m coordinator --state-dir %s ctl call' % (
-        shlex.quote(str(Path(__file__).resolve().parents[1])), shlex.quote(sys.executable),
+    ctl = '%s %s --state-dir %s ctl call' % (
+        shlex.quote(sys.executable), shlex.quote(str(Path(__file__).resolve().parents[1] / 'scripts' / 'torii-cli.py')),
         shlex.quote(str(store.directory)))
     fixed = _clean(template).replace('{ctl}', ctl)
+    if audience == 'coordinator':
+        fixed = re.sub(r'\n## When you are a worker\n.*?(?=\n## |\Z)', '', fixed, flags=re.DOTALL)
     if audience == 'worker':
         sections = {'Tools', 'Projects and service', 'When you are a worker', 'Secrets', 'Job folders', 'Deleting files'}
-        parts = fixed.split('\n## ')
-        fixed = '\n\n'.join(('## Tools\n\nWorkers use the CLI: `' + ctl + ' <op> key=value …`. The coordinator handles Telegram delivery.' if part.split('\n', 1)[0] == 'Tools' else '## ' + part) for part in parts[1:] if part.split('\n', 1)[0] in sections)
-        fixed = fixed.replace('Ask for a credential by name with `secret.ask`.', 'Run `secret.list` to see stored names. Ask the coordinator to declare a stored name on '
-                              'your job, or to ask the owner for a new one.')
-        fixed = fixed.replace('Declare it on the job just before the step that needs it, and clear it after. ', '')
+        parts = dict(part.split('\n', 1) for part in fixed.split('\n## ')[1:])
+        parts['Tools'] = '\nWorkers use the CLI: `' + ctl + ' <op> key=value …`. The coordinator handles Telegram delivery.'
+        extra = extension.active().worker_rules()
+        if extra:
+            heading = 'When you are a worker'
+            parts[heading] = parts[heading].rstrip() + '\n' + extra + '\n'
+        fixed = '\n\n'.join('## ' + heading + '\n' + body for heading, body in parts.items() if heading in sections)
+        fixed = fixed.replace('- Declare it on the job just before the step that needs it, and clear it after.\n', '')
     from .chat_mcp import settings_text
     from .loadout import topic_for_key
     fixed += settings_text(store, topic_for_key(store, key))
     if audience == 'coordinator':
-        import json
         from . import parent
         from .loadout import topic_for_key
         topic = topic_for_key(store, key)
-        visible = [dict(item) for item in store.topics() if item['enabled'] and
+        visible = [item for item in store.topics() if item['enabled'] and
                    (topic == store.get('coordinator_home_topic') or item['id'] == topic)]
-        details = [{'id': item['id'], 'name': item['name'], 'cwd': item['cwd']} for item in visible]
-        fixed += ('\nRegistered channels: ' + json.dumps(details, separators=(',', ':')) +
+        fixed += ('\nRegistered channels (topics.list shows folders):' +
+                  ''.join('\n- %s %s' % (item['id'], item['name']) for item in visible) +
                   '\nConnected agents: ' + ', '.join(parent.connected_agents(store)))
-        from .close_saves import scratch
+        from .workspaces import scratch
         fixed += '\nChat scratch: ' + str(scratch(store, topic=topic, create=create_scratch))
     return fixed
 

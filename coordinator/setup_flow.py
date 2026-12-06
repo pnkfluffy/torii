@@ -239,8 +239,6 @@ def migrate(store, old, new):
     store.db.execute('PRAGMA defer_foreign_keys=ON')
     prefix = str(old) + ':'
     tables = ('tasks', 'workers', 'messages', 'outbox', 'attachments', 'envelopes', 'problems', 'waits')
-    if store._columns('code_requests'):
-        tables += ('code_requests',)
     for topic in [row for row in store.topics() if row['chat'] == old]:
         target = str(new) + ':' + str(topic['thread'])
         for table in tables:

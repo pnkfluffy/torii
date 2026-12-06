@@ -5,12 +5,25 @@ import json
 import uuid
 
 
+CODEX_FAILURES = {'usageLimitExceeded': 'quota_limited', 'serverOverloaded': 'overloaded',
+                  'internalServerError': 'overloaded', 'responseStreamDisconnected': 'overloaded',
+                  'httpConnectionFailed': 'overloaded', 'responseStreamConnectionFailed': 'overloaded',
+                  'contextWindowExceeded': 'context_overflow', 'unauthorized': 'auth_failed',
+                  'modelNotFound': 'model_unavailable'}
+
 class SecretDeliveryRefused(ValueError):
     """A values-free explanation of why the native process cannot receive job secrets safely."""
 
 
 def steer_wire(message_id):
     return str(uuid.uuid5(uuid.NAMESPACE_URL, 'torii-steer:' + message_id))
+
+
+async def _wait_for_step(awaitable, timeout, step):
+    try:
+        return await asyncio.wait_for(awaitable, timeout)
+    except asyncio.TimeoutError as error:
+        raise asyncio.TimeoutError(step) from error
 
 
 class RunControl:
@@ -55,6 +68,9 @@ class RunControl:
     async def steer(self, message_id, prompt):
         return await self._deliver(message_id, prompt, goal=False)
 
+    def forget_receipt(self, message_id):
+        self._receipts.pop(message_id, None)
+
     async def goal(self, message_id, condition):
         return await self._deliver(message_id, condition, goal=True)
 
@@ -97,7 +113,7 @@ class RunControl:
 class NativeProtocol:
     def __init__(self, provider, process, control, session_id, observe_session, persistent=False,
                  on_control_request=None, on_handoff=None, initial_goal=None, reattaching=False, secret_names=(),
-                 goals_enabled=True):
+                 goals_enabled=True, goal_after_turn=None):
         self.provider = provider
         self.process = process
         self.control = control
@@ -137,6 +153,9 @@ class NativeProtocol:
         self.goal_restart = None
         self.activated_goal = None
         self.turn_available = asyncio.Event()
+        self.goal_after_turn = goal_after_turn
+        self.goal_next = False
+        self.turn_ended = asyncio.Event()
 
     async def wait_input_closed(self):
         try:
@@ -195,9 +214,8 @@ class NativeProtocol:
             timeout = self.control.receipt_timeout if method == 'turn/steer' else max(10, self.control.receipt_timeout)
             if method in ('initialize', 'thread/start', 'thread/resume'):
                 timeout *= 10
-            if old is not None:
-                return await asyncio.wait_for(asyncio.shield(future), timeout)
-            return await asyncio.wait_for(self.exchange(event, future), timeout)
+            pending = asyncio.shield(future) if old is not None else self.exchange(event, future)
+            return await _wait_for_step(pending, timeout, method)
         finally:
             self.settle_future(future)
             self.requests.pop(request_id, None)
@@ -210,8 +228,8 @@ class NativeProtocol:
     async def start(self, prompt, cwd, fresh, model, developer_instructions=None, thread_options=None, goal_only=False):
         if self.provider == 'claude':
             if not self.process.written_lines():
-                await asyncio.wait_for(self.write(self.user(str(uuid.uuid4()), prompt)),
-                                       max(10, self.control.receipt_timeout))
+                await _wait_for_step(self.write(self.user(str(uuid.uuid4()), prompt)),
+                                     max(10, self.control.receipt_timeout), 'send initial Claude prompt')
             return
         if not self.initialized:
             await self.request('initialize', {'clientInfo': {'name': 'torii', 'version': '1'}})
@@ -257,7 +275,8 @@ class NativeProtocol:
                 await self.get_goal()
             self.start_finished.set()
             if self.goal_active() and self.turn_id is None and not self.terminal:
-                await asyncio.wait_for(self.turn_available.wait(), max(10, self.control.receipt_timeout))
+                await _wait_for_step(self.turn_available.wait(), max(10, self.control.receipt_timeout),
+                                     'wait for goal turn to start')
             if self.reattaching and self.turn_id is None and not self.goal_active():
                 self.terminal = True
                 self.control.close()
@@ -454,6 +473,13 @@ class NativeProtocol:
             self.closed = True
             self.process.stdin.close()
 
+    def end_input(self):
+        """Close a one-shot run whose held goal turn will not run."""
+        if not self.persistent and not self.background and not self.unstarted:
+            self.terminal = True
+            self.control.close()
+            self.finish_input()
+
     def outcome(self, wire_id, state):
         message_id = self.wires.get(wire_id)
         if message_id is not None and self.control.on_outcome is not None:
@@ -488,6 +514,8 @@ class NativeProtocol:
                 if future is not None and not future.done() and self.terminal:
                     self.terminal = False
                     self.control.bind(self.steer)
+                if str((event.get('message') or {}).get('content')).startswith('/goal '):
+                    self.goal_next = False
                 self.started(event.get('uuid'))
             if event.get('type') == 'command_lifecycle':
                 wire_id = event.get('command_uuid')
@@ -511,10 +539,15 @@ class NativeProtocol:
                 self.background = tasks
             if event.get('type') == 'result':
                 failed = event.get('is_error') or event.get('subtype') != 'success'
-                if not self.persistent and (failed or not self.background and not self.unstarted):
+                from .lifecycle import result_line
+                if self.goal_after_turn is not None and not self.turn_ended.is_set():
+                    self.goal_next = (not failed and result_line({'text': event.get('result')}) not in ('done', 'blocked')
+                                      and self.goal_after_turn())
+                if not self.persistent and not self.goal_next and (failed or not self.background and not self.unstarted):
                     self.terminal = True
                     self.control.close()
                     self.finish_input()
+                self.turn_ended.set()
             return event
         if 'id' in event and ('result' in event or 'error' in event):
             result = event.get('result')
@@ -616,10 +649,10 @@ class NativeProtocol:
             if turn.get('status') == 'completed':
                 return {'type': 'turn.completed', **scope}
             error = turn.get('error') or {}
-            quota = error.get('codexErrorInfo') == 'usageLimitExceeded'
-            return {'type': 'turn.failed', **scope,
-                    'error': {'codex_error_info': 'usage_limit_exceeded' if quota else None,
-                              'detail': json.dumps(error) if error else None}}
+            info = error.get('codexErrorInfo')
+            name = next(iter(info), None) if isinstance(info, dict) else info
+            code = CODEX_FAILURES.get(name, 'provider_error') if isinstance(name, str) else 'provider_error'
+            return {'type': 'turn.failed', **scope, 'error': {'code': code, 'detail': json.dumps(error) if error else None}}
         elif method == 'account/rateLimits/updated':
             return {'rate_limits': params.get('rateLimits') or {}}
         elif method in ('thread/goal/updated', 'thread/goal/cleared'):
@@ -634,9 +667,16 @@ class NativeProtocol:
         task.add_done_callback(self._tasks.discard)
         return task
 
+    async def goal_due(self):
+        """Wait for the first turn to end; True when the held goal must still run."""
+        await self.turn_ended.wait()
+        due, self.goal_next = self.goal_next and not self.terminal and not self.closed, False
+        return due
+
     def disconnect(self, preserve_control=False):
         self.closed = True
         self.turn_available.set()
+        self.turn_ended.set()
         if not preserve_control:
             self.control.close()
         for wire_id in list(self.unstarted):

@@ -31,8 +31,11 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         return ['\n\n'.join(part['text'] for part in call['message']['params']['prompt'])
                 for call in self.t.calls() if call['message'].get('method') == 'session/prompt']
 
-    async def recheck(self, when):
+    async def recheck(self, when, *, credit_probe=None):
         with patch('coordinator.opencode_runtime.time.time', return_value=when):
+            if credit_probe is not None:
+                with patch.object(opencode_subscription, 'probe_credit', return_value=credit_probe):
+                    await opencode_subscription.probe_credit_due(self.store)
             await self.service.workers_once()
             await asyncio.wait_for(asyncio.gather(*self.service.worker_tasks.values()), 30)
 
@@ -68,8 +71,35 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(block['until'] - block['observed_at'], 300)
         self.assertEqual(len(self.notices()), 2)
 
-    async def test_credit_rechecks_keep_one_notice_and_resend_the_brief_with_capped_backoff(self):
-        await self.persistent_refusal(402)
+    async def test_credit_rechecks_keep_one_notice_and_resend_the_brief_after_success(self):
+        self.t.scenario(http_error=402)
+        wid = self.t.spawn(self.task).data['worker']
+        await self.pool.run(self.pool.get(wid), self.store.topic('1:2'))
+        for _ in range(2):
+            block = self.store.get('opencode_account_blocks')['one']
+            await self.recheck(block['until'], credit_probe=False)
+            self.assertEqual(len(self.prompts()), 1)
+            self.assertEqual(len(self.notices()), 1)
+            self.assertEqual((self.pool.get(wid)['status'], self.pool.get(wid)['session']),
+                             ('waiting_for_quota', SESSION_ID))
+        self.t.scenario(history_reply=True)
+        block = self.store.get('opencode_account_blocks')['one']
+        await self.recheck(block['until'], credit_probe=True)
+        done = self.pool.get(wid)
+        self.assertEqual((done['status'], done['session'], done['account_alias']), ('done', SESSION_ID, 'one'))
+        self.assertTrue(json.loads(done['result'])['success'])
+        self.assertEqual(len(self.notices()), 1)
+        first, resumed = self.prompts()
+        self.assertEqual(first.count('short prompt'), 1)
+        self.assertEqual(resumed.count('short prompt'), 1)
+        self.assertIn(LIMIT_CONTINUATION, resumed)
+        self.assertNotIn('one', self.store.get('opencode_account_blocks'))
+        self.t.scenario(http_error=402)
+        second = self.t.spawn(self.task).data['worker']
+        await self.pool.run(self.pool.get(second), self.store.topic('1:2'))
+        block = self.store.get('opencode_account_blocks')['one']
+        self.assertEqual(block['until'] - block['observed_at'], 300)
+        self.assertEqual(len(self.notices()), 2)
 
     async def test_weekly_rechecks_keep_one_notice_and_resend_the_brief_with_capped_backoff(self):
         body = dict(test_opencode_runtime.WEEKLY_REFUSAL)
@@ -102,8 +132,8 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.store.db:
             self.store.db.execute("UPDATE workers SET prompt=prompt || ? WHERE id=?",
                                   ('\n\nFollow-up:\nUse the blue option.', wid))
-        for index in range(2):
-            await self.recheck(self.store.get('opencode_account_blocks')['one']['until'] + 1)
+        for _ in range(2):
+            await self.recheck(self.store.get('opencode_account_blocks')['one']['until'] + 1, credit_probe=True)
         first, *rechecks = self.prompts()
         self.assertNotIn('Use the blue option.', first)
         self.assertEqual(len(rechecks), 2)

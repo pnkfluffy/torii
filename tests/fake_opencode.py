@@ -148,7 +148,7 @@ def main():
                scenario.get('parts', [{'type': 'text', 'text': ''.join(scenario.get('chunks', ['fresh ', 'answer'])),
                                        'time': {'start': 1, 'end': 2}}]))
         reply(event, {'stopReason': scenario.get('stop_reason', 'cancelled' if scenario.get('stream_incomplete') else 'end_turn'),
-                      'usage': {'inputTokens': 123, 'outputTokens': 45, 'cachedReadTokens': 67}})
+                      'usage': scenario.get('usage', {'inputTokens': 123, 'outputTokens': 45, 'cachedReadTokens': 67})})
 
     for line in sys.stdin:
         event = json.loads(line)
@@ -186,7 +186,8 @@ def main():
             sessions.setdefault(sid, []).append(text)
             save_sessions()
             record(sid, {}, [{'type': 'text', 'text': text}], role='user')
-            for tool_call in scenario.get('tool_calls', []):
+            tool_calls = json.loads((here / 'scenario.json').read_text()).get('tool_calls', [])
+            for tool_call in tool_calls:
                 update(sid, tool_call)
             if scenario.get('compaction'):
                 update(sid, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'fake compaction'}})
@@ -228,7 +229,7 @@ for (const error of input.errors) {
                                 'responseBody': scenario.get('response_body', '')}}}
                 info['error'] = scenario.get('saved_error', info['error'])
                 record(event['params']['sessionId'], info)
-                emit({'id': event['id'], 'error': {'code': -32603, 'message': 'Internal error: ' + scenario.get('error_message', {401: 'Invalid API key provided',
+                emit({'id': event['id'], 'error': {'code': -32603, 'message': 'Internal error: ' + scenario.get('error_message', {400: 'Bad request', 401: 'Invalid API key provided',
                          402: 'Insufficient balance, please top up', 403: 'OpenCode subscription subscription required',
                          429: 'Request capacity exhausted'}[status]),
                      'data': {'service': 'session', 'errorName': 'APIError'}}})

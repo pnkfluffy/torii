@@ -23,7 +23,7 @@ import shutil
 import time
 import uuid
 
-from . import problems
+from . import account_primer, problems
 from .account_status import _terminate, identity_label
 from .accounts import LIMIT_CONTINUATION, _dict, _number, identity_email
 from .providers import RunResult, child_environment
@@ -46,7 +46,6 @@ CODEX_SKILLS_POINTER = (
 )
 
 
-PSTACK = 'pstack@pstack-claude'
 DEFAULT_ALIAS = 'codex'
 CODEX_SWITCH_THRESHOLD = 0.99
 THREADS = ('sessions', 'archived_sessions', 'thread-writer-locks')
@@ -57,7 +56,6 @@ SCRATCH = frozenset({'auth.json', 'installation_id', 'models_cache.json', 'versi
                      '.tmp', 'shell_snapshots', 'plugins'})
 INHERITED = ('CODEX_HOME', 'CODEX_SQLITE_HOME', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN')
 WINDOWS = ('five_hour', 'seven_day')
-WINDOW_NAMES = {'five_hour': '5-hour', 'seven_day': 'weekly'}
 DAY_MINUTES = 24 * 60
 REFRESH_SECONDS = 300
 REFRESH_RETRY_SECONDS = 30
@@ -150,7 +148,7 @@ def plan_label(plan):
 
 
 def _windows(limits):
-    """Usage windows of one Codex rate-limit snapshot, named by length. App-server and rollout spellings both work."""
+    """Read short and long Codex usage windows from app-server or rollout data."""
     limits = _dict(limits)
     windows = {}
     for key in ('primary', 'secondary'):
@@ -159,7 +157,7 @@ def _windows(limits):
         minutes = window.get('windowDurationMins', window.get('window_minutes'))
         if not _number(used) or not _number(minutes):
             continue
-        entry = {'utilization': used}
+        entry = {'utilization': used, 'window_minutes': minutes}
         reset = window.get('resetsAt', window.get('resets_at'))
         if _number(reset):
             entry['resets_at'] = reset
@@ -180,9 +178,26 @@ def full_windows(usage):
             and not (_number(window.get('resets_at')) and window['resets_at'] <= now)]
 
 
+def window_name(key, window, *, reset=False):
+    minutes = window.get('window_minutes')
+    if not _number(minutes):
+        minutes = 7 * DAY_MINUTES if key == 'seven_day' else 300
+    if minutes == 7 * DAY_MINUTES:
+        return 'week' if reset else 'weekly'
+    if minutes == 30 * DAY_MINUTES:
+        return 'month' if reset else 'monthly'
+    if minutes % DAY_MINUTES == 0:
+        name = f'{minutes / DAY_MINUTES:g}-day'
+    elif minutes % 60 == 0:
+        name = f'{minutes / 60:g}-hour'
+    else:
+        name = f'{minutes:g}-minute'
+    return name + ' window' if reset else name
+
+
 def usage_line(usage):
     from .controls import resets
-    return '; '.join('%s %d%% used, %s' % (WINDOW_NAMES[key], math.floor(window['utilization']),
+    return '; '.join('%s %d%% used, %s' % (window_name(key, window), math.floor(window['utilization']),
                                             resets(window.get('resets_at')))
                      for key, window in ((key, _dict(usage.get(key))) for key in WINDOWS)
                      if _number(window.get('utilization')))
@@ -430,15 +445,13 @@ def discover_codex_accounts(store):
     return accounts
 
 
-async def refresh_codex_accounts(store, collect=None):
+async def refresh_codex_accounts(store, collect=None, binary='codex', aliases=None):
     """Update each checked account's snapshot. A failed check keeps the dated prior usage."""
-    if collect is None:
-        async def collect(account):
-            return await collect_codex_status(account)
+    collect = collect or (lambda account: collect_codex_status(account, binary))
     failed = False
     broker = CodexBroker(store)
     for alias, account in list(broker.accounts().items()):
-        if not account.get('enabled') and not account.get('awaiting_login'):
+        if not account.get('enabled') and not account.get('awaiting_login') or aliases is not None and alias not in aliases:
             continue
         snapshot = await collect(account)
         failed = failed or ('error' in snapshot and (account.get('enabled') is True
@@ -476,6 +489,8 @@ async def refresh_codex_accounts(store, collect=None):
                 store.put('codex_accounts', accounts)
             if 'usage' in snapshot:
                 broker.notify_limit(alias)
+        await account_primer.after_refresh(store, 'codex', alias, saved, snapshots[alias],
+                                           lambda: refresh_codex_accounts(store, collect, binary, [alias]), binary)
     return failed
 
 
@@ -486,7 +501,7 @@ async def monitor_codex_accounts(store, binary='codex'):
     while True:
         request = store.get('codex_account_status_refresh_requested', 0) or 0
         if time.monotonic() >= next_refresh or request > completed_request:
-            failed = await refresh_codex_accounts(store, lambda account: collect_codex_status(account, binary))
+            failed = await refresh_codex_accounts(store, lambda account: collect_codex_status(account, binary), binary)
             failures = failures + 1 if failed else 0
             completed_request = request
             next_refresh = time.monotonic() + (min(REFRESH_SECONDS, REFRESH_RETRY_SECONDS * 2 ** (failures - 1))

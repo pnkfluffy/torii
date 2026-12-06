@@ -95,8 +95,8 @@ class CopiedMcpServer:
 
 def retained_tool_arguments(folder):
     arguments = {
-        'followup_propose': {'parent': 999999, 'title': 'Later', 'why': 'Needed'},
-        'followup_ready': {},
+        'open_list': {},
+        'open_dismiss': {'item': 999999, 'why': 'Not needed'},
         'keep_save': {'path': str(folder / 'missing'), 'reason': 'Proof', 'task': 1},
         'keep_drop': {'id': 'missing'},
         'telegram_send': {'topic': '1:2', 'text': 'Report', 'task': 1, 'image': str(folder / 'image.png')},
@@ -112,6 +112,7 @@ def retained_tool_arguments(folder):
         'pending_fire': {'wait': 2, 'message': 1},
         'pending_cancel': {'wait': 2, 'reason': 'No longer needed'},
         'tasks_stale': {'hours': 1000000},
+        'decisions_search': {'query': 'hour'},
         'worktree_create': {'task': 2},
         'workers_spawn': {'task': 1, 'kind': 'general', 'prompt': 'Build'},
         'workers_steer': {'worker': 1, 'prompt': 'Continue'},
@@ -189,6 +190,28 @@ def seed_retained_tools(server, folder):
 
 
 class McpRetainedCodeTests(unittest.TestCase):
+    def test_keep_save_copies_file_after_source_swap(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        server = CopiedMcpServer(root)
+        self.addCleanup(server.close)
+        folder = root / 'data'
+        seed_retained_tools(server, folder)
+        server.start()
+        self.assertIn('result', server.request('initialize'))
+        for path in (server.root / 'coordinator').glob('*.py'):
+            path.write_text("raise ImportError('source replaced during deploy')\n")
+        for cache in (server.root / 'coordinator').rglob('__pycache__'):
+            shutil.rmtree(cache)
+        reply = server.request('tools/call', {'name': 'keep_save', 'arguments': {
+            'path': str(folder / 'image.png'), 'reason': 'Proof', 'task': 1}})
+        self.assertIn('result', reply)
+        self.assertFalse(reply['result']['isError'], reply)
+        text = reply['result']['content'][0]['text'].rsplit('\n', 1)[0]
+        self.assertTrue(text.startswith('Saved dir:'), text)
+        self.assertEqual(Path(text[len('Saved dir:'):]).read_bytes(), b'image')
+
     def test_first_tool_calls_keep_startup_code_after_source_swap(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -222,7 +245,7 @@ class McpRetainedCodeTests(unittest.TestCase):
                             self.assertFalse(expected['result'].get('isError', False), expected)
                             data = json.loads(expected['result']['content'][0]['text'].rsplit('\n', 1)[1])
                             if name == 'pending_list':
-                                self.assertEqual(([item['id'] for item in data['waits']], data['held']), ([1], []))
+                                self.assertEqual([item['id'] for item in data['waits']], [1])
                             else:
                                 self.assertEqual(data['id'], 1 if name == 'tasks_wait' else 2)
                         if name in ('tasks_get', 'workers_spawn'):
@@ -235,7 +258,6 @@ class McpRetainedCodeTests(unittest.TestCase):
                                 if 'scratch' in data:
                                     self.assertEqual(data['scratch'], str(server.store.directory / 'scratch/task-1'))
                                     data['scratch'] = '<scratch>'
-                                data['journal'] = '<journal>'
                                 content['text'] = text + '\n' + json.dumps(data, separators=(',', ':'))
                         if name == 'tasks_note':
                             for response in (expected, actual):
@@ -243,14 +265,13 @@ class McpRetainedCodeTests(unittest.TestCase):
                                 text, payload = content['text'].rsplit('\n', 1)
                                 data = json.loads(payload)
                                 data['at'] = '<time>'
-                                data['journal'] = '<journal>'
                                 content['text'] = text + '\n' + json.dumps(data, separators=(',', ':'))
                         if name == 'policy_show':
                             for response, server in ((expected, before), (actual, swapped)):
                                 content = response['result']['content'][0]
                                 content['text'] = re.sub(r'^Torii\.md: \d+ bytes', 'Torii.md: <bytes>', content['text'].replace(
                                     str(server.root), '<root>').replace(str(server.store.directory), '<state>').replace(
-                                    '/swapped/', '/<side>/').replace('/original/', '/<side>/'))
+                                    '/swapped/', '/<side>/').replace('/original/', '/<side>/'), flags=re.M)
                         self.assertEqual(actual, expected)
                         self.assertIsNone(swapped.process.poll())
                         self.assertIn('result', swapped.request('initialize'))
@@ -379,7 +400,7 @@ class McpTests(unittest.TestCase):
                                  (directory,))
             task = store.task_create('1:2', 'Finish this', finish='merged', worktree=directory)
             request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
-                'name': 'tasks_update', 'arguments': {'task': task['id'], 'status': 'done', 'summary': 'Closed in test.',
+                'name': 'tasks_update', 'arguments': {'task': task['id'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': [],
                     'pr': 'https://github.com/example/project/pull/12'}}}
             target = StringIO()
             with patch.object(control_api, 'call', side_effect=AssertionError('sync control call')), \
@@ -660,6 +681,15 @@ class McpTests(unittest.TestCase):
 
 
 class McpSchemaTests(unittest.TestCase):
+    def test_tasks_wait_lists_trigger_fields_without_worker_fields(self):
+        tool = next(tool for tool in tools_list() if tool['name'] == 'tasks_wait')
+        schema = tool['inputSchema']
+        self.assertEqual(set(schema['properties']), {
+            'task', 'topic', 'kind', 'ask', 'job', 'on', 'at', 'key', 'buttons',
+            'pr', 'until', 'commit', 'signal', 'next', 'watch',
+        })
+        self.assertFalse(schema['additionalProperties'])
+
     def test_tasks_update_lists_optional_note(self):
         tool = next(tool for tool in tools_list() if tool['name'] == 'tasks_update')
         schema = tool['inputSchema']
@@ -823,10 +853,10 @@ class ToolSetTests(unittest.TestCase):
             'accounts_list', 'account_current', 'account_show', 'policy_show', 'projects_list',
             'secret_ask', 'secret_list', 'secret_rotate', 'secret_revoke', 'problems_list', 'problems_summary',
             'tasks_stale', 'account_use', 'accounts_claude_auto', 'account_redeem', 'topic_create', 'topic_close', 'model_parent', 'policy_chat',
-            'tasks_wait', 'pending_list', 'pending_fire', 'pending_cancel', 'followup_propose', 'followup_ready', 'events_post',
+            'tasks_wait', 'pending_list', 'pending_fire', 'pending_cancel', 'open_list', 'open_dismiss', 'events_post', 'decisions_search',
             'loadout_show', 'loadout_swap', 'loadout_unswap'}
             | ({'trash_move'} if extension.available('trash_move') else set()))
-        self.assertEqual(len(names), 49 + extension.available('trash_move'))
+        self.assertEqual(len(names), 50 + extension.available('trash_move'))
         for op_id in mcp.READ_OPS:
             self.assertEqual(control_api.BY_ID[op_id].kind, control_api.READ)
 
@@ -902,3 +932,81 @@ class ToolSetTests(unittest.TestCase):
         self.assertEqual([task['topic'] for task in self.store.tasks_list()], ['1:3'])
         listed = self.call('tasks_list', {'topic': '1:2'})
         self.assertIn('No jobs.', listed['content'][0]['text'])
+
+
+    def audit(self):
+        calls = [tuple(row) for row in self.store.db.execute('SELECT op,state,process,topic FROM cli_calls ORDER BY id')]
+        found = [tuple(row) for row in self.store.db.execute('SELECT area,code,detail,topic FROM problems ORDER BY id')]
+        return calls, found
+
+    def tool(self, name, arguments, run=mcp.dispatch):
+        request = {'method': 'tools/call', 'params': {'name': name, 'arguments': arguments}}
+        reply = run(self.store, request, topic='1:2')
+        return asyncio.run(reply) if asyncio.iscoroutine(reply) else reply
+
+    def test_refused_mcp_writes_are_kept_in_cli_calls_and_problems_without_arguments(self):
+        refused = self.tool('tasks_create', {'title': 'Plan PRIVATE-PROMPT-BODY'})
+        self.assertTrue(refused['isError'])
+        spawned = self.tool('workers_spawn', {'task': 999, 'kind': 'design', 'prompt': 'PRIVATE-PROMPT-BODY'},
+                            mcp.dispatch_async)
+        self.assertTrue(spawned['isError'])
+        calls, found = self.audit()
+        self.assertEqual(calls, [('tasks.create', 'refused', 'mcp', '1:2'), ('workers.spawn', 'refused', 'mcp', '1:2')])
+        self.assertEqual([(area, code, topic) for area, code, _, topic in found],
+                         [('mcp', 'write-refused', '1:2')] * 2)
+        self.assertTrue(found[0][2].startswith('op=tasks.create '))
+        self.assertIn(refused['content'][0]['text'].split('\n')[0], found[0][2])
+        self.assertTrue(found[1][2].startswith('op=workers.spawn '))
+        self.assertNotIn('PRIVATE', ''.join(detail for _, _, detail, _ in found))
+
+    def test_async_refusal_audit_survives_the_rollback(self):
+        async def refused(*args, **kwargs):
+            self.store.put('mcp_uncommitted_test', True)
+            return control_api.Result(False, 'Unknown job.', state='refused')
+        with patch.object(control_api, 'call_async', side_effect=refused):
+            reply = self.tool('tasks_update', {'task': 1}, mcp.dispatch_async)
+        self.assertTrue(reply['isError'])
+        self.assertIsNone(self.store.get('mcp_uncommitted_test'))
+        self.assertEqual(self.audit(), ([('tasks.update', 'refused', 'mcp', '1:2')],
+                                        [('mcp', 'write-refused', 'op=tasks.update Unknown job.', '1:2')]))
+
+    def test_successful_writes_are_kept_and_reads_are_not(self):
+        asked = self.store.message_save('1:2', 'owner', 'Plan it')['id']
+        self.assertFalse(self.tool('tasks_create', {'message': asked, 'title': 'Plan'})['isError'])
+        for name in ('tasks_list', 'settings_show', 'problems_list'):
+            self.assertFalse(self.tool(name, {})['isError'], name)
+        self.assertEqual(self.audit(), ([('tasks.create', 'done', 'mcp', '1:2')], []))
+
+class McpLaunchTests(unittest.TestCase):
+    """Each provider starts the torii MCP server from this checkout, whatever its working directory is."""
+
+    def launches(self, store):
+        from coordinator.codex_session import CodexCoordinatorSession
+        from coordinator.opencode_parent import mcp_servers
+        from coordinator.session import CoordinatorSession
+        claude = json.loads(CoordinatorSession.write_mcp_config(store, 'home').read_text())['mcpServers']['torii']
+        overrides = CodexCoordinatorSession.overrides(store, 'home')
+        codex = {key.rsplit('.', 1)[1]: json.loads(value) for key, value in
+                 (part.split('=', 1) for part in overrides[1::2]) if key in ('mcp_servers.torii.command', 'mcp_servers.torii.args')}
+        opencode = mcp_servers(store, 'home', store.directory / 'ready')[0]
+        return {'claude': claude, 'codex': codex, 'opencode': opencode}
+
+    def test_mcp_server_ignores_a_coordinator_package_in_the_provider_working_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory) / 'worktree'
+            (tree / 'coordinator').mkdir(parents=True)
+            marker = Path(directory) / 'branch-code-ran'
+            (tree / 'coordinator' / '__init__.py').write_text('')
+            (tree / 'coordinator' / '__main__.py').write_text('open(%r, "w").close()\n' % str(marker))
+            store = Store(Path(directory) / 'state')
+            self.addCleanup(store.close)
+            env = {name: value for name, value in os.environ.items() if name != 'PYTHONPATH'}
+            env['PYTHONPYCACHEPREFIX'] = str(Path(directory) / 'bytecode')
+            request = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}) + '\n'
+            for provider, server in self.launches(store).items():
+                with self.subTest(provider=provider):
+                    completed = subprocess.run([server['command'], *server['args']], cwd=tree, env=env, input=request,
+                                               capture_output=True, text=True, timeout=120)
+                    self.assertFalse(marker.exists(), 'the worktree coordinator package ran')
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    self.assertTrue(json.loads(completed.stdout.splitlines()[0])['result']['tools'])

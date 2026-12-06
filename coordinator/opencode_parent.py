@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 
-from . import native_ids, opencode_accounts, opencode_subscription, opencode_recovery, opencode_runtime, parent_state, problems, reactions
+from . import native_ids, opencode_accounts, opencode_subscription, opencode_recovery, opencode_runtime, parent_replies, parent_state, problems, reactions
 from .acp_protocol import AcpProtocol
 from .native_protocol import RunControl
 from .policy import chat_policy
@@ -30,7 +30,7 @@ def mcp_servers(store, topic, ready):
     defaults = {name: str(Path.home() / folder) if folder is not None else tempfile.gettempdir()
                 for name, (_, folder) in opencode_runtime.PRIVATE_FOLDERS.items()}
     return [{'name': 'torii', 'command': sys.executable,
-             'args': ['-m', 'coordinator', '--state-dir', str(store.directory), 'mcp', '--topic=' + topic],
+             'args': [str(Path(__file__).resolve().parents[1] / 'scripts' / 'torii-cli.py'), '--state-dir', str(store.directory), 'mcp', '--topic=' + topic],
              'env': [{'name': 'PYTHONPATH', 'value': str(Path(__file__).resolve().parents[1])},
                      {'name': 'TORII_MCP_READY', 'value': str(ready)},
                      *[{'name': name, 'value': os.environ.get(name) or value} for name, value in defaults.items()]]}]
@@ -63,6 +63,7 @@ def fingerprint(store, root, alias, account, binary, prompt, config, servers):
 
 
 class AcpParentSession:
+    retries_in_place = True
     _track = parent_state.track
     restarted_prompt = staticmethod(parent_state.restarted_prompt)
 
@@ -87,8 +88,7 @@ class AcpParentSession:
         self.control = RunControl(self.control.receipt_timeout)
 
     def _prompt_started(self, turn, wires):
-        from .parent_replies import started
-        started(self, turn, {row for wire in wires for row in self._rows.get(wire, ())})
+        parent_replies.started(self, turn, {row for wire in wires for row in self._rows.get(wire, ())})
 
     def _separate_prompt(self, wire):
         return self.store.db.execute('SELECT 1 FROM messages WHERE id=? AND batch_id IS NOT NULL',
@@ -305,8 +305,8 @@ class OpenCodeParentSession(AcpParentSession):
         except BaseException:
             if (attached and attached['state'] == 'exited' and
                     opencode_recovery.state(store, key).get('phase') == 'catchup'):
-                opencode_recovery.failed(store, key, session.session_id, 'disconnected',
-                    'The fresh catch-up host exited while Torii was offline.', session._turn_rows, session._turn_owner)
+                opencode_recovery.failed(session, 'disconnected', 'The fresh catch-up host exited while Torii was offline.',
+                                         session._turn_rows, session._turn_owner)
                 session._track(set())
             await session._close_attempt()
             parent_state._active_clients.discard(client_key)
@@ -336,16 +336,22 @@ class OpenCodeParentSession(AcpParentSession):
                         [{'type': 'tool_use', 'name': 'mcp__torii__' + name[len('torii_'):]}])
         elif kind == 'turn.completed':
             rows = {row for wire in event['messages'] for row in self._rows.get(wire, ())}
+            failure = event.get('failure')
+            if not (replay or failure or self._stopping) and opencode_runtime.truncated(self.root, self.session_id,
+                    event.get('usage'), (opencode_accounts.accounts(self.store).get(self.account_alias) or {}).get('output')):
+                failure = 'max_tokens'
             with self.store.db:
+                self.store.settle_restart_notices(rows)
                 opencode_recovery.completed(self.store, self.key, rows)
                 if not replay:
-                    if not self._stopping:
-                        from .parent_replies import completed
-                        completed(self, event['turn_id'], rows, event.get('text') or '')
+                    if not self._stopping and failure:
+                        parent_replies.failed(self, event['turn_id'], rows, failure)
+                    elif not self._stopping:
+                        parent_replies.completed(self, event['turn_id'], rows, event['text'], used_tools=event['used_tools'])
                     reactions.finish_turn(self.store, rows)
                     blocks = self.store.get('opencode_account_blocks', {}) or {}
                     block = blocks.get(self.account_alias) or {}
-                    if block and block.get('until', 0) <= time.time():
+                    if block and (opencode_subscription.credit_held(block) or block.get('until', 0) <= time.time()):
                         blocks.pop(self.account_alias)
                         self.store.put('opencode_account_blocks', blocks)
                 self._track(self._turn_rows - rows)
@@ -394,6 +400,8 @@ class OpenCodeParentSession(AcpParentSession):
             saved = opencode_runtime.records(self.root, self.session_id)
             info = saved[0] if saved is not None else {}
             data = (info.get('error') or {}).get('data') or {}
+            if not self._provider_error and self._failure in ('provider_error', 'context_overflow'):
+                self._failure = opencode_recovery.classify(opencode_recovery.provider_error(info.get('error') or {}), self._failure)
             retry_at = opencode_runtime.parent_retry_at(info)
             reset_at = self._provider_error.get('reset_at')
             if (self._failure == 'usage_limited' and type(reset_at) in (int, float) and
@@ -419,9 +427,8 @@ class OpenCodeParentSession(AcpParentSession):
                             self.store.put('opencode_account_blocks', blocks)
         if self.process.returncode is not None and self._turn_rows and not self.rejected:
             if not self._stopping:
-                opencode_recovery.failed(self.store, self.key, self.session_id,
-                    self._failure or 'disconnected', self._failure_detail or 'OpenCode stopped before the turn finished.',
-                    self._turn_rows, self._turn_owner)
+                opencode_recovery.failed(self, self._failure or 'disconnected', self._failure_detail or
+                                         'OpenCode stopped before the turn finished.', self._turn_rows, self._turn_owner)
             else:
                 self._settle(self._turn_rows)
             self._track(set())
@@ -453,10 +460,12 @@ class OpenCodeParentSession(AcpParentSession):
 
     def movable(self):
         return (parent_state.selection_changed(self) or self.stale or self.outdated or
-                self.account_alias != opencode_accounts.active(self.store))
+                self.account_alias != opencode_accounts.active(self.store) or
+                opencode_subscription.credit_held(opencode_subscription.account_block(self.store, self.account_alias)))
 
     def transcript_receipts(self, path, rows):
-        return opencode_runtime.parent_receipts(Path(path).parents[2], self.session_id, rows)
+        return opencode_runtime.parent_receipts(Path(path).parents[2], self.session_id, rows,
+                                                all_sessions=not self.switched)
 
     def _settle(self, rows):
         parent_state.settle(self.store, self.key, rows,

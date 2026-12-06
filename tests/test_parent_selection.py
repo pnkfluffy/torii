@@ -1,10 +1,8 @@
 import asyncio
-import hashlib
 import json
 import logging
 from pathlib import Path
 import sqlite3
-import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -16,164 +14,9 @@ from coordinator import control_api, parent, parent_state
 from coordinator.providers import ProviderRunner
 from coordinator.service import Service
 from coordinator.store import Store
-from tests.support import expected_codex_skills_pointer, isolate_shared_mcp_home, origin_codex_skills_pointer, plain, read_jsonl, settle, stop_test_hosts, until
+from tests.support import isolate_shared_mcp_home, plain, read_jsonl, settle, stop_test_hosts, until
 from tests.test_codex_parent import APP_SERVER
 from tests.test_parent_turns import FAKE
-
-
-ORIGIN_MAIN_DEFAULTS = {'controls': [{'data': {'parent_selection': {'model': 'test-astra', 'provider': 'codex'}},
-               'ok': True,
-               'params': {'model': 'test-astra', 'provider': 'codex'},
-               'revision': 1,
-               'state': 'done',
-               'stored': {'model': 'test-astra', 'provider': 'codex'},
-               'text': 'Parent chats: codex test-astra. Active turns and native background tasks settle '
-                       'before a change. Worker settings stay unchanged.'},
-              {'data': None,
-               'ok': False,
-               'params': {'provider': 'codex'},
-               'revision': 1,
-               'state': 'refused',
-               'stored': {'model': 'test-astra', 'provider': 'codex'},
-               'text': 'Supply both provider and model, or omit both for automatic parent selection.'},
-              {'data': None,
-               'ok': False,
-               'params': {'model': 'test-astra'},
-               'revision': 1,
-               'state': 'refused',
-               'stored': {'model': 'test-astra', 'provider': 'codex'},
-               'text': 'Supply both provider and model, or omit both for automatic parent selection.'},
-              {'data': None,
-               'ok': False,
-               'params': {'model': 'x', 'provider': 'other'},
-               'revision': 1,
-               'state': 'refused',
-               'stored': {'model': 'test-astra', 'provider': 'codex'},
-               'text': 'Send claude, codex or opencode for provider.'},
-              {'data': {'parent_selection': {'model': 'claude-opus-5-5', 'provider': 'claude'}},
-               'ok': True,
-               'params': {'model': 'claude-opus-5-5', 'provider': 'claude'},
-               'revision': 2,
-               'state': 'done',
-               'stored': {'model': 'claude-opus-5-5', 'provider': 'claude'},
-               'text': 'Parent chats: claude claude-opus-5-5. Active turns and native background tasks '
-                       'settle before a change. Worker settings stay unchanged.'},
-              {'data': {'parent_selection': None},
-               'ok': True,
-               'params': {},
-               'revision': 3,
-               'state': 'done',
-               'stored': None,
-               'text': 'Parent chats: automatic provider and model selection. Active turns and native '
-                       'background tasks settle before a change. Worker settings stay unchanged.'}],
- 'claude': {'argv': ['@ROOT@/claude',
-                     '--print',
-                     '--verbose',
-                     '--output-format',
-                     'stream-json',
-                     '--input-format',
-                     'stream-json',
-                     '--replay-user-messages',
-                     '--dangerously-skip-permissions',
-                     '--model',
-                     'claude-opus-5-5',
-                     '--effort',
-                     'max',
-                     '--settings',
-                     '@SETTINGS@',
-                     '--session-id',
-                     '@SESSION@',
-                     '--append-system-prompt',
-                     'policy\nKeep your memory index at or below 40 lines. If it exceeds 40 lines, trim the index without deleting memory notes.\n\nCurrent usage policy:\nowner policy',
-                     '--system-prompt-snapshot',
-                     'off',
-                     '--disallowedTools',
-                     'SendUserFile',
-                     '--mcp-config',
-                     '@ROOT@/state/coordinator-mcp-@HOME_SCOPE@.json'],
-            'content': {'cli': {'binary': 'fixture-cli'},
-                        'effort': 'max',
-                        'flags': ['--system-prompt-snapshot', 'off', '--disallowedTools', 'SendUserFile'],
-                        'instructions': 'policy\nKeep your memory index at or below 40 lines. If it exceeds 40 lines, trim the index without deleting memory notes.\n',
-                        'mcp_configs': ['@MCP_HASH@'],
-                        'model': 'claude-opus-5-5',
-                        'settings': '@SETTINGS@',
-                        'tools': 'fixture-tools'},
-            'mcp': {'mcpServers': {'torii': {'args': ['-m',
-                                                      'coordinator',
-                                                      '--state-dir',
-                                                      '@ROOT@/state',
-                                                      'mcp', '--topic=home'],
-                                             'command': '@PYTHON@',
-                                             'env': {'PYTHONPATH': '@REPO@'}}}},
-            'mcp_raw': '{"mcpServers": {"torii": {"command": "@PYTHON@", "args": ["-m", "coordinator", '
-                       '"--state-dir", "@ROOT@/state", "mcp", "--topic=home"], "env": {"PYTHONPATH": "@REPO@"}}}}',
-            'selection_changed': [False, False, True, False, True, False, True, True],
-            'settings': {'ultracode': False,
-                         'autoMemoryDirectory': '@ROOT@/state/chats/home/memory',
-                         'claudeMdExcludes': '@EXCLUDES@'}},
- 'codex': {'argv': ['@ROOT@/codex',
-                    '-c',
-                    'model_reasoning_effort="xhigh"',
-                    '-c',
-                    'mcp_servers.torii.command="@PYTHON@"',
-                    '-c',
-                    'mcp_servers.torii.args=["-m", "coordinator", "--state-dir", "@ROOT@/state", "mcp", "--topic=home"]',
-                    '-c',
-                    'mcp_servers.torii.env={"PYTHONPATH" = "@REPO@"}',
-                    '-c',
-                    'mcp_servers.torii.required=true',
-                    '-c',
-                    'mcp_servers.torii.startup_timeout_sec=30',
-                    '-c',
-                    'mcp_servers.torii.default_tools_approval_mode="approve"',
-                    '-c',
-                    'mcp_servers.torii.omit_tools_from=["deferred", "code_mode"]',
-                    '-c',
-                    'skills.include_instructions=false',
-                    'app-server',
-                    '--listen',
-                    'stdio://'],
-           'content': {'binary': '@ROOT@/codex',
-                       'cli': {'binary': 'fixture-cli'},
-                       'effort': 'xhigh',
-                       'instructions': (
-                           'policy\n## Codex skills\n\nSkills: this launch has no list'
-                           " of installed skills, so read a skill's SKILL.md before you use it. If CODEX_HOME is "
-                           'unset, use ~/.codex for the paths below. A skill named <plugin>:<name> is normally at '
-                           '$CODEX_HOME/plugins/cache/<source>/<plugin>/<version>/skills/<name>/SKILL.md; use local if'
-                           ' present, otherwise the newest version (semantic versions, else lexical order). For '
-                           'pstack, <source>/<plugin> is pstack-claude/pstack. Only enabled plugins supply skills; '
-                           'their manifests can set other skill folders. Legacy plugins can also use '
-                           '<version>/.codex-plugin/migrated-command-skills/. Before you start, list existing '
-                           '.agents/skills/ and .codex/skills/ from your project root to your working folder, '
-                           '~/.agents/skills/, $CODEX_HOME/skills/, $CODEX_HOME/skills/.system/, and '
-                           '/etc/codex/skills/. Read the SKILL.md of each skill there that fits your task.'
-                       ),
-                       'model': 'test-codex',
-                       'overrides': ['-c',
-                                     'model_reasoning_effort="xhigh"',
-                                     '-c',
-                                     'mcp_servers.torii.command="@PYTHON@"',
-                                     '-c',
-                                     'mcp_servers.torii.args=["-m", "coordinator", "--state-dir", '
-                                     '"@ROOT@/state", "mcp", "--topic=home"]',
-                                     '-c',
-                                     'mcp_servers.torii.env={"PYTHONPATH" = "@REPO@"}',
-                                     '-c',
-                                     'mcp_servers.torii.required=true',
-                                     '-c',
-                                     'mcp_servers.torii.startup_timeout_sec=30',
-                                     '-c',
-                                     'mcp_servers.torii.default_tools_approval_mode="approve"',
-                                     '-c',
-                                     'mcp_servers.torii.omit_tools_from=["deferred", "code_mode"]',
-                                     '-c',
-                                     'skills.include_instructions=false'],
-                       'tools': 'fixture-tools'},
-           'mcp': None,
-           'mcp_raw': None,
-           'selection_changed': [False, False, True, False, True, False, True, True]}}
 
 
 class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
@@ -289,101 +132,6 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
             result = control_api.call(self.store, 'model.parent', params)
         self.assertTrue(result.ok, result.text)
         return result.data['selection']
-
-    async def test_t1_no_chat_pick_matches_origin_main_launch_and_selection_checks(self):
-        """Compare default launch values with main's per-chat tool-server scope."""
-        from coordinator.session import CoordinatorSession
-        for provider in ('claude', 'codex'):
-            for selected, other_provider in ((False, 'codex'), (True, 'codex'), (False, 'opencode'), (True, 'opencode')):
-                with self.subTest(provider=provider, global_pick=selected, other=other_provider):
-                    self.store.put('coordinator_session', None)
-                    self.store.put('coordinator_provider', provider)
-                    self.store.put('parent_selection', {'provider': provider, 'model': (
-                        'test-codex' if provider == 'codex' else 'claude-opus-5-5')} if selected else None)
-                    self.store.put('account_blocks', {'c': {'reason': 'quota', 'until': time.time() + 3600}}
-                                   if provider == 'codex' else {})
-                    if other_provider == 'opencode':
-                        self.store.put('opencode_enabled', True)
-                        self.store.put('opencode_accounts', {'other': {'model': 'other'}})
-                        self.store.put('opencode_active_account', 'other')
-                        self.pick('other', 'opencode')
-                    else:
-                        self.pick('other', 'codex', 'test-astra', 'low')
-                    self.store.put('coordinator:other_host', {'id': 'other-live', 'provider': 'opencode',
-                                   'account': 'other', 'model': 'other'} if other_provider == 'opencode' else None)
-                    (self.store.directory / 'personal.md').write_text('owner policy')
-                    with patch('coordinator.cli_identity.identity', return_value={'binary': 'fixture-cli'}), \
-                            patch('coordinator.mcp.tools_hash', return_value='fixture-tools'):
-                        session = await parent.start(self.store, self.runner, self.root, 'claude-opus-5-5',
-                                                     'policy', topic='home')
-                    self.parents.append(session)
-                    if provider == 'claude':
-                        self.assertEqual(await session.send(str(uuid.uuid4()), 'ready'), 'received')
-                    await until(session.idle)
-                    reference = ORIGIN_MAIN_DEFAULTS[provider]
-                    def expand(value):
-                        text = json.dumps(value)
-                        for marker, replacement in (('@ROOT@', str(self.root)), ('@REPO@', str(Path(__file__).resolve().parents[1])),
-                                                    ('@PYTHON@', sys.executable), ('@SESSION@', session.session_id),
-                                                    ('@HOME_SCOPE@', hashlib.sha256(b'home').hexdigest()[:16])):
-                            text = text.replace(marker, replacement)
-                        return json.loads(text)
-                    content = expand(reference['content'])
-                    argv = expand(reference['argv'])
-                    if provider == 'codex':
-                        original_note = origin_codex_skills_pointer()
-                        self.assertEqual(content['instructions'].count(original_note), 1)
-                        content['instructions'] = content['instructions'].replace(original_note,
-                            expected_codex_skills_pointer(Path.home(), self.root / 'codex-home'))
-                    if provider == 'claude':
-                        settings = expand(reference['settings'])
-                        settings['claudeMdExcludes'] = [str(directory / name) for directory in Path.home().parents
-                            for name in ('CLAUDE.md', 'CLAUDE.local.md', '.claude/CLAUDE.md')]
-                        settings = json.dumps(settings)
-                        content['settings'] = settings
-                        argv = [settings if item == '@SETTINGS@' else item for item in argv]
-                        expected_mcp = expand(reference['mcp'])
-                        mcp_path = self.store.directory / ('coordinator-mcp-' + hashlib.sha256(b'home').hexdigest()[:16] + '.json')
-                        expected_mcp_raw = expand(reference['mcp_raw'])
-                        self.assertEqual(mcp_path.read_bytes(), expected_mcp_raw.encode())
-                        self.assertEqual(json.loads(expected_mcp_raw), expected_mcp)
-                        content['mcp_configs'] = [hashlib.sha256(expected_mcp_raw.encode()).hexdigest()]
-                        with patch('coordinator.cli_identity.identity', return_value={'binary': 'fixture-cli'}), \
-                                patch('coordinator.mcp.tools_hash', return_value='fixture-tools'):
-                            inputs = CoordinatorSession._launch_inputs(self.store, session.model, 'policy', None,
-                                self.runner.extension.fingerprint(), self.runner.binaries['claude'],
-                                topic='home', key='coordinator')
-                        self.assertEqual((inputs.model, inputs.effort, inputs.settings, inputs.prompt),
-                                         (content['model'], content['effort'], content['settings'],
-                                          'policy\nKeep your memory index at or below 40 lines. If it exceeds 40 lines, trim the index without deleting memory notes.\n\nCurrent usage policy:\nowner policy'))
-                    expected_fingerprint = hashlib.sha256(json.dumps(
-                        content, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-                    host = self.store.get('coordinator_host')
-                    self.assertEqual(host['fingerprint'], expected_fingerprint)
-                    spec = json.loads((self.store.directory / 'hosts' / session.host_id / 'spec.json').read_text())
-                    self.assertEqual(spec['argv'], argv)
-                    if provider == 'codex':
-                        request = next(row for row in reversed(read_jsonl(self.root / 'requests'))
-                                       if row.get('method') == 'thread/start')
-                        self.assertEqual(request['params']['developerInstructions'], content['instructions'].replace('policy\n', 'policy\nCurrent usage policy:\nowner policy\n', 1))
-                        self.assertEqual(request['params']['model'], content['model'])
-                    await session.stop()
-                    results = []
-                    for selection, model, actual, available in (
-                        (None, 'old', 'claude', True),
-                        ({'provider': 'claude', 'model': 'same'}, 'same', 'claude', True),
-                        ({'provider': 'claude', 'model': 'new'}, 'old', 'claude', True),
-                        ({'provider': 'claude', 'model': 'new'}, 'old', 'codex', False),
-                        ({'provider': 'claude', 'model': 'new'}, 'old', 'codex', True),
-                        ({'provider': 'codex', 'model': 'same'}, 'same', 'codex', True),
-                        ({'provider': 'codex', 'model': 'new'}, 'old', 'codex', True),
-                        ({'provider': 'codex', 'model': 'new'}, 'old', 'claude', True)):
-                        self.store.put('parent_selection', selection)
-                        self.store.put('coordinator:probe_host', {'provider': actual})
-                        with patch('coordinator.parent_state.AccountBroker.select', return_value='c' if available else None):
-                            results.append(parent_state.selection_changed(SimpleNamespace(
-                                store=self.store, key='coordinator:probe', model=model)))
-                    self.assertEqual(results, reference['selection_changed'])
 
     async def test_t1_default_service_cycle_ignores_another_chats_pick(self):
         await self.start()
@@ -520,8 +268,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((moved.provider, moved.account_alias, moved.model), ('claude', 'c', 'claude-opus-5-5'))
         self.assertIsNone(self.store.get('coordinator:other_selection_retry_at'))
         self.assertIsNone(self.store.get('coordinator:other_selection_notice'))
-        self.assertEqual(self.chat_notes(), [
-            'ChatGPT is out of usage; this chat runs on Claude Opus 5.5 until ChatGPT can run again.'])
+        self.assertEqual(self.chat_notes(), [])
         for _ in range(2):
             await self.service.feed_once()
             self.assertFalse(parent_state.selection_changed(moved))
@@ -537,7 +284,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         await settle(moved.wait_closed())
         back = await self.start('other')
         self.assertEqual((back.provider, back.model), ('codex', 'test-astra'))
-        self.assertEqual(self.chat_notes()[1:], ['ChatGPT can take work again; this chat is back on ChatGPT.'])
+        self.assertEqual(self.chat_notes(), [])
 
     async def test_a_chat_pauses_when_no_agent_of_its_queue_can_run_or_its_pick_is_signed_out(self):
         for signed_out in (False, True):
@@ -609,7 +356,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
             fingerprint = self.store.get(self.service.session_key(topic) + '_host')['fingerprint']
             values = CodexCoordinatorSession.overrides(self.store, topic=topic, key=self.service.session_key(topic))
             self.assertIn('mcp_servers.torii.args=' + json.dumps(
-                ['-m', 'coordinator', '--state-dir', str(self.store.directory), 'mcp', '--topic=' + topic]), values)
+                [str(Path(__file__).resolve().parents[1] / 'scripts' / 'torii-cli.py'), '--state-dir', str(self.store.directory), 'mcp', '--topic=' + topic]), values)
             await session.stop()
             return fingerprint, values
 
@@ -633,19 +380,6 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(self.store.get('coordinator_host')['fingerprint'], changed_home[0])
             await session.stop()
         self.assertEqual(await launch('other'), changed_other)
-
-    async def test_f1_default_host_records_keep_origin_main_fields(self):
-        for provider in ('claude', 'codex'):
-            for selected in (False, True):
-                with self.subTest(provider=provider, selected=selected):
-                    self.store.put('parent_selection', {'provider': provider, 'model': (
-                        'test-codex' if provider == 'codex' else 'claude-opus-5-5')} if selected else None)
-                    self.store.put('account_blocks', {'c': {'reason': 'quota', 'until': time.time() + 3600}}
-                                   if provider == 'codex' else {})
-                    session = await self.start()
-                    self.assertEqual(set(self.store.get('coordinator_host')),
-                                     {'id', 'account', 'model', 'provider', 'fingerprint'})
-                    await session.stop()
 
     async def test_b1_chat_pick_pause_keeps_other_chats_at_normal_callback_pace(self):
         for index, topic in enumerate(('third', 'fourth'), 3):
@@ -947,15 +681,14 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((fallback.provider, fallback.model), ('codex', 'test-codex'))
         self.assertIn('model_reasoning_effort="high"', read_jsonl(self.root / 'launches')[-1])
         self.assertFalse(parent_state.selection_changed(fallback))
-        self.assertEqual(self.chat_notes(), [
-            'Claude is out of usage; this chat runs on ChatGPT test-codex until Claude can run again.'])
+        self.assertEqual(self.chat_notes(), [])
         self.store.put('account_status', {alias: {**snapshot, 'usage': {'five_hour': {'utilization': 0}}}
                                         for alias, snapshot in self.store.get('account_status').items()})
         await self.service.feed_once()
         await until(lambda: fallback.closed)
         restored = await self.start('other')
         self.assertEqual((restored.provider, restored.model), ('claude', 'claude-sonnet-5'))
-        self.assertEqual(self.chat_notes()[1:], ['Claude can take work again; this chat is back on Claude.'])
+        self.assertEqual(self.chat_notes(), [])
 
     async def test_a_chat_with_no_selection_moves_to_chatgpt_and_returns_after_claude_recovers(self):
         first = await self.start('other')
@@ -964,8 +697,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.limit_claude(time.time() + 3600)
         moved = await self.start('other')
         self.assertEqual((moved.provider, moved.model), ('codex', 'test-codex'))
-        self.assertEqual(self.chat_notes(), [
-            'Claude is out of usage; this chat runs on ChatGPT test-codex until Claude can run again.'])
+        self.assertEqual(self.chat_notes(), [])
         await self.service.feed_once()
         self.assertFalse(moved.closed)
         self.store.put('account_status', {alias: {**snapshot, 'usage': {'five_hour': {'utilization': 0}}}
@@ -974,7 +706,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         await until(lambda: moved.closed)
         back = await self.start('other')
         self.assertEqual(back.provider, 'claude')
-        self.assertEqual(self.chat_notes()[1:], ['Claude can take work again; this chat is back on Claude.'])
+        self.assertEqual(self.chat_notes(), [])
 
     async def test_a_chat_that_moves_after_a_failed_start_starts_a_fresh_host(self):
         from coordinator.host import HostClient
@@ -1016,6 +748,23 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.get('coordinator:other_start_failed'))
         self.assertEqual((await self.start('other')).provider, 'codex')
 
+    async def test_a_picked_agent_that_fails_to_start_is_recorded_before_the_fallback(self):
+        self.pick('other', 'codex', 'test-astra', 'low')
+        secret = 'sk-proj-' + 'a' * 40
+        failing = AsyncMock(side_effect=RuntimeError('thread start failed api_key=' + secret))
+        with patch.object(parent.CodexCoordinatorSession, 'start', failing), \
+                self.assertLogs('coordinator.problems', 'WARNING') as logs:
+            session = await parent.start(self.store, self.runner, self.root, 'claude-opus-5-5', 'policy', topic='other')
+        self.parents.append(session)
+        self.assertEqual(session.provider, 'claude')
+        rows = self.store.db.execute("SELECT * FROM problems WHERE area='parent' AND code='start-failed'").fetchall()
+        self.assertEqual([row['topic'] for row in rows], ['other'])
+        detail = rows[0]['detail']
+        for part in ('provider=codex', 'fallback=claude', 'RuntimeError: thread start failed'):
+            self.assertIn(part, detail)
+        self.assertIn('area=parent code=start-failed topic=other', '\n'.join(logs.output))
+        self.assertNotIn(secret, detail + '\n'.join(logs.output))
+
     async def test_a_moved_chat_stays_while_torii_may_not_switch_to_the_free_chatgpt_account(self):
         self.pick('other', 'codex', 'test-astra', 'low')
         profile = self.root / 'second-codex-home'
@@ -1038,15 +787,6 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         with self.store.db:
             self.store.put('codex_active_account', 'second')
         self.assertTrue(parent_state.selection_changed(moved))
-
-    async def test_t6_global_control_matches_origin_main_replies_refusals_and_values(self):
-        for reference in ORIGIN_MAIN_DEFAULTS['controls']:
-            with self.store.db:
-                result = control_api.call(self.store, 'model.parent', reference['params'], topic='home')
-            observed = {'params': reference['params'], 'ok': result.ok, 'text': result.text,
-                        'state': result.state, 'data': result.data, 'stored': self.store.get('parent_selection'),
-                        'revision': self.store.get('parent_selection_revision', 0)}
-            self.assertEqual(observed, reference)
 
     async def check_clearing_chat_pick(self, global_pick):
         self.store.put('parent_selection', {'provider': 'claude', 'model': 'claude-opus-5-5'} if global_pick else None)
@@ -1316,7 +1056,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
                                      "'This chat now runs on%' ORDER BY id DESC LIMIT 1").fetchone()
         self.assertEqual(note['text'], 'This chat now runs on Claude (the owner selected claude parent chats).')
 
-    async def test_claude_selection_falls_back_to_active_chatgpt_with_its_model_and_quota_notice(self):
+    async def test_claude_selection_falls_back_to_active_chatgpt_with_its_model_without_a_switch_notice(self):
         self.prepare_selection_scenario()
         self.select('claude', 'claude-opus-5-5')
         profile = self.root / 'work-claude'
@@ -1338,7 +1078,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.get('coordinator_account_retry_at'))
         notices = [row[0] for row in self.store.db.execute(
             "SELECT text FROM outbox WHERE topic='Atlas' AND text LIKE '%this chat runs on%'")]
-        self.assertEqual(notices, ['Claude is out of usage; this chat runs on ChatGPT test-codex until Claude can run again.'])
+        self.assertEqual(notices, [])
         requests = read_jsonl(self.root / 'requests')
         launches = [request['params']['model'] for request in requests if request.get('method') == 'thread/start']
         self.assertEqual(launches, ['test-codex'])
@@ -1757,7 +1497,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         with self.store.db:
             self.store.put('account_blocks', {})
         await self.service.start_session('home')
-        self.assertEqual(self.chat_notes('home')[-1], 'Claude can take work again; this chat is back on Claude.')
+        self.assertEqual(self.chat_notes('home'), [])
         mid = self.service.sessions['home']
         self.parents.append(mid)
         self.assertEqual((mid.provider, mid.account_alias), ('claude', 'c'))

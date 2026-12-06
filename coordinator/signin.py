@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import codex_accounts, host_os, problems
 from .account_status import _native, _terminate, identity_label
 from .accounts import AccountBroker, account_label, account_picks, authenticated
+from .claude_settings import PSTACK, PSTACK_SOURCE, PSTACK_VERSION, pstack_versions
 from .control_api import Refused, Result
 from .extension import optional
 
@@ -600,7 +601,7 @@ class SignIns:
                 if identity is not None:
                     if pending(self.store).get('state') == 'cancelled':
                         raise _Stop(CANCELLED, retry=False)
-                    self.succeed(pending(self.store), identity)
+                    await self.succeed(pending(self.store), identity)
                     return
                 if attempt < self.attempts:
                     with self.store.db:
@@ -763,7 +764,24 @@ class SignIns:
                       signin_label(self.store, alias, provider))
         logger.info('account signin repointed provider=%s account=%s', provider, email or alias)
 
-    def succeed(self, record, identity):
+    async def provision_claude_pstack(self, record):
+        directory = record['config_dir']
+        if pstack_versions('claude', directory) != [PSTACK_VERSION]:
+            env = AccountBroker.signin_environment(directory)
+            try:
+                await _native([self.binary, 'plugin', 'marketplace', 'add',
+                               PSTACK_SOURCE + '#v' + PSTACK_VERSION, '--json'], env, 60, input_data='')
+                await _native([self.binary, 'plugin', 'install', PSTACK, '--scope', 'user', '--json'],
+                              env, 60, input_data='')
+            except (OSError, ValueError, asyncio.TimeoutError):
+                pass
+            if pstack_versions('claude', directory) != [PSTACK_VERSION]:
+                problems.record(self.store, 'accounts', 'pstack-install-failed',
+                                'expected=' + PSTACK_VERSION, topic=record['topic'])
+        if (pending(self.store) or {}).get('state') in (None, 'cancelled'):
+            raise _Stop(CANCELLED, retry=False)
+
+    async def succeed(self, record, identity):
         from .setup_flow import account_check
         with self.store.db:
             account_check(self.store)
@@ -771,11 +789,13 @@ class SignIns:
         target = record.get('target')
         target_display = account_label(self.store, target) if target else None
         if self.target_matches(record, email):
+            await self.provision_claude_pstack(record)
             self.repoint(record, target, identity)
             identity.clear()
             return
         alias = self.known(email)
         if alias and not account_authenticated(self.store, alias, 'claude'):
+            await self.provision_claude_pstack(record)
             self.repoint(record, alias, identity)
             identity.clear()
             return
@@ -794,6 +814,7 @@ class SignIns:
                                                   ' The new profile folder holds files, so Torii kept it.'))
             logger.info('account signin matched existing account=%s', display)
             return
+        await self.provision_claude_pstack(record)
         with self.store.db:
             email = identity_label(identity.get('email'))
             alias = register_claude_account(self.store, record['config_dir'], identity)

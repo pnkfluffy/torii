@@ -89,21 +89,29 @@ class RefusedSignalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelling_during_spawn_still_stops_the_new_process_group(self):
         real_killpg = workspaces.os.killpg
+        spawn = asyncio.create_subprocess_exec
         signalled = []
+        process = None
+
+        async def record_spawn(*args, **options):
+            nonlocal process
+            process = await spawn(*args, **options)
+            return process
 
         def record(pid, number):
             signalled.append((pid, number))
             real_killpg(pid, number)
 
-        with patch.object(workspaces.os, 'killpg', record):
+        with patch.object(workspaces.os, 'killpg', record), \
+                patch.object(workspaces.asyncio, 'create_subprocess_exec', record_spawn):
             task = asyncio.create_task(workspaces._command('sleep', '30'))
             await asyncio.sleep(0)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
-        self.assertEqual([number for _, number in signalled][:1], [signal.SIGTERM])
-        with self.assertRaises(ProcessLookupError):
-            real_killpg(signalled[0][0], 0)
+        self.assertIsNotNone(process)
+        self.assertEqual(signalled[:1], [(process.pid, signal.SIGTERM)])
+        self.assertIn(process.returncode, (-signal.SIGTERM, -signal.SIGKILL))
 
 class DuplicateTranscriptTests(unittest.IsolatedAsyncioTestCase):
     """One session ID in two saved transcripts is an ownership question for the

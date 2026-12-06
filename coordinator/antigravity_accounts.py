@@ -34,8 +34,22 @@ USAGE_STALE = 2 * USAGE_REFRESH
 RECHECK_SECONDS = 900
 EMPTY = 0.005
 DEFAULT_MODEL = 'gemini-4-neon-high'
+GEMINI_WINDOWS = {'5h': '5-hour', 'weekly': 'week'}
+HEADING = '**Antigravity** (left: ' + ' · '.join(GEMINI_WINDOWS.values()) + ')'
 _CONFIG_ENTRY = re.compile(r'GIT_CONFIG_(?:KEY|VALUE)_([0-9]+)\Z')
 _MODEL_LINE = re.compile(r'([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\t(.{1,200})\Z')
+_RESET_IN = re.compile(r'\bresets in\s+(?=\d)(?:(\d{1,6})h)?(?:(\d{1,6})m)?(?:(\d{1,6})s)?\b', re.IGNORECASE)
+
+
+def model_label(model):
+    if not isinstance(model, str):
+        return None
+    match = re.fullmatch(r'gemini-(\d+(?:\.\d+)?)-([a-z0-9.]+)-(low|medium|high|xhigh)', model)
+    if not match:
+        return None
+    version, family, effort = match.groups()
+    label = '%s %s' % (family.title(), version) if family == 'flash' else family.title()
+    return '%s %s' % (label, effort)
 
 
 def default_binary():
@@ -63,12 +77,8 @@ def check_binary(path):
 
 
 def op_delegation(store, ctx, enabled):
-    from .antigravity_runtime import check_sandbox, sandboxed, write_boundary
     if enabled:
         check_binary(binary(store))
-        if sandboxed(store):
-            check_sandbox()
-            write_boundary(['true'], [accounts_root()])
     store.put('antigravity_enabled', enabled)
     return 'Antigravity workers are ' + ('on.' if enabled else 'off.')
 
@@ -89,14 +99,6 @@ def accounts_root():
         return _private_directory(Path.home() / '.local/share/agy/accounts')
     except OSError as error:
         raise Refused('Antigravity accounts need a real private folder.') from error
-
-
-def jobs_root():
-    """The per-worker overlays of account homes. Workers cannot write or read this folder."""
-    try:
-        return _private_directory(Path.home() / '.local/share/agy/jobs')
-    except OSError as error:
-        raise Refused('Antigravity workers need a real private folder.') from error
 
 
 def account_home(alias, create=False):
@@ -326,31 +328,29 @@ def _state(store, broker, alias):
     return '🟢', '', usage
 
 
-def gemini_week(usage):
-    """The weekly bucket of the Gemini Models group, else of the first Gemini group, or None."""
+def gemini_bucket(usage, window):
+    """The bucket for this window, preferring the Gemini Models group."""
     groups = [group for group in usage.get('groups') or [] if group['name'].casefold().startswith('gemini')]
     groups.sort(key=lambda group: group['name'].casefold() not in ('gemini models', 'gemini'))
-    return next((bucket for group in groups for bucket in group['buckets'] if bucket['window'] == 'weekly'), None)
+    return next((bucket for group in groups for bucket in group['buckets'] if bucket['window'] == window), None)
 
 
 def lines(store):
-    """(alias, mark, line) per account, active first: the Gemini weekly share left and when the week resets.
-
-    The active marker shows only when there is a choice between accounts.
-    """
+    """(alias, mark, line) per account, active first. Show the active marker only with several accounts."""
     from .controls import _until
     from .health import _plain
     broker = AntigravityBroker(store)
     shown = []
     for alias in sorted(broker.accounts(), key=lambda name: (name != broker.active(), broker.label(name).casefold())):
         mark, state, usage = _state(store, broker, alias)
-        week = gemini_week(usage)
-        left = '%d%%' % round(week['remaining'] * 100) if week else '?'
+        buckets = [gemini_bucket(usage, window) for window in (('weekly',) if mark == '🔴' else GEMINI_WINDOWS)]
+        left = ' · '.join('%d%%' % round(bucket['remaining'] * 100) if bucket else '?' for bucket in buckets)
+        lowest = min((bucket for bucket in buckets if bucket), key=lambda bucket: bucket['remaining'], default=None)
         if mark == '🔴':
             until = broker.limited_until(alias)
             state = 'back in ' + _until(until) if until else 'back later'
-        elif mark != '⚪' and week and week['resets_at'] and week['resets_at'] > time.time():
-            state += (', ' if state else '') + 'week resets in ' + _until(week['resets_at'])
+        elif mark != '⚪' and lowest and lowest['resets_at'] and lowest['resets_at'] > time.time():
+            state += (', ' if state else '') + '%s resets in %s' % (GEMINI_WINDOWS[lowest['window']], _until(lowest['resets_at']))
         name = _plain(broker.label(alias))
         line = f'{mark} {name}: {state}' if mark == '⚪' else f'{mark} {name}: {left}' + (', ' + state if state else '')
         shown.append((alias, mark, line + (' · active' if alias == broker.active() and len(broker.accounts()) > 1 else '')))
@@ -360,7 +360,7 @@ def lines(store):
 def health(store):
     """The /health and /help section, or None when no account is registered."""
     shown = [line for _, _, line in lines(store)]
-    return '\n'.join(['**Antigravity left** (week)'] + shown) if shown else None
+    return '\n'.join([HEADING] + shown) if shown else None
 
 
 def card(store, alias):
@@ -404,6 +404,24 @@ def record_check(store, alias, models):
     statuses[alias] = status
     store.put('antigravity_account_status', statuses)
     return status
+
+
+async def refresh_models(store, alias):
+    """Reread the models an account offers, after agy refused the selected model. A failed read keeps the list."""
+    try:
+        models = await asyncio.to_thread(read_models, store, alias)
+    except Refused:
+        return
+    with store.db:
+        record_check(store, alias, models)
+
+
+def record_signed_out(store, alias):
+    statuses = store.get('antigravity_account_status', {}) or {}
+    if alias in statuses:
+        statuses[alias] = dict(statuses[alias], logged_in=False)
+        with store.db:
+            store.put('antigravity_account_status', statuses)
 
 
 def op_account(store, ctx, alias, label=None):
@@ -451,7 +469,6 @@ def model_refusal(store, model):
 def owner_settings(store):
     broker = AntigravityBroker(store)
     return dict(antigravity_enabled=store.get('antigravity_enabled', False) is True,
-                antigravity_sandbox=store.get('antigravity_sandbox', False) is True,
                 antigravity_active_account=broker.active())
 
 
@@ -542,13 +559,15 @@ class AntigravityBroker:
         return self.earliest_reset(self._pinned(worker))
 
     async def record_result(self, alias, result, worker_id=None):
-        """Save the model that ran. After a usage refusal, read usage and hold the account until it has usage again."""
+        """Save the model that ran and hold an account that refuses a run for quota."""
         model = (result.spend or {}).get('model') if isinstance(result.spend, dict) else None
         if worker_id is not None and isinstance(model, str):
             with self.store.db:
                 self.store.db.execute('UPDATE workers SET model=? WHERE id=?', (model, worker_id))
         if alias is None:
             return
+        if result.failure_code == 'model_unavailable':
+            await refresh_models(self.store, alias)
         if result.success:
             blocks = self.store.get('antigravity_account_blocks', {}) or {}
             if alias in blocks:
@@ -558,11 +577,15 @@ class AntigravityBroker:
             return
         if not result.quota_limited:
             return
-        status = await refresh_usage(self.store, alias)
-        now = time.time()
-        resets = [bucket['resets_at'] for group in (status.get('usage') or {}).get('groups') or []
-                  for bucket in empty_buckets(group) if bucket['resets_at']]
-        until = min(resets, default=now + RECHECK_SECONDS)
+        reset = _RESET_IN.search(result.failure_detail or '')
+        seconds = sum(int(value or 0) * unit for value, unit in zip(reset.groups(), (3600, 60, 1))) if reset else 0
+        if seconds:
+            until = time.time() + seconds
+        else:
+            status = await refresh_usage(self.store, alias)
+            resets = [bucket['resets_at'] for group in (status.get('usage') or {}).get('groups') or []
+                      for bucket in empty_buckets(group) if bucket['resets_at']]
+            until = min(resets, default=time.time() + RECHECK_SECONDS)
         with self.store.db:
             blocks = self.store.get('antigravity_account_blocks', {}) or {}
             blocks[alias] = until

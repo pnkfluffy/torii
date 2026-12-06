@@ -1,13 +1,14 @@
 import asyncio
-import inspect
 import io
 import json
 import os
 from pathlib import Path
-import shutil
+from shutil import which
 import struct
+import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import urllib.error
@@ -179,7 +180,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             Path(command[-1]).write_bytes(b'\xff\xd8\xffagent-image')
             return Mock(returncode=0, communicate=AsyncMock(return_value=(b'', b'')))
 
-        with patch.object(media.asyncio, 'create_subprocess_exec', side_effect=fake_sips):
+        with patch.object(host_os, 'image_resize_available', return_value=True), \
+                patch.object(media.asyncio, 'create_subprocess_exec', side_effect=fake_sips):
             await self.feed()
         original = Path(self.store.db.execute('SELECT path FROM attachments').fetchone()[0])
         copy = original.with_name(original.stem + '-agent.jpg')
@@ -196,7 +198,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]['agent_path'], str(copy))
         self.assertEqual(self.api.downloads, ['doc-2'])
 
-    @unittest.skipUnless(host_os.macos() and shutil.which('sips'), 'requires macOS sips')
+    @unittest.skipUnless(host_os.image_resize_available(), 'requires macOS sips')
     async def test_native_sips_makes_readable_agent_copies_for_bytes_and_dimensions(self):
         for number, width, height, size in ((2, 10, 10, 6 * 1024 * 1024), (3, 4000, 3000, 0)):
             with self.subTest(width=width, height=height, size=size):
@@ -226,7 +228,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
     async def test_image_shrink_failure_keeps_original_and_records_one_safe_problem(self):
         self.api.files['large-2'] = synthetic_png(10, 10, 6 * 1024 * 1024)
         self.store.accept(photo(2, 'Inspect this'))
-        with patch.object(media.asyncio, 'create_subprocess_exec',
+        with patch.object(host_os, 'image_resize_available', return_value=True), \
+                patch.object(media.asyncio, 'create_subprocess_exec',
                           side_effect=OSError('private-image-conversion-detail')), \
                 self.assertLogs('coordinator.problems', 'WARNING') as logs:
             await self.feed()
@@ -236,25 +239,28 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.reports(), [])
         self.assertEqual(self.problems()[0][:3], ('attachment', 'image-shrink-failed', 'class=OSError'))
         message = dict(self.store.db.execute('SELECT * FROM messages').fetchone())
-        with patch.object(media.asyncio, 'create_subprocess_exec', side_effect=AssertionError('repeated failure')):
+        with patch.object(host_os, 'image_resize_available', return_value=True), \
+                patch.object(media.asyncio, 'create_subprocess_exec', side_effect=AssertionError('repeated failure')):
             rows = await prepare_attachments(self.store, self.api, message)
         self.assertEqual(rows[0]['path'], original)
         self.assertEqual(rows[0]['agent_path'], original)
         self.assertEqual(len(self.problems()), 1)
         self.assertNotIn('private-image-conversion-detail', json.dumps(self.problems()) + '\n'.join(logs.output))
 
-    async def test_image_at_telegram_download_limit_is_accepted(self):
+    async def test_image_at_telegram_download_limit_uses_original_without_resize_tool(self):
         data = synthetic_png(1, 1, 20 * 1024 * 1024)
         self.api.files['doc-2'] = data
         self.assertEqual(self.store.accept(document(2, 'screenshot.png', 'image/png',
                                                     item={'file_size': len(data)})), 'queued')
-        with patch.object(media.asyncio, 'create_subprocess_exec', side_effect=FileNotFoundError()), \
-                self.assertLogs('coordinator.problems', 'WARNING'):
+        with patch.object(host_os, 'SIPS_COMMAND', str(Path(self.temp.name) / 'missing-sips')), \
+                patch.object(media.asyncio, 'create_subprocess_exec') as launch:
             await self.feed()
+        launch.assert_not_awaited()
         original = self.store.db.execute('SELECT path FROM attachments').fetchone()[0]
         self.assertIn('Owner-provided images for this message:\n' + original, self.session.sent[0][1])
         self.assertEqual(Path(original).read_bytes(), data)
         self.assertEqual(self.reports(), [])
+        self.assertEqual(self.problems(), [])
 
     async def test_failed_or_invalid_shrink_output_uses_original_and_removes_partial_copy(self):
         data = synthetic_png(1, 1, 6 * 1024 * 1024)
@@ -268,7 +274,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                     Path(command[-1]).write_bytes(output)
                     return Mock(returncode=code, communicate=AsyncMock(return_value=(b'', b'')))
 
-                with patch.object(media.asyncio, 'create_subprocess_exec', side_effect=fake_sips), \
+                with patch.object(host_os, 'image_resize_available', return_value=True), \
+                        patch.object(media.asyncio, 'create_subprocess_exec', side_effect=fake_sips), \
                         self.assertLogs('coordinator.problems', 'WARNING'):
                     await self.feed()
                 original = Path(self.store.db.execute('SELECT path FROM attachments WHERE message=?',
@@ -285,7 +292,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.api.files['large-2'] = data
         self.store.accept(photo(2))
         process = Mock(communicate=AsyncMock(side_effect=[asyncio.TimeoutError(), (b'', b'')]))
-        with patch.object(media.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process)), \
+        with patch.object(host_os, 'image_resize_available', return_value=True), \
+                patch.object(media.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process)), \
                 self.assertLogs('coordinator.problems', 'WARNING'):
             await self.feed()
         original = self.store.db.execute('SELECT path FROM attachments').fetchone()[0]
@@ -629,21 +637,48 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             await media.prepare_transcripts(self.store, message, rows)
         self.assertEqual(len(self.problems()), 1)
 
-    def test_real_transcription_uses_no_live_media(self):
-        source = inspect.getsource(self.test_real_transcription_command)
-        self.assertNotIn('telegram-agent-coordinator' + '/files/', source)
-        self.assertIn('TORII_TEST_REAL_TRANSCRIPTION', source)
+    def test_real_transcription_requires_explicit_selection(self):
+        probe = dedent('''\
+            import unittest
+            from contextlib import ExitStack
+            from pathlib import Path
+            from types import SimpleNamespace
+            from unittest.mock import AsyncMock, patch
+            from tests import test_media
 
-    @unittest.skipUnless(os.environ.get('TORII_TEST_REAL_TRANSCRIPTION') == '1' and
-                         shutil.which('say') and host_os.macos(),
-                         'set TORII_TEST_REAL_TRANSCRIPTION=1 with say on macOS')
-    async def test_real_transcription_command(self):
+            target = 'tests.test_media.MediaTests.check_real_transcription'
+            discovered = unittest.defaultTestLoader.loadTestsFromTestCase(test_media.MediaTests)
+            assert target not in [test.id() for test in discovered]
+
+            async def synthesize(executable, option, output, sentence):
+                Path(output).write_bytes(b'synthetic audio')
+                return SimpleNamespace(wait=AsyncMock(return_value=0))
+
+            with ExitStack() as native:
+                native.enter_context(patch.object(test_media.host_os, 'macos', return_value=True))
+                native.enter_context(patch.object(test_media, 'which', return_value='/fixture/say'))
+                native.enter_context(patch.object(test_media.asyncio, 'create_subprocess_exec', side_effect=synthesize))
+                transcribe = native.enter_context(patch.object(
+                    test_media.media, 'transcribe_audio', return_value='one two three four five six'))
+                program = unittest.main(module=None, argv=['unittest', target], exit=False)
+                assert program.result.wasSuccessful() and program.result.testsRun == 1
+                transcribe.assert_awaited_once()
+            ''')
+        result = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, timeout=30,
+                                env=dict(os.environ, TORII_TEST_REAL_TRANSCRIPTION='1'))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    async def check_real_transcription(self):
+        say = which('say') if host_os.macos() else None
+        if say is None:
+            self.skipTest('requires macOS with say')
         path = self.root / 'synthetic.aiff'
-        process = await asyncio.create_subprocess_exec('say', '-o', str(path),
+        process = await asyncio.create_subprocess_exec(say, '-o', str(path),
             'The quick brown fox jumps over the lazy dog near the quiet river.')
         self.assertEqual(await process.wait(), 0)
         self.assertLess(path.stat().st_size, 1000000)
-        transcript = await media.transcribe_audio(path, self.store.directory)
+        with patch.dict(os.environ, HOME=str(self.root)):
+            transcript = await media.transcribe_audio(path, self.store.directory)
         self.assertGreater(len(transcript.split()), 5)
 
     async def test_image_document_keeps_the_image_path(self):

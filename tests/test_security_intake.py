@@ -195,6 +195,12 @@ class ProtectedAttachmentTests(unittest.IsolatedAsyncioTestCase):
             request.assert_not_called()
 
     async def test_report_upload_and_queue_remain_allowed(self):
+        def receive(method, chunks, content_type, timeout, *, content_length):
+            body = b''.join(chunks)
+            self.assertIn(b'fake-protected-content', body)
+            self.assertEqual(len(body), content_length)
+            return {'message_id': 2}
+
         project = self.root / 'project'
         project.mkdir()
         worktree = self.root / 'worktrees/job'
@@ -207,9 +213,9 @@ class ProtectedAttachmentTests(unittest.IsolatedAsyncioTestCase):
                      self.store.directory / 'report.txt'):
             self.file(path)
             self.assertTrue(self.queue(path).ok)
-            with patch.object(self.api, '_request', return_value={'message_id': 2}) as request:
+            with patch.object(self.api, '_request', side_effect=receive) as request:
                 await self.api.call_multipart('sendDocument', {}, path)
-            self.assertIn(b'fake-protected-content', request.call_args.args[1])
+            request.assert_called_once()
 
     async def test_upload_rechecks_registered_paths_after_queueing(self):
         path = self.file(self.root / 'new-profile/credential.txt')

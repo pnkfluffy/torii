@@ -2,14 +2,17 @@
 
 from contextlib import asynccontextmanager
 import json
+from pathlib import Path
 import sqlite3
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
 
-from coordinator import control_api, control_ui, mcp, reactions
+from coordinator import control_api, control_ui, mcp, parent_replies, reactions
 from coordinator.formatting import markdown_to_html
 from coordinator.providers import ProviderRunner
-from coordinator.reactions import deliver_reaction, set_desired
+from coordinator.reactions import deliver_reaction, parent_tools
 from coordinator.service import Service
 from coordinator.session import CoordinatorSession
 from coordinator.store import Store
@@ -74,8 +77,8 @@ class ParentCase:
         if receipt != 'received':
             raise AssertionError(receipt)
 
-    async def finish(self, text='Final answer', error=False):
-        self.response.write_text(json.dumps({'text': text, 'chunks': [text] if text else [],
+    async def finish(self, text='Final answer', error=False, info=None):
+        self.response.write_text(json.dumps({'text': text, 'chunks': [text] if text else [], 'info': info,
                                              'error': error, 'stop_reason': 'cancelled' if error else 'end_turn'}))
         self.release.touch()
         await until(lambda: self.session.closed or self.session.idle())
@@ -154,7 +157,8 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     "    answer=json.loads((root/'forward-response.json').read_text())", '']))
                 source = source.replace("'text':'done'", "'text':answer['text']", 1)
                 source = source.replace("if text.endswith('hold') and not", "if (text.endswith('hold') or 'Background hold' in text) and not", 1)
-                source = source.replace("'status':'completed'", "'status':'failed' if answer.get('error') else 'completed'", 1)
+                source = source.replace("'status':'completed'", "**({'status':'failed','error':{'codexErrorInfo':answer.get('info')}} "
+                                        "if answer.get('error') else {'status':'completed'})", 1)
                 if codex_hold_started:
                     marker = "\n            emit({'method':'turn/started','params':{'threadId':thread,'turn':{'id':turn}}})"
                     self.assertEqual(source.count(marker), 1)
@@ -207,7 +211,7 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                 async with self.case(provider) as case:
                     target = case.row('Audit summary')
                     await case.send(target)
-                    await case.finish('')
+                    await case.finish('Summary')
                     await case.next_turn()
                     self.assertEqual(reactions.accept_reaction(case.store, {
                         'user': {'id': 1}, 'chat': {'id': 1}, 'message_id': target['telegram_message'],
@@ -217,13 +221,13 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     await case.send(reaction)
                     await case.finish('The 👍 was on my audit summary, and it needs no reply.')
                     self.assertEqual(case.store.messages_pending(), [])
-                    self.assertEqual(case.output(), [])
+                    self.assertEqual([row['text'] for row in case.output()], ['Summary'])
                     self.assertEqual(case.problems(), [])
                     await case.next_turn()
                     owner = case.row('Reacted 👍')
                     await case.send(owner)
                     await case.finish()
-                    await self.assert_forward(case, owner)
+                    self.assertEqual([row['text'] for row in case.output()], ['Summary', 'Final answer'])
 
     async def test_mixed_reaction_and_owner_turn_forwards_for_every_provider(self):
         for provider in PROVIDERS:
@@ -288,6 +292,44 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([(row['topic'], row['text'], row['reply_to']) for row in replies],
                                      [(case.topic, 'Owner answer', owner['telegram_message'])])
                     self.assertEqual(case.problems(), [])
+
+    async def test_turn_that_answered_with_a_tool_and_empty_text_stays_quiet(self):
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                async with self.case(provider) as case:
+                    owner = case.row()
+                    await case.send(owner)
+                    await until(lambda: case.store.db.execute(
+                        'SELECT turn_started FROM messages WHERE id=?', (owner['id'],)).fetchone()[0] is not None)
+                    case.coordinator_send('Sent with tool', reply_to=owner['id'])
+                    await case.finish('')
+                    self.assertEqual([row['text'] for row in case.output()], ['Sent with tool'])
+                    self.assertEqual(case.store.messages_pending(), [])
+                    self.assertEqual(self.failures(case), [])
+
+    async def test_opencode_native_tool_with_empty_reply_stays_quiet(self):
+        async with self.case('opencode') as case:
+            case.fixture.scenario(release=str(case.release), response_file=str(case.response), tool_calls=[
+                {'sessionUpdate': 'tool_call', 'toolCallId': 'b', 'title': 'bash', 'status': 'pending',
+                 'rawInput': {'command': 'git push'}},
+                {'sessionUpdate': 'tool_call_update', 'toolCallId': 'b', 'status': 'completed'}])
+            await case.send(case.row('Push the branch'))
+            await case.finish('')
+            self.assertEqual(case.store.messages_pending(), [])
+            self.assertEqual(len(case.fixture.calls('session/prompt')), 1)
+            self.assertEqual(case.output(), [])
+            self.assertEqual(self.failures(case), [])
+
+    async def test_retryable_failure_after_telegram_send_stays_quiet(self):
+        async with self.case('opencode') as case:
+            owner = case.row()
+            await case.send(owner)
+            turn = case.store.db.execute('SELECT turn FROM parent_reply_turns WHERE checked=0').fetchone()[0]
+            case.coordinator_send('Sent with tool', reply_to=owner['id'])
+            parent_replies.failed(case.session, turn, {owner['id']}, 'provider_error', retryable=True)
+            await case.finish('')
+            self.assertEqual(case.store.messages_pending(), [])
+            self.assertEqual([row['text'] for row in case.output()], ['Sent with tool'])
 
     async def test_turn_that_sent_does_not_forward_and_next_silent_turn_does(self):
         for provider in PROVIDERS:
@@ -379,7 +421,10 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     await api.send(dict(case.output()[0], kind='report', chat=1, thread=2))
                     self.assertEqual(api.call.call_args.kwargs['text'], forwarded)
 
-    async def test_empty_final_text_does_not_forward_stale_text(self):
+    def failures(self, case):
+        return [row['detail'].split()[:2] for row in case.problems() if row['code'] == 'parent-turn-failed']
+
+    async def test_empty_owner_turn_sends_one_plain_notice_after_at_most_one_quiet_retry(self):
         for provider in PROVIDERS:
             with self.subTest(provider=provider):
                 async with self.case(provider) as case:
@@ -387,13 +432,27 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     await case.send(owner)
                     await case.finish()
                     await self.assert_forward(case, owner)
+                    name = {'opencode': 'OpenCode', 'claude': 'Claude', 'codex': 'Codex'}[provider]
+                    notice = '%s returned an empty answer. Resend your message or rephrase it.' % name
+                    expected = ['Final answer']
                     for text in ('', ' \n\t '):
+                        question = case.row('Empty result')
                         await case.next_turn()
-                        await case.send(case.row('Empty result'))
+                        await case.send(question)
                         await case.finish(text)
-                        self.assertEqual([row['text'] for row in case.output()], ['Final answer'])
+                        if case.session.retries_in_place:
+                            self.assertEqual([row['text'] for row in case.output()], expected)
+                            self.assertEqual([row['id'] for row in case.store.messages_pending()], [question['id']])
+                            await case.next_turn()
+                            await case.send(case.store.messages_pending()[0])
+                            await case.finish(text)
+                        expected.append(notice)
+                        self.assertEqual([row['text'] for row in case.output()], expected)
+                        self.assertEqual(case.output()[-1]['reply_to'], question['telegram_message'])
+                        self.assertEqual(case.store.messages_pending(), [])
+                    self.assertEqual(self.failures(case)[0], ['provider=' + provider, 'code=empty_reply'])
 
-    async def test_failed_and_interrupted_turns_do_not_forward(self):
+    async def test_failed_turn_sends_one_plain_notice_not_provider_text(self):
         for provider in PROVIDERS:
             with self.subTest(provider=provider):
                 async with self.case(provider) as case:
@@ -402,14 +461,71 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     await case.finish()
                     await self.assert_forward(case, owner)
                     await case.next_turn()
-                    await case.send(case.row('Failure'))
+                    failed = case.row('Failure')
+                    await case.send(failed)
                     await case.finish('Failure details', error=True)
-                    self.assertEqual([row['text'] for row in case.output()], ['Final answer'])
+                    if provider == 'opencode':
+                        self.assertEqual([row['text'] for row in case.output()], ['Final answer'])
+                        continue
+                    notice = parent_replies.notice(provider, 'provider_error')
+                    self.assertEqual([(row['text'], row['reply_to']) for row in case.output()],
+                                     [('Final answer', owner['telegram_message']),
+                                      (notice, failed['telegram_message'])])
+                    self.assertEqual(case.store.messages_pending(), [])
+                    self.assertEqual(self.failures(case), [['provider=' + provider, 'code=provider_error']])
                 async with self.case(provider) as case:
                     owner = case.row()
                     await case.send(owner)
                     await case.session.stop()
                     self.assertEqual(case.output(), [])
+
+    async def test_classified_parent_failures_send_the_matching_notice(self):
+        cases = (('claude', 'API Error: 529 {"type":"overloaded_error"}', None, 'overloaded'),
+                 ('claude', 'Prompt is too long', None, 'context_overflow'),
+                 ('claude', 'OAuth token has expired. Please obtain a new token.', None, 'auth_failed'),
+                 ('codex', 'x', 'serverOverloaded', 'overloaded'),
+                 ('codex', 'x', 'contextWindowExceeded', 'context_overflow'),
+                 ('codex', 'x', 'unauthorized', 'auth_failed'),
+                 ('codex', 'x', 'modelNotFound', 'model_unavailable'))
+        for provider, text, info, code in cases:
+            with self.subTest(provider=provider, code=code):
+                async with self.case(provider) as case:
+                    owner = case.row()
+                    await case.send(owner)
+                    await case.finish(text, error=True, info=info)
+                    self.assertEqual([(row['text'], row['reply_to']) for row in case.output()],
+                                     [(parent_replies.notice(provider, code), owner['telegram_message'])])
+                    self.assertEqual(self.failures(case), [['provider=' + provider, 'code=' + code]])
+                    self.assertEqual(bool(case.store.get('codex_account_status_refresh_requested')),
+                                     (provider, code) == ('codex', 'auth_failed'))
+
+    async def test_claude_usage_limit_text_moves_account_without_a_notice(self):
+        async with self.case('claude') as case:
+            owner = case.row()
+            await case.send(owner)
+            alias = case.session.account_alias
+            await case.finish('Claude AI usage limit reached|1900000000', error=True)
+            await until(lambda: case.session.rejected)
+            self.assertEqual(case.output(), [])
+            self.assertEqual(self.failures(case), [])
+            self.assertEqual(case.store.get('account_blocks')[alias]['reason'], 'quota')
+            self.assertIn(owner['id'], case.store.get(case.session.key + '_lost'))
+
+    def test_reply_retry_memory_keeps_earlier_rows_and_is_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            try:
+                session = SimpleNamespace(store=store, key='chat', retries_in_place=True, _rows={}, control=None)
+                rows = list(range(1, 71))
+                with store.db:
+                    self.assertTrue(parent_replies._retry(session, {rows[0]}))
+                    self.assertTrue(parent_replies._retry(session, {rows[1]}))
+                    self.assertFalse(parent_replies._retry(session, {rows[0]}))
+                    for row in rows[2:]:
+                        self.assertTrue(parent_replies._retry(session, {row}))
+                self.assertEqual(store.get('chat_reply_retry'), rows[-parent_replies.RETRY_MEMORY:])
+            finally:
+                store.close()
 
     async def test_local_notes_and_other_topics_do_not_suppress_forwarding(self):
         async with self.case('opencode') as case:
@@ -422,10 +538,14 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([(row['topic'], row['text']) for row in case.output()],
                              [('home', 'Different topic'), ('chat', 'Final answer')])
 
-    async def test_delivered_forward_sets_owner_replied_after_retry_and_splits_safely(self):
+    async def test_delivered_forward_does_not_react_to_owner_after_retry_and_splits_safely(self):
         async with self.case('opencode') as case:
             owner = case.row()
             await case.send(owner)
+            parent_tools(case.store, [owner['id']], [
+                {'type': 'tool_use', 'name': 'Read'}, {'type': 'tool_use', 'name': 'WebSearch'}])
+            self.assertEqual(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
+                                                   (owner['id'],)).fetchone()[0], '👀')
             text = '  **Rendered** <&> 😀\n' * 300
             await case.finish(text)
             output = case.output()
@@ -436,10 +556,6 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([row['text'] for row in output], normal)
             self.assertTrue(all(len(telegram_text(row['text'])) <= 4096 for row in output))
             self.assertEqual({row['reply_to'] for row in output}, {owner['telegram_message']})
-            with case.store.db:
-                set_desired(case.store, owner['id'], '👌')
-            self.assertIsNone(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
-                                                   (owner['id'],)).fetchone()[0])
             original = case.telegram.send
             case.telegram.send = AsyncMock(side_effect=TelegramError(500, reason='synthetic failure'))
             await case.service.deliver_once()
@@ -450,10 +566,10 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
             while await case.service.deliver_once():
                 pass
             self.assertEqual([row['text'] for row in case.telegram.sent if row['topic'] == case.topic], normal)
-            self.assertEqual(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
-                                                   (owner['id'],)).fetchone()[0], '👌')
+            self.assertIsNone(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
+                                                    (owner['id'],)).fetchone()[0])
             await deliver_reaction(case.store, case.telegram)
-            self.assertIn(('setMessageReaction', {'chat_id': 1, 'message_id': owner['telegram_message'],
+            self.assertNotIn(('setMessageReaction', {'chat_id': 1, 'message_id': owner['telegram_message'],
                                'reaction': [{'type': 'emoji', 'emoji': '👌'}]}), case.telegram.calls)
 
     async def test_job_origin_reaction_survives_forward(self):
@@ -479,6 +595,7 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
             await case.finish('')
             self.assertEqual(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
                                                    (owner['id'],)).fetchone()[0], '👨\u200d💻')
+            self.assertEqual((case.output(), case.store.messages_pending()), ([], []))
 
     async def test_job_done_reaction_after_empty_origin_turn(self):
         async with self.case('opencode') as case:
@@ -520,8 +637,8 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual({row['reply_to'] for row in output}, {owner['telegram_message']})
                     while await case.service.deliver_once():
                         pass
-                    self.assertEqual(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
-                                                           (owner['id'],)).fetchone()[0], '👌')
+                    self.assertIsNone(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
+                                                            (owner['id'],)).fetchone()[0])
 
     async def test_codex_reply_during_restart_window_is_not_duplicated(self):
         async with self.case('codex', codex_hold_started=True) as case:
@@ -579,7 +696,7 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
             while await case.service.deliver_once():
                 pass
             states = case.store.db.execute("SELECT reaction_desired FROM messages WHERE kind='owner' ORDER BY id").fetchall()
-            self.assertEqual([row[0] for row in states], ['👌', '👌'])
+            self.assertEqual([row[0] for row in states], [None, None])
 
     async def test_owner_joins_event_turn_and_receives_final_answer(self):
         for provider in ('claude', 'codex'):
@@ -649,8 +766,8 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
             while await case.service.deliver_once():
                 pass
             self.assertEqual(len(case.telegram.sent), 1)
-            self.assertEqual(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
-                                                   (owner['id'],)).fetchone()[0], '👌')
+            self.assertIsNone(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
+                                                    (owner['id'],)).fetchone()[0])
 
     async def test_claude_queued_owner_does_not_belong_to_previous_background_turn(self):
         async with self.case('claude') as case:

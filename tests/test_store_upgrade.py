@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from coordinator import control_api, store as store_module
-from coordinator.store import Store
+from coordinator.store import RETIRED_COLUMNS, RETIRED_TABLES, RETIRED_TRIGGERS, SCHEMA_VERSION, Store
 
 
 def tables(db):
@@ -78,23 +78,13 @@ class StoreUpgradeTests(unittest.TestCase):
 
     def test_jobs_keep_identity_and_rounds(self):
         rounds = [dict(row) for row in self.store.db.execute('SELECT * FROM task_iterations ORDER BY id')]
-        self.assertEqual(rounds, [dict(old, summary=None) for old in self.original_rows['task_iterations']])
+        self.assertEqual(rounds, self.original_rows['task_iterations'])
         for old in self.original_rows['tasks']:
             with self.subTest(task=old['id']):
                 task = self.store.task_get(old['id'])
-                for key in ('id', 'number', 'status', 'worktree', 'pr', 'iteration', 'finish', 'parent', 'copy'):
+                for key in ('id', 'number', 'status', 'worktree', 'pr', 'iteration', 'finish', 'parent', 'uid', 'record_path'):
                     self.assertEqual(task[key], old[key], key)
         self.assertEqual(self.store.db.execute('PRAGMA foreign_key_check').fetchall(), [])
-
-    def test_jobs_get_stable_unique_uids_and_record_paths(self):
-        self.assertTrue(all('uid' not in task for task in self.original_rows['tasks']))
-        jobs = {task['id']: (task['uid'], task['record_path']) for task in self.store.tasks_list()}
-        self.assertEqual(len({uid for uid, _ in jobs.values()}), len(jobs))
-        self.assertTrue(all(re.fullmatch('[0-9a-f]{8}', uid) for uid, _ in jobs.values()))
-        self.assertTrue(all(path.startswith('records/') for _, path in jobs.values()))
-        self.store.close()
-        self.store = Store(self.root)
-        self.assertEqual({task['id']: (task['uid'], task['record_path']) for task in self.store.tasks_list()}, jobs)
 
     def test_status_rebuild_keeps_closed_jobs_indexes_and_branches(self):
         directory = self.root / 'closed-checkpoint'
@@ -122,10 +112,11 @@ class StoreUpgradeTests(unittest.TestCase):
             "SELECT name FROM sqlite_master WHERE type='index' AND name='tasks_saved_worktree'").fetchone()[0],
                          'tasks_saved_worktree')
         for status in ('proposed', 'expired'):
-            upgraded.db.execute('UPDATE tasks SET status=? WHERE id=3', (status,))
-            self.assertEqual(upgraded.task_get(3)['status'], status)
+            with self.assertRaises(sqlite3.IntegrityError):
+                upgraded.db.execute('UPDATE tasks SET status=? WHERE id=3', (status,))
         self.assertEqual(upgraded.db.execute('PRAGMA foreign_key_check').fetchall(), [])
 
+    @unittest.skipUnless(sqlite3.sqlite_version_info >= (3, 35, 0), 'Older SQLite retains retired columns')
     def test_checkpoint_schema_matches_fresh_store(self):
         fresh = Store(self.root / 'fresh')
         self.addCleanup(fresh.close)
@@ -155,9 +146,11 @@ class StoreUpgradeTests(unittest.TestCase):
 
     def test_checkpoint_upgrade_preserves_all_rows(self):
         actual_counts = counts(self.store.db)
-        expected_rows = dict(self.original_rows)
-        expected_rows['settings'] = sorted((row for row in expected_rows['settings']
-                                            if row['key'] != 'envelope_prompt_exit'), key=lambda row: row['key'])
+        dropped_columns = RETIRED_COLUMNS if sqlite3.sqlite_version_info >= (3, 35, 0) else {}
+        expected_rows = {table: [{key: value for key, value in row.items() if key not in dropped_columns.get(table, ())}
+                                 for row in original]
+                         for table, original in self.original_rows.items() if table not in RETIRED_TABLES}
+        expected_rows['settings'].sort(key=lambda row: row['key'])
         expected_counts = {table: len(original) for table, original in expected_rows.items()}
         expected_counts.update({name: 0 for name in actual_counts if name not in expected_counts})
         self.assertEqual(actual_counts, expected_counts)
@@ -168,6 +161,112 @@ class StoreUpgradeTests(unittest.TestCase):
             for old, new in zip(original, migrated_rows[table]):
                 with self.subTest(table=table, row=old.get('id', old.get('key'))):
                     self.assertEqual({key: new[key] for key in old}, old)
+
+    def test_upgrade_drops_retired_tables_columns_and_settings_and_keeps_live_state(self):
+        root = self.root / 'retired'
+        root.mkdir()
+        fixture = Path(__file__).parent / 'fixtures/store-checkpoint.sql'
+        with closing(sqlite3.connect(root / 'state.sqlite')) as db:
+            db.executescript(fixture.read_text())
+            db.executescript('''
+                CREATE TABLE task_space_saves (task INTEGER PRIMARY KEY, k INTEGER NOT NULL);
+                CREATE TABLE task_parks (task INTEGER PRIMARY KEY, k INTEGER NOT NULL, parked REAL NOT NULL);
+                CREATE TABLE idle_trims (task INTEGER PRIMARY KEY, idle_since REAL NOT NULL);
+                CREATE TABLE idle_trim_workers (worker INTEGER PRIMARY KEY);
+                CREATE TABLE results_fade_claims (task INTEGER PRIMARY KEY, stage TEXT NOT NULL, claimed INTEGER NOT NULL);
+                CREATE TABLE results_blocked (task INTEGER PRIMARY KEY, path TEXT NOT NULL);
+                CREATE TABLE results_shrunk (task INTEGER NOT NULL, k INTEGER NOT NULL, PRIMARY KEY(task,k));
+                CREATE TABLE code_requests (id INTEGER PRIMARY KEY);
+                CREATE TABLE code_request_writes (request INTEGER REFERENCES code_requests(id));
+                CREATE TABLE host_samples (id INTEGER PRIMARY KEY, sample TEXT);
+                CREATE TABLE record_compactions (id INTEGER PRIMARY KEY);
+                CREATE TABLE active_questions (id INTEGER PRIMARY KEY);
+                INSERT INTO host_samples VALUES (1, 'sample');
+                CREATE TRIGGER task_park_end AFTER UPDATE OF status ON tasks BEGIN DELETE FROM task_parks WHERE task=NEW.id; END;
+                CREATE TRIGGER task_space_close AFTER UPDATE OF status ON tasks WHEN NEW.copy='saving'
+                    BEGIN DELETE FROM task_space_saves WHERE task=NEW.id; END;
+                CREATE TRIGGER task_space_round AFTER INSERT ON task_iterations BEGIN DELETE FROM task_space_saves; END;
+                UPDATE tasks SET copy='held',copy_reason='fixture' WHERE id=1;
+                UPDATE close_items SET nudged=1;
+                INSERT INTO settings VALUES ('closed_copy_state:5', '{}'), ('close_save_holds', '{}'),
+                    ('idle_trim', '24'), ('stray_report_enabled', 'true'), ('chat_mcp_initial_v1', 'true'),
+                    ('chat_mcp_tags_v1', 'true'), ('inherit_tag_defaults_v1', 'true'), ('legacy_rules_v2', 'true'),
+                    ('cleanup_cursor', '"worktrees/task-5"'), ('tag_mcp:personal_agent', '["notes"]');''')
+            db.execute("UPDATE wait_jobs SET then_prompt='retired'")
+            db.commit()
+            jobs = [tuple(row) for row in db.execute('SELECT id,uid,status,title FROM tasks ORDER BY id')]
+        store = Store(root)
+        self.addCleanup(store.close)
+        names = {row[0] for row in store.db.execute('SELECT name FROM sqlite_master')}
+        self.assertEqual(names & (set(RETIRED_TABLES) | set(RETIRED_TRIGGERS)), set())
+        for table, columns in RETIRED_COLUMNS.items():
+            expected = set() if sqlite3.sqlite_version_info >= (3, 35, 0) else columns
+            self.assertEqual(columns & store._columns(table), expected, table)
+        self.assertEqual([tuple(row) for row in store.db.execute('SELECT id,uid,status,title FROM tasks ORDER BY id')], jobs)
+        self.assertEqual(store.get('cleanup_cursor'), 'worktrees/task-5')
+        self.assertEqual(store.get('tag_mcp:personal_agent'), ['notes'])
+        for key in ('closed_copy_state:5', 'close_save_holds', 'idle_trim', 'stray_report_enabled'):
+            self.assertIsNone(store.get(key), key)
+        for key in ('chat_mcp_initial_v1', 'chat_mcp_tags_v1', 'inherit_tag_defaults_v1', 'legacy_rules_v2'):
+            self.assertIs(store.get(key), True, key)
+        self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
+        self.assertEqual([tuple(row) for row in store.db.execute('PRAGMA integrity_check')], [('ok',)])
+        self.assertEqual(store.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        store.close()
+        Store(root).close()
+
+    def test_upgrade_on_older_sqlite_keeps_columns_and_retires_other_state(self):
+        root = self.root / 'older-sqlite'
+        root.mkdir()
+        fixture = Path(__file__).parent / 'fixtures/store-checkpoint.sql'
+        with closing(sqlite3.connect(root / 'state.sqlite')) as db:
+            db.executescript(fixture.read_text())
+            db.executescript("""CREATE TABLE task_space_saves (task INTEGER PRIMARY KEY);
+                CREATE TRIGGER task_space_close AFTER UPDATE OF status ON tasks WHEN NEW.copy='saving'
+                    BEGIN DELETE FROM task_space_saves WHERE task=NEW.id; END;
+                INSERT INTO settings VALUES ('stray_report_enabled', 'true');""")
+        with patch.object(sqlite3, 'sqlite_version_info', (3, 34, 1)):
+            store = Store(root)
+        self.addCleanup(store.close)
+        for table, columns in RETIRED_COLUMNS.items():
+            self.assertLessEqual(columns, store._columns(table), table)
+        names = {row[0] for row in store.db.execute('SELECT name FROM sqlite_master')}
+        self.assertTrue({'task_space_saves', 'task_space_close'}.isdisjoint(names))
+        self.assertIsNone(store.get('stray_report_enabled'))
+        self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
+
+    def test_a_store_older_than_the_floor_fails_unchanged_and_points_to_records_restore(self):
+        for name in ('store-2.0.sql', 'store-checkpoint.sql'):
+            with self.subTest(fixture=name):
+                root = self.root / ('old-' + name)
+                root.mkdir()
+                with closing(sqlite3.connect(root / 'state.sqlite')) as db:
+                    db.executescript((Path(__file__).parent / 'fixtures' / name).read_text())
+                    if name == 'store-checkpoint.sql':
+                        db.execute('ALTER TABLE outbox RENAME COLUMN sender TO missing_floor_column')
+                        db.commit()
+                    before = list(db.iterdump())
+                with self.assertRaisesRegex(RuntimeError, 'older than this Torii can upgrade.*records restore --source'):
+                    Store(root)
+                with closing(sqlite3.connect(root / 'state.sqlite')) as db:
+                    self.assertEqual(list(db.iterdump()), before)
+
+    def test_a_job_with_a_retired_status_is_below_the_floor(self):
+        root = self.root / 'proposed'
+        root.mkdir()
+        with closing(sqlite3.connect(root / 'state.sqlite')) as db:
+            db.executescript((Path(__file__).parent / 'fixtures/store-checkpoint.sql').read_text())
+            db.execute('PRAGMA ignore_check_constraints=ON')
+            db.execute("UPDATE tasks SET status='proposed' WHERE id=3")
+            db.commit()
+        with self.assertRaisesRegex(RuntimeError, 'retired status'):
+            Store(root)
+
+    def test_upgraded_and_fresh_stores_are_at_the_schema_version(self):
+        fresh = Store(self.root / 'fresh')
+        self.addCleanup(fresh.close)
+        for store in (self.store, fresh):
+            self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
 
     def test_checkpoint_pairing_and_group_mode_are_preserved(self):
         settings = {row['key']: json.loads(row['value']) for row in self.original_rows['settings']}

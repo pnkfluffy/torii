@@ -1,4 +1,5 @@
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -170,6 +171,19 @@ class ScratchWorktreeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(managed.is_dir())
         self.assertIn(managed, self.registered())
 
+    async def test_copied_worktree_stays_without_recording_a_failure(self):
+        original = self.add('original', self.root)
+        copy = self.scratch / 'copy'
+        shutil.copytree(original, copy)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=copy), self.git('rev-parse', 'origin/main'))
+
+        report = await scratch_worktrees.retire(self.store, self.task['id'])
+
+        self.assertEqual(report, {str(copy): 'worktree is not registered once'})
+        self.assertTrue(copy.is_dir())
+        self.assertIn(original, self.registered())
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM problems WHERE code='scratch-worktree-failed'").fetchone())
+
     async def test_one_failed_worktree_backs_off_and_the_others_retire(self):
         bad, good = self.add('bad'), self.add('good')
         self.add_worker('done')
@@ -201,8 +215,7 @@ class ScratchWorktreeTests(unittest.IsolatedAsyncioTestCase):
         with self.store.db:
             self.store.db.execute('INSERT INTO worker_temp_state(worker,finished,pending) VALUES (?,1,1) '
                                   'ON CONFLICT(worker) DO UPDATE SET finished=1,pending=1', (worker,))
-        with patch.object(worker_storage, '_processes_gone', return_value=True), \
-                patch('coordinator.close_saves.preserve_worker_proofs', new=AsyncMock(return_value=True)):
+        with patch.object(worker_storage, '_processes_gone', return_value=True):
             await storage.cleanup(worker)
         self.assertFalse(target.exists())
 

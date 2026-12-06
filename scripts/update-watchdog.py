@@ -18,6 +18,7 @@ import time
 
 KEY = 'telegram_update_v1'
 INSTALL_TIMEOUT = 3600
+STOP_GRACE = 30
 CLI_PACKAGES = {'claude': '@anthropic-ai/claude-code', 'codex': '@openai/codex'}
 TERMINAL = ('updated', 'failed', 'rolled_back', 'cancelled', 'current')
 PHASES = ('checking', 'offer', 'queued', 'checks', 'arming', 'armed', 'merge', 'tools',
@@ -47,7 +48,8 @@ def command(argv, cwd=None, timeout=120, env=None, raw=False):
 
 def local_npm():
     node = Path(shutil.which('node') or '/usr/bin/node').resolve()
-    for candidate in ('/opt/homebrew/bin/npm', '/opt/homebrew/opt/node@22/bin/npm',
+    for candidate in ('/opt/homebrew/bin/npm', '/opt/homebrew/opt/node@26/bin/npm',
+                      '/opt/homebrew/opt/node@22/bin/npm',
                       '/usr/local/bin/npm', '/usr/bin/npm', str(node.with_name('npm'))):
         if Path(candidate).resolve().name == 'npm-cli.js' and os.access(candidate, os.X_OK):
             return candidate
@@ -109,7 +111,8 @@ def version(binary, exact=False, timeout=None):
         except OSError:
             shebang = None
         if shebang == b'#!/usr/bin/env node':
-            for candidate in ('/opt/homebrew/bin/node', '/opt/homebrew/opt/node@22/bin/node',
+            for candidate in ('/opt/homebrew/bin/node', '/opt/homebrew/opt/node@26/bin/node',
+                              '/opt/homebrew/opt/node@22/bin/node',
                               '/usr/local/bin/node', '/usr/bin/node'):
                 node = Path(candidate).resolve()
                 if os.access(node, os.X_OK):
@@ -362,11 +365,21 @@ def rollback_code(record):
     return 'Torii restored to ' + record['old'][:7] + '.'
 
 
-def stop_old(record):
-    if record.get('old_process') and process_identity(record['old_pid']) == record['old_process']:
-        os.kill(record['old_pid'], signal.SIGKILL)
-        return True
-    return False
+def stop_old(record, reason):
+    pid, stamp = record.get('old_pid'), record.get('old_process')
+    if not stamp or process_identity(pid) != stamp:
+        return False
+    print('stopping old service pid=%s: %s; sending SIGTERM' % (pid, reason), flush=True)
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + STOP_GRACE
+    while time.monotonic() < deadline:
+        if process_identity(pid) != stamp:
+            print('old service pid=%s stopped after SIGTERM' % pid, flush=True)
+            return True
+        time.sleep(1)
+    print('old service pid=%s still running %ss after SIGTERM; sending SIGKILL' % (pid, STOP_GRACE), flush=True)
+    os.kill(pid, signal.SIGKILL)
+    return True
 
 
 def new_health(record, commit):
@@ -444,12 +457,13 @@ def watchdog(db, update_id, service_control=None, restart_timeout=240):
                              restart_from=dict(pid=record['old_pid'], process=record['old_process'])):
                     continue
                 try:
-                    stop_old(record)
+                    stop_old(record, 'the service did not start its restart within %ss' % int(min(110, restart_timeout)))
                 except ProcessLookupError:
                     pass
             elif started and old_alive and time.time() - started >= record.get('shutdown_grace', 50):
                 try:
-                    stop_old(record)
+                    stop_old(record, 'the service started its restart but was still running after %ss'
+                             % record.get('shutdown_grace', 50))
                 except ProcessLookupError:
                     pass
             if not old_alive and health_at is None:

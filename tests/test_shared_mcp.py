@@ -58,12 +58,12 @@ class SharedMcpConfigTests(unittest.TestCase):
         self.source({'example-mcp': self.work, 'other-mcp': self.personal,
                      'unrelated': {'type': 'http', 'url': 'http://127.0.0.1:1/other', 'headers': {}}})
         path = write_config(self.store)
-        self.assertEqual(path.parent, self.store.directory)
+        self.assertEqual(path.parent, self.store.directory / 'shared-mcp')
         self.assertTrue(path.name.startswith('shared-mcp-'))
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(path.read_text()),
                          {'mcpServers': {'example-mcp': self.work, 'other-mcp': self.personal}})
-        self.assertEqual(list(self.store.directory.glob('shared-mcp-*.tmp')), [])
+        self.assertEqual(list((self.store.directory / 'shared-mcp').glob('shared-mcp-*.tmp')), [])
         updated = dict(self.work, url='http://127.0.0.1:2/work')
         self.source({'example-mcp': updated, 'other-mcp': self.personal})
         updated_path = write_config(self.store)
@@ -131,7 +131,7 @@ class SharedMcpConfigTests(unittest.TestCase):
         self.assertEqual(json.loads(paths[0].read_text()),
                          {'mcpServers': {'example-mcp': self.work, 'other-mcp': self.personal}})
         self.assertEqual(paths[0].stat().st_mode & 0o777, 0o600)
-        self.assertEqual(list(self.store.directory.glob('shared-mcp-*.tmp')), [])
+        self.assertEqual(list((self.store.directory / 'shared-mcp').glob('shared-mcp-*.tmp')), [])
 
     def test_reuse_refreshes_file_and_removes_only_stale_versions(self):
         self.source({'example-mcp': self.work})
@@ -139,9 +139,12 @@ class SharedMcpConfigTests(unittest.TestCase):
         self.source({'example-mcp': dict(self.work, url='http://127.0.0.1:2/work')})
         second = write_config(self.store)
         old = time.time() - 3700
-        os.utime(first, (old, old))
+        loose = self.store.directory / 'shared-mcp-from-before-the-folder.json'
+        loose.write_text('{}')
+        for path in (first, loose):
+            os.utime(path, (old, old))
         self.assertEqual(write_config(self.store), second)
-        self.assertFalse(first.exists())
+        self.assertFalse(first.exists() or loose.exists())
         os.utime(second, (old, old))
         self.assertEqual(write_config(self.store), second)
         self.assertGreater(second.stat().st_mtime, old)

@@ -6,6 +6,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+for _name in tuple(os.environ):
+    if _name.startswith('TORII_') and _name not in (
+            'TORII_STATE_DIR', 'TORII_TEST_PARTS', 'TORII_TEST_TIMEOUT_SCALE',
+            'TORII_PYTHON', 'TORII_VERIFY_PROOF_ROOT', 'TORII_OPENCODE_CONTRACT_BINARY',
+            'TORII_CODEX_CONTRACT', 'TORII_CODEX_CONTRACT_OUTPUT', 'TORII_CODEX_MCP_CONTRACT',
+            'TORII_SWITCHING_CONTRACT', 'TORII_OWNERSHIP_DARWIN'):
+        del os.environ[_name]
+
+
 def _security_guard(event, args):
     if event not in ('subprocess.Popen', 'os.exec', 'os.posix_spawn', 'os.system'):
         return

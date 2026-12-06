@@ -43,7 +43,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.git('branch', 'torii/task-2')
         saved = self.state.resolve() / 'cow-worktrees' / 'task-2'
         with patch.object(extension, 'optional', lambda name: None if name == 'tree_maker' else real(name)), \
-                patch.object(workspaces, '_mounted', lambda path: True):
+                patch.object(workspaces, 'volume_available', return_value=True):
             made = await prepare_task_workspace(self.project, self.state, 2, saved_cwd=str(saved))
         self.assertEqual(Path(made['cwd']), saved.resolve())
         self.assertEqual(self.git('rev-parse', 'HEAD', cwd=saved).stdout.strip(), self.base)

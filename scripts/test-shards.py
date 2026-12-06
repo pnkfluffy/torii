@@ -6,18 +6,24 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 import json
+import math
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from coordinator import host_os
 
 
 FAILED_IMPORT_PREFIX = 'unittest.loader._FailedTest.'
 MODULE_SKIP_PREFIX = 'unittest.loader.ModuleSkipped.'
+MIN_MODULE_TIMEOUT = 300
 
 
 class ModuleLoadTest(unittest.TestCase):
@@ -105,10 +111,16 @@ class RecordingResult(unittest.TextTestResult):
         super().__init__(*args, **kwargs)
         self.ids = []
         self.failed = []
+        self.seconds = Counter()
 
     def startTest(self, test):
+        self.started = time.perf_counter()
         super().startTest(test)
         self.ids.append(test.id())
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        self.seconds[test.id()] += time.perf_counter() - self.started
 
     def addError(self, test, err):
         super().addError(test, err)
@@ -130,14 +142,19 @@ class RecordingResult(unittest.TextTestResult):
 
 def run(args):
     suite = discover(args.root, args.modules)
-    selected = plan(suite, args.parts, read_timings(args.timings, args.suite),
-                    args.split_modules)[args.part - 1]
+    if args.ids is None:
+        selected = plan(suite, args.parts, read_timings(args.timings, args.suite),
+                        args.split_modules)[args.part - 1]
+    else:
+        ids = set(args.ids)
+        selected = unittest.TestSuite(test for test in individual_tests(suite) if test.id() in ids)
     runner = unittest.TextTestRunner(verbosity=2, resultclass=RecordingResult,
                                    warnings=None if sys.warnoptions else 'default')
     result = runner.run(selected)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps({'part': args.part, 'parts': args.parts,
-                                      'ids': result.ids, 'failed': sorted(set(result.failed))}, indent=2) + '\n')
+                                      'ids': result.ids, 'failed': sorted(set(result.failed)),
+                                      'seconds': result.seconds}, indent=2) + '\n')
     print('Part %d/%d: %d tests ran' % (args.part, args.parts, result.testsRun))
     return 0 if result.wasSuccessful() else 1
 
@@ -179,22 +196,77 @@ def stop_part(process):
 def parallel(args):
     args.results.mkdir(parents=True, exist_ok=True)
     interrupted = None
+    jobs = []
+    reported = set()
+    report_lock = Lock()
+    if args.shard:
+        timings = read_timings(args.timings, args.suite)
+        for suite in plan(discover(args.root, args.modules), args.parts, timings, args.split_modules):
+            modules = {}
+            for name in test_ids(suite):
+                modules.setdefault(module_of(name), []).append(name)
+            jobs.append(modules)
 
     def interrupt(signum, frame):
         nonlocal interrupted
         if interrupted is None:
             interrupted = signum
 
+    def run_command(command, environment, log, deadline, terminated):
+        if deadline <= time.monotonic():
+            return 124
+        with subprocess.Popen(command, env=environment, stdout=log, stderr=subprocess.STDOUT,
+                              start_new_session=True) as process:
+            try:
+                while interrupted is None and time.monotonic() < deadline:
+                    try:
+                        return process.wait(timeout=min(.2, max(0, deadline - time.monotonic())))
+                    except subprocess.TimeoutExpired:
+                        pass
+                return 124 if interrupted is None else 128 + interrupted
+            finally:
+                terminated.update(stop_part(process))
+
+    def run_modules(part, command, environment, log, root, output, terminated, deadline):
+        code, timed_out = 0, []
+        record = {'part': part, 'parts': args.parts, 'ids': [], 'failed': [], 'seconds': {}}
+        module_output = root / 'module.json'
+        for module, ids in jobs[part - 1].items():
+            if interrupted is not None or time.monotonic() >= deadline:
+                code = 124 if interrupted is None else 128 + interrupted
+                break
+            timeout = max(MIN_MODULE_TIMEOUT, math.ceil(3 * timings.get(module, 0)))
+            module_deadline = time.monotonic() + timeout
+            result = run_command([*command, '--output', str(module_output), '--modules', module,
+                                  '--ids', *ids], environment, log, min(deadline, module_deadline), terminated)
+            code = 124 if result == 124 else code or result
+            if result == 124 and module_deadline <= deadline:
+                timed_out.append(module)
+                with report_lock:
+                    if module not in reported:
+                        reported.add(module)
+                        print('TIMEOUT module %s after %d s (shard %s, %s)' %
+                              (module, timeout, args.shard, host_os.SYSTEM), flush=True)
+            if result in (0, 1) and module_output.is_file():
+                actual = json.loads(module_output.read_text())
+                record['ids'].extend(actual['ids'])
+                record['failed'].extend(actual['failed'])
+                record['seconds'].update(actual['seconds'])
+            module_output.unlink(missing_ok=True)
+        output.write_text(json.dumps(record, indent=2) + '\n')
+        return code, timed_out
+
     def run_part(part):
         output = args.results / ('part-%d.json' % part)
         command = [sys.executable, str(Path(__file__).resolve()), 'run',
                    '--root', str(args.root), '--suite', args.suite,
                    '--timings', str(args.timings), '--parts', str(args.parts),
-                   '--part', str(part), '--output', str(output)]
-        if args.modules:
+                   '--part', str(part)]
+        if args.modules and not args.shard:
             command += ['--modules', *args.modules]
-        if args.split_modules:
+        if args.split_modules and not args.shard:
             command.append('--split-modules')
+        terminated, timed_out = set(), []
         with tempfile.TemporaryDirectory(prefix='p%d' % part) as temporary:
             root = Path(temporary)
             paths = {'HOME': root / 'h', 'TMPDIR': root / 't',
@@ -206,24 +278,17 @@ def parallel(args):
                 path.mkdir(mode=0o700, parents=True, exist_ok=True)
             environment = dict(os.environ, **{name: str(path) for name, path in paths.items()})
             environment.update(TEMP=str(paths['TMPDIR']), TMP=str(paths['TMPDIR']))
-            with output.with_suffix('.log').open('w') as log, subprocess.Popen(
-                    command, env=environment, stdout=log, stderr=subprocess.STDOUT,
-                    start_new_session=True) as process:
+            with output.with_suffix('.log').open('w') as log:
                 deadline = time.monotonic() + 1800
-                try:
-                    while interrupted is None and time.monotonic() < deadline:
-                        try:
-                            code = process.wait(timeout=.2)
-                            break
-                        except subprocess.TimeoutExpired:
-                            pass
-                    else:
-                        code = 124 if interrupted is None else 128 + interrupted
-                finally:
-                    pids = stop_part(process)
+                if args.shard:
+                    code, timed_out = run_modules(part, command, environment, log, root, output, terminated, deadline)
+                else:
+                    code = run_command([*command, '--output', str(output)], environment, log, deadline, terminated)
         status = {'part': part, 'exit_code': code}
-        if pids:
-            status['warnings'] = [{'terminated_pids': pids}]
+        if terminated:
+            status['warnings'] = [{'terminated_pids': sorted(terminated)}]
+        if timed_out:
+            status['timed_out'] = timed_out
         return status
 
     previous = {}
@@ -296,6 +361,7 @@ def main(argv=None):
     running = commands.add_parser('run')
     concurrent = commands.add_parser('parallel')
     concurrent.add_argument('--status-file', type=Path)
+    concurrent.add_argument('--shard')
     checking = commands.add_parser('check')
     for command in (running, concurrent, checking):
         command.add_argument('--root', type=Path, default=Path.cwd())
@@ -303,6 +369,7 @@ def main(argv=None):
                              required='TORII_TEST_PARTS' not in os.environ)
         command.add_argument('--modules', nargs='+', default=[])
     running.add_argument('--part', type=int, required=True)
+    running.add_argument('--ids', nargs='+')
     for command in (running, concurrent):
         command.add_argument('--split-modules', action='store_true')
         command.add_argument('--suite', choices=('test', 'public'), required=True)

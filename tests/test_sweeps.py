@@ -77,11 +77,11 @@ class SweepTests(unittest.TestCase):
         start = time.time()
         for count in range(2, 30):
             with patch('coordinator.sweeps.time.time', return_value=start + count * 2 * sweeps.LIMIT):
-                self.run_sweep([2])
+                self.assertEqual(sweeps.run(self.store, 'trim', [2], self.action), [2])
             state = self.state(2)
             self.assertEqual(state['failures'], count)
             self.assertEqual(state['retry'] - state['failed'], min(sweeps.FIRST * 2 ** (count - 1), sweeps.LIMIT))
-        self.assertEqual(len(self.rows()), 29)
+            self.assertEqual(len(self.rows()), 1)
 
     def test_success_clears_failure_state(self):
         self.run_sweep([2])
@@ -89,6 +89,9 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(sweeps.run(self.store, 'trim', [2], lambda item: None), [2])
         self.assertIsNone(self.state(2))
         self.assertIsNone(sweeps.next_retry(self.store, 'trim'))
+        self.run_sweep([2])
+        self.assertEqual(self.state(2)['failures'], 1)
+        self.assertEqual(len(self.rows()), 2)
 
     def test_limit_counts_only_due_items(self):
         self.run_sweep([2])

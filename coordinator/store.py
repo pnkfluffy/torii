@@ -14,7 +14,7 @@ import stat
 import time
 import re
 
-from . import extension, problems, records
+from . import extension, problems, records_documents, records_format, records_journal, records_redact, restart_backup, sweeps
 from .scrub import Scrubber, TOKEN
 from .outbox_files import Connection, remove as remove_outbox_file
 from .control_api import FINISHES, STAGES
@@ -23,6 +23,7 @@ from .waits import WaitStore
 
 
 COMMAND = re.compile(r'/[A-Za-z0-9_]{1,32}\Z')
+PSTACK_REPORT = re.compile(r'pstack: .+ \| principles: .+ \| verify: .+')
 PR = re.compile(r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)\Z')
 
 SERVICE_EVENTS = ('forum_topic_edited', 'forum_topic_closed', 'forum_topic_reopened',
@@ -31,6 +32,25 @@ SERVICE_EVENTS = ('forum_topic_edited', 'forum_topic_closed', 'forum_topic_reope
                   'new_chat_photo', 'delete_chat_photo', 'message_auto_delete_timer_changed')
 
 logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 2
+FLOOR = {
+    'tasks': ('pr_claimed', 'uid', 'record_path', 'log'), 'task_iterations': ('summary', 'record'),
+    'messages': ('prepare_failures', 'prepare_retry_at'), 'close_items': ('created',),
+    'workers': ('started_at', 'no_handoff', 'handoff', 'kind', 'routed_from', 'pstack_at_pin'),
+    'outbox': ('image_source', 'task', 'sender'), 'envelope_effects': ('retry',),
+    'envelopes': ('prompt_effect', 'prompt_message', 'prompt_date'), 'waits': ('source_worker',),
+}
+RETIRED_TRIGGERS = ('task_space_close', 'task_space_round', 'task_park_end')
+RETIRED_TABLES = ('task_space_saves', 'task_parks', 'idle_trims', 'idle_trim_workers', 'results_fade_claims',
+                  'results_blocked', 'results_shrunk', 'code_request_writes', 'code_requests', 'host_samples',
+                  'record_compactions', 'active_questions', 'stale_records', 'restored_record_asks',
+                  'session_cleanup_homes')
+RETIRED_COLUMNS = {'tasks': {'copy', 'copy_reason'}, 'close_items': {'nudged'},
+                   'wait_jobs': {'then_provider', 'then_prompt', 'then_model', 'then_effort', 'then_work'}}
+RETIRED_SETTINGS = ('close_save_holds', 'close_clears_space', 'idle_trim',
+                    'envelope_prompt_exit', 'envelope_prompt_date', 'plugin_chats')
+RETIRED_SETTING_PATTERNS = ('close_saves_*', 'closed_copy_*', 'stray_report_*')
 
 
 def retry_delay(attempts, retry_after=None):
@@ -197,7 +217,6 @@ class Store(WaitStore):
             self.db._outbox_owner = self
             self.db.execute('PRAGMA secure_delete=ON')
             self.db.execute('PRAGMA foreign_keys=ON')
-            self.code_requests = extension.optional('code_requests')
             return
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory.chmod(0o700)
@@ -216,12 +235,8 @@ class Store(WaitStore):
             started = time.monotonic()
             schema = """
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS idle_trims (task INTEGER PRIMARY KEY, idle_since REAL NOT NULL, active INTEGER NOT NULL DEFAULT 0, trimmed INTEGER NOT NULL DEFAULT 0);
-                CREATE TABLE IF NOT EXISTS idle_trim_workers (worker INTEGER PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS job_size_alarms (task INTEGER PRIMARY KEY, base INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS job_results_sizes (task INTEGER PRIMARY KEY, bytes INTEGER NOT NULL, measured REAL NOT NULL);
-                CREATE TABLE IF NOT EXISTS stale_records (task INTEGER PRIMARY KEY, version INTEGER NOT NULL, since REAL);
-                CREATE TABLE IF NOT EXISTS restored_record_asks (task INTEGER PRIMARY KEY, text TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS topics (
                     id TEXT PRIMARY KEY, chat INTEGER NOT NULL, thread INTEGER NOT NULL,
                     name TEXT NOT NULL, telegram_title TEXT, cwd TEXT NOT NULL, provider TEXT,
@@ -232,14 +247,17 @@ class Store(WaitStore):
                     id INTEGER PRIMARY KEY, topic TEXT NOT NULL REFERENCES topics(id),
                     number INTEGER NOT NULL, title TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'open'
-                        CHECK(status IN ('open','interrupted','waiting','done','dropped','proposed','expired')),
+                        CHECK(status IN ('open','interrupted','waiting','done','dropped')),
                     worktree TEXT, notes TEXT, created REAL NOT NULL, updated REAL NOT NULL,
                     secrets TEXT, origin INTEGER REFERENCES messages(id), pr TEXT,
+                    pr_claimed INTEGER NOT NULL DEFAULT 0 CHECK(pr_claimed IN (0,1)),
                     iteration INTEGER NOT NULL DEFAULT 0 CHECK(iteration>=0),
                     finish TEXT CHECK(finish IN ('merged','live','answered','delivered')), reason TEXT,
-                    copy TEXT NOT NULL DEFAULT 'present' CHECK(copy IN ('present','saving','held','cleared')),
-                    copy_reason TEXT, parent INTEGER REFERENCES tasks(id), uid TEXT, record_path TEXT, log TEXT,
+                    parent INTEGER REFERENCES tasks(id), uid TEXT, record_path TEXT, log TEXT,
                     UNIQUE(topic,number));
+                CREATE UNIQUE INDEX IF NOT EXISTS tasks_uid ON tasks(uid);
+                CREATE TABLE IF NOT EXISTS task_refs (task INTEGER NOT NULL REFERENCES tasks(id),
+                    ref TEXT NOT NULL, added REAL NOT NULL, PRIMARY KEY(task,ref));
                 CREATE TABLE IF NOT EXISTS task_iterations (
                     id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id),
                     k INTEGER NOT NULL CHECK(k>=0), opened REAL NOT NULL, closed REAL,
@@ -250,7 +268,7 @@ class Store(WaitStore):
                     attempts INTEGER NOT NULL DEFAULT 0, resume_at REAL, progress_head TEXT,
                     nudged INTEGER NOT NULL DEFAULT 0, last_worker INTEGER REFERENCES workers(id),
                     head TEXT, saved TEXT, rebuild_seconds REAL, bytes_freed INTEGER,
-                    space_outbox_after INTEGER NOT NULL DEFAULT 0, summary TEXT, wait INTEGER REFERENCES waits(id),
+                    space_outbox_after INTEGER NOT NULL DEFAULT 0, summary TEXT, wait INTEGER REFERENCES waits(id), record TEXT,
                     UNIQUE(task,k));
                 CREATE TABLE IF NOT EXISTS task_links (
                     task INTEGER NOT NULL REFERENCES tasks(id), target INTEGER NOT NULL REFERENCES tasks(id),
@@ -267,7 +285,7 @@ class Store(WaitStore):
                     host TEXT, work TEXT NOT NULL DEFAULT 'research', started_at REAL, no_handoff INTEGER,
                     handoff TEXT, kind TEXT, routed_from TEXT,
                     iteration INTEGER NOT NULL DEFAULT 0 CHECK(iteration>=0),
-                    resume_of INTEGER REFERENCES workers(id));
+                    resume_of INTEGER REFERENCES workers(id), pstack_at_pin INTEGER);
                 CREATE UNIQUE INDEX IF NOT EXISTS workers_resume_of ON workers(resume_of) WHERE resume_of IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS worker_briefs (
                     worker INTEGER PRIMARY KEY REFERENCES workers(id) ON DELETE CASCADE,
@@ -294,7 +312,8 @@ class Store(WaitStore):
                     reaction_retry REAL NOT NULL DEFAULT 0,
                     reaction_attempts INTEGER NOT NULL DEFAULT 0,
                     created REAL NOT NULL, updated REAL NOT NULL, from_name TEXT,
-                    reaction_first_failed REAL, batch_id INTEGER);
+                    reaction_first_failed REAL, batch_id INTEGER, prepare_failures INTEGER NOT NULL DEFAULT 0,
+                    prepare_retry_at REAL);
                 CREATE TABLE IF NOT EXISTS outbox (
                     id INTEGER PRIMARY KEY, topic TEXT NOT NULL REFERENCES topics(id),
                     kind TEXT NOT NULL, text TEXT NOT NULL, reply_to INTEGER,
@@ -306,6 +325,8 @@ class Store(WaitStore):
                     reaction_attempts INTEGER NOT NULL DEFAULT 0, reaction_first_failed REAL,
                     as_document INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL DEFAULT 0,
                     image_source TEXT, task INTEGER, sender TEXT);
+                CREATE TABLE IF NOT EXISTS outbox_uploads (
+                    outbox INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE, error TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS attachments (
                     id INTEGER PRIMARY KEY, topic TEXT NOT NULL REFERENCES topics(id),
                     message INTEGER NOT NULL, file_id TEXT NOT NULL, mime TEXT NOT NULL,
@@ -326,6 +347,8 @@ class Store(WaitStore):
                     created REAL NOT NULL, expires REAL NOT NULL, armed_at REAL, filled_at REAL,
                     length INTEGER, fingerprint TEXT, updated REAL NOT NULL, arm_thread INTEGER,
                     prompt_effect INTEGER, prompt_message INTEGER, prompt_date INTEGER);
+                CREATE TABLE IF NOT EXISTS envelope_cards (
+                    outbox INTEGER PRIMARY KEY REFERENCES outbox(id), envelope INTEGER NOT NULL REFERENCES envelopes(id));
                 CREATE TABLE IF NOT EXISTS envelope_events (
                     id INTEGER PRIMARY KEY, envelope INTEGER REFERENCES envelopes(id), name TEXT,
                     event TEXT NOT NULL CHECK(event IN ('ask','arm','fill','reject','use','cancel','expire','revoke','delete_failed')),
@@ -336,7 +359,7 @@ class Store(WaitStore):
                     message INTEGER, text TEXT, attempts INTEGER NOT NULL DEFAULT 0,
                     next_attempt REAL NOT NULL DEFAULT 0,
                     state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','done','failed')),
-                    created REAL NOT NULL, thread INTEGER);
+                    created REAL NOT NULL, thread INTEGER, retry INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS problems (
                     id INTEGER PRIMARY KEY, created REAL NOT NULL, area TEXT NOT NULL, code TEXT NOT NULL,
                     detail TEXT, topic TEXT, task INTEGER, worker INTEGER, message INTEGER, attachment INTEGER);
@@ -355,10 +378,25 @@ class Store(WaitStore):
                     created REAL NOT NULL, iteration INTEGER NOT NULL DEFAULT 0 CHECK(iteration>=0));
                 CREATE INDEX IF NOT EXISTS task_stamps_task ON task_stamps(task,id);
                 CREATE INDEX IF NOT EXISTS task_stamps_created ON task_stamps(created);
+                CREATE TABLE IF NOT EXISTS close_items (
+                    id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id), k INTEGER NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('decision','open')), text TEXT NOT NULL, why TEXT,
+                    state TEXT CHECK(state IN ('open','promoted','dismissed')), job INTEGER REFERENCES tasks(id), settled REAL,
+                    created REAL);
+                CREATE INDEX IF NOT EXISTS close_items_task ON close_items(task,k);
+                CREATE TABLE IF NOT EXISTS task_journal (
+                    id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id), at TEXT, "by" TEXT,
+                    kind TEXT NOT NULL, text TEXT NOT NULL, extra TEXT);
+                CREATE INDEX IF NOT EXISTS task_journal_task ON task_journal(task,kind,id);
                 CREATE TABLE IF NOT EXISTS worker_ledger_pending (
                     message INTEGER PRIMARY KEY REFERENCES messages(id), worker INTEGER NOT NULL REFERENCES workers(id),
                     attempted REAL NOT NULL DEFAULT 0);
             """
+            version = self.db.execute('PRAGMA user_version').fetchone()[0]
+            upgrade = version < SCHEMA_VERSION and self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone() is not None
+            if upgrade:
+                self._require_floor()
             for statement in schema.split(';'):
                 if statement.strip():
                     self.db.execute(statement)
@@ -370,41 +408,17 @@ class Store(WaitStore):
                         epoch=worker_temp_state.epoch+1;
                     END''' % ('insert' if event == 'INSERT' else 'finish', event))
             self.db.execute('UPDATE worker_temp_state SET pending=1 WHERE pending=2')
-            self.code_requests = extension.optional('code_requests')
-            if self.code_requests is not None:
-                self.code_requests.install_schema(self)
-            for name, kind in (('started_at', 'REAL'), ('no_handoff', 'INTEGER'), ('handoff', 'TEXT'), ('kind', 'TEXT'), ('routed_from', 'TEXT')):
-                if name not in self._columns('workers'):
-                    self.db.execute('ALTER TABLE workers ADD COLUMN ' + name + ' ' + kind)
-            self._migrate_task_uids()
-            self._migrate_followups()
-            initial_chat_mcp = extension.optional('chat_mcp_initial')
-            private_install = initial_chat_mcp is not None and initial_chat_mcp.install(self)
-            from .chat_mcp import migrate_shared
-            migrate_shared(self)
             usage_events = extension.optional('usage_events')
             if usage_events is not None:
                 usage_events.install(self)
             from .session_storage import install as install_session_storage
             install_session_storage(self)
-            from .close_saves import migrate
-            migrate(self)
-            from .records import install_history, install_keep
+            from .records_keep import install_keep
             install_keep(self)
-            install_history(self)
             from .waits import install_schema as install_waits
             install_waits(self)
-            if 'image_source' not in self._columns('outbox'):
-                self.db.execute('ALTER TABLE outbox ADD COLUMN image_source TEXT')
-            if 'task' not in self._columns('outbox'):
-                self.db.execute('ALTER TABLE outbox ADD COLUMN task INTEGER')
-            if 'sender' not in self._columns('outbox'):
-                self.db.execute('ALTER TABLE outbox ADD COLUMN sender TEXT')
-            for column in ('prompt_effect', 'prompt_message', 'prompt_date'):
-                if column not in self._columns('envelopes'):
-                    self.db.execute('ALTER TABLE envelopes ADD COLUMN ' + column + ' INTEGER')
-            self.db.execute('DROP INDEX IF EXISTS envelopes_armed_chat')
-            self.db.execute("DELETE FROM settings WHERE key IN ('envelope_prompt_exit','envelope_prompt_date')")
+            from .lifecycle import install_schema as install_job_lifecycle
+            install_job_lifecycle(self)
             self.db.execute('''CREATE TABLE IF NOT EXISTS parent_reply_turns (
                 host TEXT NOT NULL, turn TEXT NOT NULL, provider TEXT NOT NULL,
                 topic TEXT NOT NULL REFERENCES topics(id) ON UPDATE CASCADE, outbox_start INTEGER NOT NULL,
@@ -427,20 +441,23 @@ class Store(WaitStore):
                 'CREATE INDEX IF NOT EXISTS service_requests_states ON service_requests(state,id)',
                 'CREATE INDEX IF NOT EXISTS attachment_groups ON attachments(topic,group_id)',
                 'CREATE INDEX IF NOT EXISTS outbox_messages ON outbox(telegram_message,topic) WHERE delivered=1',
+                "CREATE INDEX IF NOT EXISTS outbox_pending_envelope_edits ON outbox(edit_message) WHERE delivered=0 AND kind='envelope' AND edit_message IS NOT NULL",
                 'CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(id) WHERE delivered=0',
                 'CREATE INDEX IF NOT EXISTS outbox_topic_pending ON outbox(topic,id) WHERE delivered=0',
                 "CREATE UNIQUE INDEX IF NOT EXISTS envelopes_live_name ON envelopes(name) WHERE state IN ('open','armed')",
                 "CREATE UNIQUE INDEX IF NOT EXISTS envelopes_filled_name ON envelopes(name) WHERE state='filled'",
                 'CREATE UNIQUE INDEX IF NOT EXISTS envelopes_token ON envelopes(token_hash) WHERE token_hash IS NOT NULL',
+                "CREATE INDEX IF NOT EXISTS envelope_retry_messages ON envelope_effects(chat,message) WHERE kind='reply' AND retry=1 AND message IS NOT NULL",
                 'CREATE INDEX IF NOT EXISTS problems_created ON problems(created)',
             ):
                 self.db.execute(statement)
+            if upgrade:
+                self._retire()
+            if version < SCHEMA_VERSION:
+                self.db.execute('PRAGMA user_version=%d' % SCHEMA_VERSION)
             problems = self.db.execute('PRAGMA foreign_key_check').fetchall()
             if problems:
                 raise sqlite3.IntegrityError('Migration left invalid foreign keys')
-            if not private_install:
-                from .legacy_rules import migrate as migrate_legacy_rules
-                migrate_legacy_rules(self)
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -453,40 +470,37 @@ class Store(WaitStore):
                 logger.warning('slow store initialization seconds=%.3f pid=%s', elapsed, os.getpid())
         self.db.execute('PRAGMA foreign_keys=ON')
 
-    def _migrate_task_uids(self):
-        from .records import path
-        if 'uid' not in self._columns('tasks'):
-            self.db.execute('ALTER TABLE tasks ADD COLUMN uid TEXT')
-        if 'record_path' not in self._columns('tasks'):
-            self.db.execute('ALTER TABLE tasks ADD COLUMN record_path TEXT')
-        self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS tasks_uid ON tasks(uid)')
-        for row in self.db.execute('SELECT id FROM tasks WHERE uid IS NULL').fetchall():
-            self.db.execute('UPDATE tasks SET uid=? WHERE id=?', (self._new_task_uid(), row['id']))
-        for row in self.db.execute('SELECT id,topic,number FROM tasks WHERE record_path IS NULL').fetchall():
-            self.db.execute('UPDATE tasks SET record_path=? WHERE id=?',
-                            (str(path(self.directory, dict(row)).relative_to(self.directory)), row['id']))
-
     def _new_task_uid(self):
         while True:
             uid = secrets.token_hex(4)
             if not self.db.execute('SELECT 1 FROM tasks WHERE uid=?', (uid,)).fetchone():
                 return uid
 
-    def _migrate_followups(self):
-        schema = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone()[0]
-        if "'proposed'" not in schema:
-            objects = [row[0] for row in self.db.execute(
-                "SELECT sql FROM sqlite_master WHERE tbl_name='tasks' AND type IN ('index','trigger') AND sql IS NOT NULL")]
-            schema = re.sub(r'^CREATE TABLE (?:"tasks"|tasks)', 'CREATE TABLE tasks_new', schema, count=1)
-            schema = schema.replace("'open','interrupted','waiting','done','dropped'",
-                                    "'open','interrupted','waiting','done','dropped','proposed','expired'")
-            self.db.execute(schema)
-            columns = ','.join(self._columns('tasks'))
-            self.db.execute('INSERT INTO tasks_new (' + columns + ') SELECT ' + columns + ' FROM tasks')
-            self.db.execute('DROP TABLE tasks')
-            self.db.execute('ALTER TABLE tasks_new RENAME TO tasks')
-            for statement in objects:
-                self.db.execute(statement)
+    def _require_floor(self):
+        """Refuse a schema older than the upgrade floor: its one-time migrations no longer ship."""
+        missing = [table + '.' + column for table, columns in FLOOR.items() for column in columns
+                   if column not in self._columns(table)]
+        if missing or self.db.execute("""SELECT 1 FROM tasks WHERE uid IS NULL OR record_path IS NULL
+                OR status NOT IN ('open','interrupted','waiting','done','dropped') LIMIT 1""").fetchone():
+            raise RuntimeError(
+                'state.sqlite in %s is older than this Torii can upgrade (%s). Start Torii with a new state directory and '
+                'rebuild it from the old records: python3 -m coordinator --state-dir <new state> records restore '
+                '--source %s' % (self.directory, ', '.join(missing) or 'jobs without an id or with a retired status',
+                                 self.directory / 'records'))
+
+    def _retire(self):
+        """Drop the tables, triggers, columns and settings of retired features, once."""
+        for name in RETIRED_TRIGGERS:
+            self.db.execute('DROP TRIGGER IF EXISTS ' + name)
+        for name in RETIRED_TABLES:
+            self.db.execute('DROP TABLE IF EXISTS ' + name)
+        if sqlite3.sqlite_version_info >= (3, 35, 0):
+            for table, columns in RETIRED_COLUMNS.items():
+                for column in columns & self._columns(table):
+                    self.db.execute('ALTER TABLE %s DROP COLUMN %s' % (table, column))
+        self.db.execute('DELETE FROM settings WHERE key IN (%s) OR %s' % (
+            ','.join('?' * len(RETIRED_SETTINGS)), ' OR '.join(['key GLOB ?'] * len(RETIRED_SETTING_PATTERNS))),
+            RETIRED_SETTINGS + RETIRED_SETTING_PATTERNS)
 
     def chat(self):
         return self.get('group')
@@ -501,22 +515,7 @@ class Store(WaitStore):
         self.db.close()
 
     def backup_for_restart(self):
-        folder = self.directory / 'backups'
-        folder.mkdir(mode=0o700, exist_ok=True)
-        folder.chmod(0o700)
-        target = folder / ('state-before-restart-%d.sqlite' % time.time_ns())
-        copy = sqlite3.connect(str(target))
-        try:
-            target.chmod(0o600)
-            self.db.backup(copy)
-        except BaseException:
-            copy.close()
-            target.unlink()
-            raise
-        copy.close()
-        for old in sorted(folder.glob('state-before-restart-*.sqlite'))[:-5]:
-            old.unlink()
-        return target
+        return restart_backup.save(self.db, self.directory / 'backups')
 
     def get(self, key, default=None):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -591,8 +590,8 @@ class Store(WaitStore):
                                elapsed, Path(caller.f_code.co_filename).name, caller.f_lineno,
                                caller.f_code.co_name, os.getpid())
         if pending:
-            from .records import sweep
-            sweep(self, task_ids=pending)
+            from .records_documents import write_closes
+            write_closes(self, task_ids=pending)
 
     def topics(self):
         return [dict(r) for r in self.db.execute("SELECT * FROM topics ORDER BY id")]
@@ -602,12 +601,10 @@ class Store(WaitStore):
             with self.transaction():
                 return action(*args, **kwargs)
         except Exception as error:
-            problems.record(self, 'waits', code, type(error).__name__)
+            problems.record(self, 'waits', code, sweeps.describe(error), limit=sweeps.DETAIL)
             return None
 
-    def task_create(self, topic, title, worktree=None, notes=None, secrets=None, origin=None, finish=None, parent=None, status='open', blocked_by=()):
-        if status not in ('open', 'proposed'):
-            raise ValueError('Invalid initial job status')
+    def task_create(self, topic, title, worktree=None, notes=None, secrets=None, origin=None, finish=None, parent=None, blocked_by=()):
         if not self.topic(topic):
             raise ValueError('Unknown channel')
         if not isinstance(title, str) or not title.strip():
@@ -625,31 +622,26 @@ class Store(WaitStore):
             for blocker in blocked_by:
                 if type(blocker) is not int or not self.task_get(blocker):
                     raise ValueError('Unknown blocking job')
-            from . import records
             task_id = self.db.execute('SELECT COALESCE(MAX(id),0)+1 FROM tasks').fetchone()[0]
             number = self.db.execute('SELECT COALESCE(MAX(number),0)+1 FROM tasks WHERE topic=?', (topic,)).fetchone()[0]
-            task = dict(id=task_id, topic=topic, number=number, title=title.strip(), status=status,
+            task = dict(id=task_id, topic=topic, number=number, title=title.strip(), status='open',
                         notes=notes, origin=origin, created=now, updated=now, finish=finish, parent=parent,
                         uid=self._new_task_uid(), pr=None)
-            record_path = str(records.path(self.directory, task).relative_to(self.directory))
-            row = self.db.execute('''INSERT INTO tasks(id,topic,number,title,worktree,notes,secrets,origin,created,updated,finish,parent,uid,record_path,status)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            record_path = str(records_journal.path(self.directory, task).relative_to(self.directory))
+            row = self.db.execute('''INSERT INTO tasks(id,topic,number,title,worktree,notes,secrets,origin,created,updated,finish,parent,uid,record_path)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                                   (task_id, topic, number, title.strip(), worktree, notes,
                                    json.dumps(secrets) if secrets else None, origin, now, now, finish, parent,
-                                   task['uid'], record_path, status))
+                                   task['uid'], record_path))
             self.db.executemany("INSERT INTO task_links(task,target,kind) VALUES (?,?,'blocked_by')",
                                 [(task_id, blocker) for blocker in set(blocked_by)])
-            records.add_refs(self, task_id, records.folder_refs(title + '\n' + (notes or '')))
-            if parent is not None:
-                self.record_mark_stale(parent)
+            records_journal.add_refs(self, task_id, records_journal.folder_refs(title + '\n' + (notes or '')))
             self.db.execute('''INSERT INTO task_iterations(task,k,opened,opened_by,origin)
                 VALUES (?,0,?,'create',?)''', (row.lastrowid, now, origin))
-            self.record_mark_stale(task_id)
             from .reactions import set_desired
             set_desired(self, origin, '👀')
-        if status == 'open':
-            from .close_saves import scratch
-            scratch(self, row.lastrowid, create=True)
+        from .workspaces import scratch
+        scratch(self, row.lastrowid, create=True)
         return self.task_get(row.lastrowid)
 
     @staticmethod
@@ -663,58 +655,43 @@ class Store(WaitStore):
             return self._task_update(task_id, by, **fields)
 
     def task_note(self, task_id, text, by='torii', blob=True):
-        """Record one note in the job journal. With blob, also append it to tasks.notes and never fail on the journal.
-        Without blob, the note is the caller's only copy: a long note or a failed append raises.
+        """Record one note in the job journal, in the same transaction. With blob, also append it to tasks.notes.
+        Without blob, the note is the caller's only copy, so a long note raises.
         A note by Torii itself is housekeeping: it goes to tasks.notes and the log, never to the journal."""
         text = text.strip() if isinstance(text, str) else ''
         if not text:
             raise ValueError('Job note must not be empty')
-        if not blob and len(text) > records.NOTE_LIMIT:
+        if not blob and len(text) > records_journal.NOTE_LIMIT:
             raise ValueError('A note has at most %d characters (this one has %d). Put the text in results/ and note the path.'
-                             % (records.NOTE_LIMIT, len(text)))
+                             % (records_journal.NOTE_LIMIT, len(text)))
         with self.transaction():
             task = self.task_get(task_id)
             if not task:
                 raise ValueError('Unknown job')
             now = time.time()
-            records.add_refs(self, task_id, records.folder_refs(text))
+            records_journal.add_refs(self, task_id, records_journal.folder_refs(text))
             if blob:
                 self.task_row_write(task_id, {'notes': (task['notes'] + '\n' if task['notes'] else '') + text})
             else:
                 self.db.execute('UPDATE tasks SET updated=? WHERE id=?', (now, task_id))
             if by == 'torii' and blob:
-                logger.info('Job %s note: %s', task_id, records.clip(text, 300))
-                return dict(at=records.timestamp(now), by=by, kind='note', text=text, task=task_id, journal=None, redacted=0)
-            clean, count = records.scrub(self, records.clip(text))
-            entry = dict(at=records.timestamp(now), by=by, kind='note', text=clean)
-            try:
-                records.import_notes(self, task)
-                path = records.journal_append(self, task, [entry])
-            except (OSError, ValueError) as error:
-                if not blob:
-                    raise
-                problems.record(self, 'records', 'journal-failed', type(error).__name__, task=task_id, every=3600)
-                path = None
-        return dict(entry, task=task_id, journal=str(path) if path else None, redacted=count)
+                logger.info('Job %s note: %s', task_id, records_journal.clip(text, 300))
+                return dict(at=records_format.timestamp(now), by=by, kind='note', text=text, task=task_id, redacted=0)
+            clean, count = records_journal.scrub(self, records_journal.clip(text))
+            entry = dict(at=records_format.timestamp(now), by=by, kind='note', text=clean)
+            row = records_journal.journal_add(self, task_id, [entry])
+        return dict(entry, task=task_id, id=row, redacted=count)
 
     def task_row_write(self, task_id, fields):
         if not self.db.in_transaction:
             self.db.execute('BEGIN IMMEDIATE')
         assignments = ','.join(name + '=?' for name in fields)
         self.db.execute('UPDATE tasks SET ' + assignments + ' WHERE id=?', (*fields.values(), task_id))
-        if fields.get('status') in records.CLOSED:
-            self.db.execute('INSERT OR REPLACE INTO record_compactions(task,since) VALUES (?,?)', (task_id, time.time()))
-        elif 'status' in fields:
-            self.db.execute('DELETE FROM record_compactions WHERE task=?', (task_id,))
-        self.record_mark_stale(task_id)
-
-    def record_mark_stale(self, task_id):
-        self.db.execute('''INSERT INTO stale_records(task,version,since) VALUES (?,1,?)
-            ON CONFLICT(task) DO UPDATE SET version=version+1''', (task_id, time.time()))
-        self.record_pending.add(task_id)
+        if fields.get('status') in records_documents.CLOSED:
+            self.record_pending.add(task_id)
 
     def _task_update(self, task_id, by, **fields):
-        allowed = {'title', 'status', 'worktree', 'notes', 'note', 'secrets', 'stage', 'pr', 'finish', 'summary'}
+        allowed = {'title', 'status', 'worktree', 'notes', 'note', 'secrets', 'stage', 'pr', 'finish', 'summary', 'decisions', 'open'}
         if not fields or set(fields) - allowed:
             raise ValueError('Unknown job field')
         if 'note' in fields and 'notes' in fields:
@@ -731,10 +708,6 @@ class Store(WaitStore):
         task = self.task_get(task_id)
         if not task:
             raise ValueError('Unknown job')
-        if task['status'] == 'expired' and 'status' in fields:
-            raise ValueError('Expired proposals cannot be reopened')
-        if task['status'] == 'proposed' and fields.get('status') == 'done':
-            raise ValueError('Promote or drop a proposal')
         if task['status'] == 'waiting' and fields.get('status') == 'open':
             raise ValueError('Use workers.spawn or pending.fire to reopen a waiting job.')
         if 'finish' in fields:
@@ -744,18 +717,21 @@ class Store(WaitStore):
                 raise ValueError('Job finish must be merged, live, answered, or delivered')
         if 'pr' in fields:
             self.validate_task_pr(fields['pr'])
-        link = self.code_requests.validate_job_update(self, task, fields, stage) if self.code_requests is not None else None
+            fields['pr_claimed'] = 1
         reason = fields.pop('note', None)
         summary = fields.pop('summary', None)
-        if summary is not None and fields.get('status') not in ('done', 'dropped'):
-            raise ValueError('summary goes with status=done or dropped.')
-        current = self.task_get(task_id) if summary is not None else None
+        structured = 'decisions' in fields or 'open' in fields
+        items = [('decision', item['decision'], item['why']) for item in fields.pop('decisions', None) or ()] + [
+            ('open', text, None) for text in fields.pop('open', None) or ()]
+        if (summary is not None or structured) and fields.get('status') not in ('done', 'dropped'):
+            raise ValueError('delivered, decisions and open go with status=done or dropped.')
+        current = self.task_get(task_id) if summary is not None or structured else None
         if current and current['status'] == fields['status'] and summary != self.task_iterations(task_id)[-1]['summary']:
-            raise ValueError('This job is already %s, so the summary was not saved. To change it, reopen the job with '
-                             'tasks.update status=open, then close it again with summary=.' % fields['status'])
-        if summary is not None and len(summary) > records.SUMMARY_LIMIT:
-            raise ValueError('A summary has at most %d characters (this one has %d). Put the rest in results/ and name the path.'
-                             % (records.SUMMARY_LIMIT, len(summary)))
+            raise ValueError('This job is already %s, so the close was not saved. To change it, reopen the job with '
+                             'tasks.update status=open, then close it again.' % fields['status'])
+        if summary is not None and len(summary) > records_documents.SUMMARY_LIMIT:
+            raise ValueError('delivered has at most %d characters (this one has %d). Put the rest in results/ and name the path.'
+                             % (records_documents.SUMMARY_LIMIT, len(summary)))
         if 'title' in fields:
             fields['title'] = fields['title'].strip()
         if 'secrets' in fields:
@@ -765,18 +741,27 @@ class Store(WaitStore):
             if reason is not None:
                 self.task_note(task_id, reason, by)
             if fields.get('notes'):
-                records.add_refs(self, task_id, records.folder_refs(fields['notes']))
+                records_journal.add_refs(self, task_id, records_journal.folder_refs(fields['notes']))
             self.task_row_write(task_id, fields)
             if stage is not None:
                 self.db.execute('INSERT INTO task_stamps(task,stage,created,iteration) VALUES (?,?,?,?)',
                                 (task_id, stage, fields['updated'], task['iteration']))
             if 'status' in fields and fields['status'] != task['status']:
                 closed = fields['status'] in ('done', 'dropped')
-                self.db.execute('''UPDATE task_iterations SET closed=?,outcome=?,reason=?,summary=COALESCE(?,summary)
-                    WHERE task=? AND k=?''', (fields['updated'] if closed else None, fields['status'] if closed else None,
-                                             reason if closed else None, summary, task_id, task['iteration']))
+                if task['status'] in records_documents.CLOSED and not closed:
+                    self.db.execute('''INSERT INTO task_iterations(task,k,opened,opened_by) VALUES (?,?,?,'coordinator')''',
+                                    (task_id, task['iteration'] + 1, fields['updated']))
+                    self.db.execute('UPDATE tasks SET iteration=?,reason=NULL WHERE id=?', (task['iteration'] + 1, task_id))
+                else:
+                    self.db.execute('''UPDATE task_iterations SET closed=?,outcome=?,reason=?,summary=COALESCE(?,summary)
+                        WHERE task=? AND k=?''', (fields['updated'] if closed else None, fields['status'] if closed else None,
+                                                 reason if closed else None, summary, task_id, task['iteration']))
                 if summary:
-                    records.add_refs(self, task_id, records.refs_in(summary))
+                    records_journal.add_refs(self, task_id, records_journal.refs_in(summary))
+                if closed and items:
+                    self.db.executemany('INSERT INTO close_items(task,k,kind,text,why,state) VALUES (?,?,?,?,?,?)',
+                                        ((task_id, task['iteration'], kind, text, why, 'open' if kind == 'open' else None)
+                                         for kind, text, why in items))
                 from .reactions import set_desired
                 set_desired(self, task['origin'], {'open': '👀', 'done': '👌', 'dropped': None}[fields['status']])
                 current = self.task_iterations(task_id)[-1]
@@ -805,16 +790,6 @@ class Store(WaitStore):
                                       error='The job closed before this worker completed.')
                         self.worker_complete(worker['id'], result, 'interrupted')
                 self.host_logs_changed(task=task_id)
-                antigravity = extension.optional('antigravity_runtime')
-                if antigravity:
-                    antigravity.request_recovery(self, task_id)
-                from .close_saves import request
-                for worker in cancelled:
-                    request(self, cwd=worker['cwd'])
-            from .close_saves import request
-            request(self, task_id)
-            if self.code_requests is not None:
-                self.code_requests.queue_job_update(self, link, self.task_get(task_id), stage, fields.get('status'), reason)
             if fields.get('status') in ('done', 'dropped'):
                 self.wait_hook('round-end-failed', self.wait_end_blocking, task_id, fields['status'])
                 self.wait_hook('job-trigger-failed', self.wait_task_changed, task_id, fields['status'])
@@ -846,8 +821,6 @@ class Store(WaitStore):
                 self.db.execute('DELETE FROM task_links WHERE task=? AND target=? AND kind=?', (task_id, target, kind))
             else:
                 self.db.execute('INSERT OR IGNORE INTO task_links VALUES (?,?,?)', (task_id, target, kind))
-            self.record_mark_stale(task_id)
-            self.record_mark_stale(target)
 
     def task_get(self, task_id):
         row = self.db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
@@ -858,18 +831,13 @@ class Store(WaitStore):
             'SELECT * FROM task_iterations WHERE task=? ORDER BY k', (task_id,))]
 
     def tasks_list(self, topic=None, status=None):
-        if status is not None and status not in ('open', 'interrupted', 'waiting', 'done', 'dropped', 'proposed', 'expired'):
+        if status is not None and status not in ('open', 'interrupted', 'waiting', 'done', 'dropped'):
             raise ValueError('Unknown job status')
         return [self._task(row) for row in self.db.execute(
             'SELECT * FROM tasks WHERE (? IS NULL OR topic=?) AND (? IS NULL OR status=?) ORDER BY topic,number',
             (topic, topic, status, status))]
 
-    def closed_tasks_page(self, after, limit):
-        return [self._task(row) for row in self.db.execute(
-            """SELECT * FROM tasks WHERE id>? AND status IN ('done','dropped')
-                AND worktree IS NOT NULL AND worktree!='' ORDER BY id LIMIT ?""", (after, limit))]
-
-    def message_save(self, topic, kind, text, telegram_message=None, images=None, reacted_to=None):
+    def message_save(self, topic, kind, text, telegram_message=None, images=None, reacted_to=None, *, notice_rows=()):
         if kind not in ('owner', 'forwarded', 'worker_result', 'restarted', 'callback', 'secret_filled', 'event'):
             raise ValueError('Unknown message kind')
         if not self.topic(topic):
@@ -884,6 +852,8 @@ class Store(WaitStore):
                                   (topic, telegram_message)).fetchone() if telegram_message is not None else None
             if row is None:
                 row = self.db.execute('SELECT * FROM messages WHERE id=last_insert_rowid()').fetchone()
+            if notice_rows:
+                self.put('restart_notice:' + topic, {'id': row['id'], 'rows': notice_rows})
         return dict(row)
 
     def messages_pending(self):
@@ -983,21 +953,24 @@ class Store(WaitStore):
                                 [(anchor, time.time(), message_id) for message_id in message_ids])
         return True
 
-    def messages_delivered(self, message_ids, receipt):
+    def messages_delivered(self, message_ids, receipt, *, settle_notices=True, sent_only=False):
+        message_ids = tuple(message_ids)
         state = ('uncertain' if receipt == 'uncertain' or
                  isinstance(receipt, dict) and receipt.get('status') == 'uncertain' else 'received')
         saved = receipt if isinstance(receipt, str) else json.dumps(receipt)
         with self.db:
             self.db.executemany('''UPDATE messages SET delivered=?,receipt=?,updated=?
-                WHERE id=? AND delivered IN ('pending','sent')''',
-                                [(state, saved, time.time(), message_id) for message_id in message_ids])
+                WHERE id=? AND (delivered='sent' OR (? AND delivered='pending'))''',
+                                [(state, saved, time.time(), message_id, not sent_only) for message_id in message_ids])
+            if receipt == 'written' and settle_notices:
+                self.settle_restart_notices(message_ids)
 
     def requeue_messages(self, message_ids):
         if not message_ids:
             return
-        with self.db:
-            self.db.executemany('''UPDATE messages SET delivered='pending',receipt=NULL,updated=?
-                WHERE id=? AND delivered IN ('sent','received','uncertain')''',
+        with self.transaction():
+            self.db.executemany("""UPDATE messages SET delivered='pending',receipt=NULL,updated=?
+                WHERE id=? AND delivered IN ('sent','received','uncertain') AND receipt IS NOT 'prepare_failed'""",
                                 [(time.time(), message_id) for message_id in message_ids])
 
     def messages_uncertain(self):
@@ -1006,12 +979,33 @@ class Store(WaitStore):
                 WHERE delivered='sent' OR delivered='received' AND receipt='written'""",
                             (time.time(),))
 
-    def messages_confirm(self, message_ids, receipt):
+    def messages_confirm(self, message_ids, receipt, *, settle_notices=True):
         """Mark messages received once the native session shows them, including ones left uncertain."""
+        message_ids = tuple(message_ids)
         with self.db:
             self.db.executemany('''UPDATE messages SET delivered='received',receipt=?,updated=?
                 WHERE id=? AND delivered IN ('sent','received','uncertain')''',
                                 [(receipt, time.time(), message_id) for message_id in message_ids])
+            if settle_notices:
+                self.settle_restart_notices(message_ids)
+
+    def settle_restart_notices(self, message_ids):
+        """Settle the unchanged uncertain rows covered by confirmed notices."""
+        if not message_ids:
+            return
+        notices = self.db.execute("""SELECT s.key,s.value FROM messages m
+            JOIN settings s ON s.key='restart_notice:' || m.topic
+            WHERE m.id IN (SELECT value FROM json_each(?)) AND m.kind='restarted'
+            AND m.delivered IN ('sent','received','uncertain')
+            AND m.receipt IS NOT 'superseded' AND json_extract(s.value,'$.id')=m.id""",
+                                  (json.dumps(tuple(message_ids)),)).fetchall()
+        for notice in notices:
+            now = time.time()
+            self.db.executemany("""UPDATE messages SET delivered='received',updated=?,
+                receipt=CASE WHEN receipt='prepare_failed' THEN receipt ELSE 'restart_notice' END
+                WHERE id=? AND delivered='uncertain' AND updated=?""",
+                                [(now, row, updated) for row, updated in json.loads(notice['value'])['rows']])
+            self.db.execute('DELETE FROM settings WHERE key=?', (notice['key'],))
 
     def messages_unconfirmed(self, message_ids, receipt):
         """A written message the session never replayed before it closed may not be in the conversation."""
@@ -1041,11 +1035,20 @@ class Store(WaitStore):
             payload = dict(result)
             payload.update(worker=worker_id, task=worker['task'], topic=worker['topic'],
                            provider=worker['provider'], status=status, cwd=worker['cwd'])
+            if worker['work'] == 'dev' and isinstance(payload.get('text'), str):
+                lines = []
+                for line in payload['text'].splitlines(keepends=True):
+                    if PSTACK_REPORT.fullmatch(line.strip()):
+                        payload['pstack'] = line.strip()
+                    else:
+                        lines.append(line)
+                payload['text'] = ''.join(lines)
             self.db.execute('UPDATE workers SET status=?,pid=NULL,session=?,fresh=?,result=?,updated=? WHERE id=?',
                             (status, payload.get('session_id') or worker['session'],
                              int(bool(worker['fresh']) and not payload.get('success') and not payload.get('transcript_path')),
                              json.dumps(payload), now, worker_id))
             payload.pop('rate_limit_info', None)
+            payload.pop('pstack', None)
             payload['no_handoff'] = missing
             cursor = self.db.execute('''INSERT INTO messages
                 (topic,kind,text,source_worker,created,updated) VALUES (?,?,?,?,?,?)''',
@@ -1060,13 +1063,6 @@ class Store(WaitStore):
                 self.db.execute('INSERT INTO worker_ledger_pending(message,worker) VALUES (?,?)', (cursor.lastrowid, worker_id))
             self.host_logs_changed(**({'task': worker['task']} if job and job['status'] in ('done', 'dropped')
                                       else {'worker': worker_id}))
-            if status in ('done', 'interrupted'):
-                if worker['provider'] == 'antigravity' and job and job['status'] in ('done', 'dropped'):
-                    antigravity = extension.optional('antigravity_runtime')
-                    if antigravity:
-                        antigravity.request_recovery(self, job['id'])
-                from .close_saves import request
-                request(self, worker['task'], worker['cwd'])
             return dict(self.db.execute('SELECT * FROM messages WHERE id=?', (cursor.lastrowid,)).fetchone())
 
     def consumer(self, owner):
@@ -1121,6 +1117,8 @@ class Store(WaitStore):
         with self.db:
             row = self.db.execute('INSERT INTO service_requests(op,params,created,updated) VALUES (?,?,?,?)',
                                   (op, json.dumps(params), now, now))
+            if op == 'workers.stop':
+                self.wait_cancel_worker(params['worker'])
         return row.lastrowid
 
     def service_requests_pending(self):
@@ -1183,7 +1181,7 @@ class Store(WaitStore):
         text = text.strip() or "Finished with no text result."
         text, known_hit = _redact_known_tokens(text, self.vault)
         labels = Counter()
-        text, count = records.redact(text, counts=labels, replacement='[token]', assignments=False, outbound=True)
+        text, count = records_redact.redact(text, counts=labels, replacement='[token]', assignments=False, outbound=True)
         text, shapes = TOKEN.subn('[token]', text)
         rotation = ''
         if known_hit or count or shapes:
@@ -1302,6 +1300,10 @@ class Store(WaitStore):
             from .setup_flow import ANONYMOUS, GENERAL, describe_sender, general_topic, migrate, notice, owner_event
             if chat.get('type') not in ('group', 'supergroup') or type(chat.get('id')) is not int:
                 return 'ignored'
+            from .envelopes import intercept_card_reply
+            outcome = intercept_card_reply(self, message)
+            if outcome:
+                return outcome
             if type(message.get('migrate_to_chat_id')) is int:
                 return 'service_event' if migrate(self, chat['id'], message['migrate_to_chat_id']) else 'ignored'
             if type(message.get('migrate_from_chat_id')) is int:
@@ -1364,8 +1366,7 @@ class Store(WaitStore):
                 return outcome
             if topic == self.get('control_topic'):
                 from .signin import intercept_topic_code, setup_signin
-                from .envelopes import intercept_topic_reply
-                if intercept_topic_code(self, topic, message) or intercept_topic_reply(self, topic, message):
+                if intercept_topic_code(self, topic, message):
                     return 'envelope_intercept'
                 if command in ('/setup', '/start') and len(parts) == 1:
                     from .setup_flow import account_check, setup_status
@@ -1407,8 +1408,7 @@ class Store(WaitStore):
         if any(key in message for key in SERVICE_EVENTS):
             return 'service_event'
         from .signin import intercept_topic_code
-        from .envelopes import intercept_topic_reply
-        if intercept_topic_code(self, topic, message) or intercept_topic_reply(self, topic, message):
+        if intercept_topic_code(self, topic, message):
             return 'envelope_intercept'
         from .controls import handle_control
         if forwarded_from is None and handle_control(self, topic, message["message_id"], text):
@@ -1509,7 +1509,8 @@ class Store(WaitStore):
     def pending_delivery(self):
         if self.get('setup_problem') == 'removed':
             return None
-        row = self.db.execute("""SELECT o.*,t.chat,t.thread FROM outbox o JOIN topics t ON t.id=o.topic
+        row = self.db.execute("""SELECT o.*,t.chat,t.thread,u.error AS upload_error
+            FROM outbox o JOIN topics t ON t.id=o.topic LEFT JOIN outbox_uploads u ON u.outbox=o.id
             WHERE o.delivered=0 AND o.retired=0 AND (t.chat=? OR o.kind='group-setup') AND o.next_attempt<=?
             AND (o.kind!='local-note' OR NOT EXISTS
                 (SELECT 1 FROM settings WHERE key='topic_lifecycle:'||o.topic AND json_extract(value,'$.state') IS NOT NULL))
@@ -1540,23 +1541,11 @@ class Store(WaitStore):
             self.db.execute("""UPDATE outbox SET telegram_message=NULL WHERE telegram_message=? AND id!=?
                                AND topic=(SELECT topic FROM outbox WHERE id=?)""", (telegram_message, row_id, row_id))
             self.db.execute("UPDATE outbox SET delivered=1,telegram_message=? WHERE id=?", (telegram_message, row_id))
-            from .close_saves import request
-            image = self.db.execute('SELECT image,image_source FROM outbox WHERE id=?', (row_id,)).fetchone()
-            if image and image['image']:
-                request(self, cwd=image['image_source'] or image['image'])
-            from .parent_replies import delivered
-            delivered(self, row_id)
+            self.db.execute('DELETE FROM outbox_uploads WHERE outbox=?', (row_id,))
+            image = self.db.execute('SELECT image FROM outbox WHERE id=?', (row_id,)).fetchone()
             logger.info("outbox delivered id=%s", row_id)
         if image and image['image']:
-            path = Path(image['image'])
-            root = self.directory / 'outbox-attachments'
-            if path.parent.parent == root:
-                try:
-                    from .close_saves import capture_sent_attachment
-                    capture_sent_attachment(self, image['image_source'], path)
-                    remove_outbox_file(path, root, self)
-                except (OSError, ValueError) as error:
-                    problems.record(self, 'outbox', 'attachment-proof-failed', type(error).__name__, message=row_id, level=logging.ERROR, every=3600)
+            remove_outbox_file(image['image'], self.directory / 'outbox-attachments', self)
 
     def effect_failed(self, effect, retry_after=None):
         """Schedule an envelope effect again. The caller owns the transaction."""
@@ -1576,6 +1565,18 @@ class Store(WaitStore):
                 WHERE id=? AND image IS NOT NULL""", (row_id,))
             if image and image['image']:
                 self.db.cleanup_outbox_file(image['image'], self.directory / 'outbox-attachments')
+
+    def refuse_upload(self, row, text):
+        """Record the refusal before releasing the row and its staged file."""
+        with self.transaction():
+            status = self.db.execute('SELECT error FROM outbox_uploads WHERE outbox=?', (row['id'],)).fetchone()
+            self.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (row['id'],))
+            self.db.execute('INSERT INTO outbox_uploads(outbox,error) VALUES (?,?) '
+                            'ON CONFLICT(outbox) DO UPDATE SET error=excluded.error', (row['id'], text))
+            self.db.cleanup_outbox_file(row['image'], self.directory / 'outbox-attachments')
+            if (status is None or status['error'] == 'pending') and row['sender'] and self.topic(row['sender']):
+                self.message_event(row['sender'], 'Telegram refused the queued attachment (outbox %d). %s' %
+                                   (row['id'], text), from_name='Telegram', preview=False)
 
     def delivery_failed(self, row, retry_after=None):
         delay = retry_delay(row["attempts"], retry_after)

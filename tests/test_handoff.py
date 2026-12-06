@@ -1,7 +1,4 @@
 import os
-import subprocess
-import sys
-from pathlib import Path
 import time
 import unittest
 
@@ -16,21 +13,6 @@ class HandoffTests(StorageSupport, unittest.TestCase):
         self.expected_results.joinpath('HANDOFF.md').write_text('goal\nfinish work\n')
         second, _ = self.spawn('codex')
         self.assertEqual(second['handoff'], 'goal\nfinish work\n')
-
-    def test_measurement_counts_each_end(self):
-        worker, _ = self.spawn()
-        start = time.time() - 1
-        for fresh in (False, True):
-            self.store.db.execute('UPDATE workers SET status=?,started_at=?,updated=? WHERE id=?',
-                                  ('running', start, time.time() + 1, worker['id']))
-            if fresh:
-                (self.expected_results / 'HANDOFF.md').write_text('fresh')
-            self.store.worker_complete(worker['id'], {'success': True})
-        self.store.db.commit()
-        script = Path(__file__).resolve().parents[1] / 'scripts' / 'handoff-share.py'
-        output = subprocess.check_output([sys.executable, str(script), str(self.store.directory / 'state.sqlite')],
-                                         text=True)
-        self.assertIn('1/2 (50.0%)', output)
 
     def test_truncation(self):
         self.expected_results.mkdir(parents=True)

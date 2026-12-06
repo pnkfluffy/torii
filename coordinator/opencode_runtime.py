@@ -30,6 +30,7 @@ PRIVATE_FOLDERS = {'HOME': ('home', ''), 'XDG_CONFIG_HOME': ('config', '.config'
                    'XDG_DATA_HOME': ('data', '.local/share'), 'XDG_CACHE_HOME': ('cache', '.cache'),
                    'XDG_STATE_HOME': ('state', '.local/state'), 'TMPDIR': ('tmp', None)}
 SOURCE = 'OpenCode estimate from account prices'
+LENGTH_TOKENS = 4096
 
 
 def environment(root, base):
@@ -251,7 +252,7 @@ def parent_ready(store):
         if store.get('opencode_enabled', False) is not True or alias is None:
             raise Refused('OpenCode is unavailable.')
         opencode_accounts.check_ready(store)
-        if until is not None and until > time.time():
+        if opencode_subscription.credit_held(block) or (until is not None and until > time.time()):
             raise Refused('OpenCode is paused.')
         if opencode_subscription.is_subscription(opencode_accounts.accounts(store)[alias]) and not opencode_subscription.available(store, alias):
             raise Refused('OpenCode subscription is unavailable.')
@@ -264,6 +265,10 @@ def record_parent_block(store, alias, reason, retry_at=None):
     from . import opencode_accounts, opencode_subscription
     account = opencode_accounts.accounts(store).get(alias)
     if account is None or opencode_subscription.is_subscription(account):
+        return
+    if reason == 'out_of_credit' and opencode_subscription.record_credit_hold(store, alias, retry_at):
+        return
+    if opencode_subscription.credit_held(opencode_subscription.account_block(store, alias)):
         return
     now = time.time()
     blocks = store.get('opencode_account_blocks', {}) or {}
@@ -323,6 +328,8 @@ def parent_adapter(problem, error):
         amount = cost.get('amount')
         if cost.get('currency') == 'USD' and type(amount) in (int, float) and math.isfinite(amount) and amount >= 0:
             spend['usd_estimate'] = amount
+        thought = (result.get('usage') or {}).get('thoughtTokens')
+        spend['thought_tokens'] = thought if type(thought) is int and thought >= 0 else 0
         return spend
 
     return AcpAdapter(argv=argv, environment=parent_environment, auth_step=guard_ready,
@@ -355,6 +362,13 @@ def parent_error(root, session_id):
             and marker.get('session_id') == session_id and isinstance(marker.get('error'), dict)):
         return marker['error']
     return None
+
+
+def truncated(root, session_id, usage, limit=None):
+    """Whether the latest answer stopped at its output limit. Only an answer that long pays for reading the records."""
+    tokens = (usage or {}).get('output_tokens', 0) + (usage or {}).get('thought_tokens', 0)
+    saved = records(root, session_id) if tokens >= min(limit or LENGTH_TOKENS, LENGTH_TOKENS) else None
+    return saved is not None and saved[0].get('finish') == 'length'
 
 
 def records(root, session_id):
@@ -401,7 +415,7 @@ def finish(result, root, alias, error, *, launch_root=None, subscription=False):
             opencode_accounts.check_key(alias)
         except Refused:
             result.success = False
-            result.failure_code = 'auth'
+            result.failure_code = 'auth_failed'
             detail = 'key file is missing or unreadable'
         else:
             saved = records(root, result.session_id) if result.session_id and (result.success or error) else None
@@ -537,7 +551,11 @@ class OpenCodeBroker:
     def block(self, alias, worker_id=None):
         from . import opencode_subscription
         block = opencode_subscription.account_block(self.store, alias, worker_id)
+        if opencode_subscription.credit_held(block):
+            return block
         previous = self.waiting_result(alias, worker_id)
+        if previous.get('failure_code') == 'out_of_credit' and not (previous.get('rate_limit_info') or {}).get('retry_at'):
+            return block
         until = previous.get('waiting_until')
         if previous.get('retry_seconds') and isinstance(until, (int, float)) and until > block.get('until', 0):
             block = dict(block, until=until)
@@ -551,8 +569,11 @@ class OpenCodeBroker:
             return None
         if not opencode_subscription.is_subscription(account):
             block = self.block(alias, worker_id)
-            return (None if block.get('reason') in ('out_of_credit', 'rate_limited', 'usage_limited')
-                    and block.get('until', 0) > time.time() else alias)
+            if opencode_subscription.credit_held(block) or (
+                    block.get('reason') in ('out_of_credit', 'rate_limited', 'usage_limited')
+                    and block.get('until', 0) > time.time()):
+                return None
+            return alias
         return alias if opencode_subscription.available(self.store, alias, worker_id) else None
 
     def default_model(self):
@@ -589,24 +610,32 @@ class OpenCodeBroker:
         from . import opencode_accounts, opencode_subscription
         blocks = self.store.get('opencode_account_blocks', {}) or {}
         current = blocks.get(alias, {})
+        subscription = opencode_subscription.is_subscription(opencode_accounts.accounts(self.store).get(alias, {}))
         previous = self.waiting_result(alias, worker_id)
         if previous.get('retry_seconds') and current.get('worker_id') == worker_id:
             previous = dict(previous, retry_seconds=max(previous.get('retry_seconds', 0),
                                                         current.get('retry_seconds', 0)))
         if result.success:
-            if current.get('retry_seconds') and current.get('worker_id') in (None, worker_id):
-                with self.store.db:
+            with self.store.db:
+                if not subscription and opencode_subscription.clear_credit_hold(self.store, alias):
+                    return
+                if current.get('retry_seconds') and current.get('worker_id') in (None, worker_id):
                     blocks.pop(alias)
                     self.store.put('opencode_account_blocks', blocks)
-        elif opencode_subscription.is_subscription(opencode_accounts.accounts(self.store).get(alias, {})) and result.quota_limited:
+        elif subscription and result.quota_limited:
             with self.store.db:
                 opencode_subscription.record_limit(self.store, alias, result.rate_limit_info, backoff=True,
                                          previous=previous, worker_id=worker_id)
         elif result.failure_code in ('out_of_credit', 'rate_limited', 'usage_limited'):
+            reset = (result.rate_limit_info or {}).get('retry_at')
             with self.store.db:
-                blocks[alias] = opencode_subscription.refusal_block(previous, result.failure_code,
-                                                        (result.rate_limit_info or {}).get('retry_at'))
-                block = blocks[alias]
+                if not subscription:
+                    if result.failure_code == 'out_of_credit' and opencode_subscription.record_credit_hold(self.store, alias, reset):
+                        return
+                    if opencode_subscription.credit_held(current):
+                        return
+                block = opencode_subscription.refusal_block(previous, result.failure_code, reset)
+                blocks[alias] = block
                 block.update(worker_id=worker_id, account_until=(block['until'] if block['reset_known'] else
                                                                  block['observed_at'] + opencode_subscription.RECHECK_SECONDS))
                 self.store.put('opencode_account_blocks', blocks)
@@ -631,7 +660,7 @@ class OpenCodeBroker:
         if opencode_subscription.is_subscription(opencode_accounts.accounts(self.store).get(alias, {})):
             state = opencode_subscription.launch_state(self.store, alias, worker_id)
             if state in opencode_subscription.AUTH_ERRORS:
-                return RunResult(session_id, failure_code='auth',
+                return RunResult(session_id, failure_code='auth_failed',
                                  error='OpenCode subscription failed: %s' % opencode_subscription.ERRORS[state])
             if not await self.ready({'account_alias': alias, 'id': worker_id}):
                 if state == 'usage_unavailable':

@@ -12,8 +12,10 @@ import time
 import uuid
 
 from . import problems, parent_state
-from .claude_settings import plugin_switches
-from .codex_accounts import PSTACK, CodexBroker, codex_environment, codex_skills_pointer
+from .parent_replies import abandoned, completed, failed, outbox_cursor, started
+from .claude_settings import PSTACK, plugin_switches
+from .codex_accounts import CodexBroker, codex_environment, codex_skills_pointer
+from .extension import active
 from .failures import internal_detail
 from .native_protocol import NativeProtocol, RequestRejected, RunControl
 from .policy import chat_policy
@@ -71,6 +73,7 @@ def codex_transcript_receipts(path, rows):
 
 class CodexCoordinatorSession:
     provider = 'codex'
+    retries_in_place = False
     transcript_receipts = staticmethod(codex_transcript_receipts)
     _monitor = parent_state.monitor
     _track = parent_state.track
@@ -253,12 +256,15 @@ class CodexCoordinatorSession:
         root = str(Path(__file__).resolve().parents[1])
         values = {'model_reasoning_effort': codex_reasoning_effort(parent_state.effective_agent(store, key, 'codex')['effort']),
                   'mcp_servers.torii.command': sys.executable,
-                  'mcp_servers.torii.args': ['-m', 'coordinator', '--state-dir', str(store.directory), 'mcp'] +
+                  'mcp_servers.torii.args': [str(Path(root) / 'scripts' / 'torii-cli.py'), '--state-dir', str(store.directory), 'mcp'] +
                       (['--topic=' + topic] if topic else []),
                   'mcp_servers.torii.env': {'PYTHONPATH': root}, 'mcp_servers.torii.required': True,
                   'mcp_servers.torii.startup_timeout_sec': 30,
                   'mcp_servers.torii.default_tools_approval_mode': 'approve',
                   'mcp_servers.torii.omit_tools_from': ['deferred', 'code_mode']}
+        upload_timeout = active().telegram_upload_timeout()
+        if upload_timeout is not None:
+            values['mcp_servers.torii.tool_timeout_sec'] = upload_timeout
         if servers:
             values = {'mcp_servers': dict(servers), **values}
         values['skills.include_instructions'] = False
@@ -332,7 +338,6 @@ class CodexCoordinatorSession:
                 self._confirm(params.get('clientUserMessageId'), turn_id)
 
     def _reply_started(self, turn, outbox=None, rows=()):
-        from .parent_replies import started
         with self.store.transaction():
             started(self, turn, set(), outbox, initial=rows)
             saved = self.store.db.execute('SELECT * FROM parent_reply_turns WHERE host=? AND turn=?',
@@ -352,7 +357,6 @@ class CodexCoordinatorSession:
                                    (cursor, self.host_id, str(turn)))
 
     def _turn_starting(self, request):
-        from .parent_replies import outbox_cursor
         topic = (self.key.split(':', 1)[1] if self.key != 'coordinator' else
                  self.store.get('coordinator_session_topic') or self.store.get('coordinator_home_topic'))
         with self.store.transaction():
@@ -392,12 +396,10 @@ class CodexCoordinatorSession:
                 self._turn_rows -= rows
                 self._rows = {wire: members for wire, members in self._rows.items() if members.isdisjoint(rows)}
                 return
-            if kind == 'turn.failed':
-                from .parent_replies import abandoned
+            code = event['error'].get('code') if kind == 'turn.failed' else None
+            if code == 'quota_limited':
                 with self.store.db:
                     abandoned(self, turn_id)
-            if kind == 'turn.failed' and event['error'].get('codex_error_info') == 'usage_limit_exceeded':
-                with self.store.db:
                     self.router.record_rate_limit(self.account_alias, self._limits, rejected=True, parent=True)
                 self.relaunch(self._turn_rows | self._unreplayed)
                 return
@@ -410,8 +412,13 @@ class CodexCoordinatorSession:
             from .reactions import finish_turn
             with self.store.db:
                 if kind == 'turn.completed' and not self._stopping:
-                    from .parent_replies import completed
                     completed(self, turn_id, rows, reply)
+                elif self._stopping or self.rejected:
+                    abandoned(self, turn_id)
+                else:
+                    failed(self, turn_id, rows, code or 'provider_error', (event['error'].get('detail') or '')[:200])
+                    if code == 'auth_failed':
+                        self.store.put('codex_account_status_refresh_requested', time.time())
                 finish_turn(self.store, rows)
             self._track(self._turn_rows - rows)
             self._rows = {wire: members for wire, members in self._rows.items() if members.isdisjoint(rows)}
@@ -530,7 +537,6 @@ class CodexCoordinatorSession:
 
     async def _stop(self):
         self._stopping = True
-        from .parent_replies import abandoned
         with self.store.db:
             abandoned(self)
         self.control.close()
@@ -542,7 +548,6 @@ class CodexCoordinatorSession:
 
     async def detach(self):
         self._stopping = True
-        from .parent_replies import abandoned
         with self.store.db:
             abandoned(self)
         self.control.close()

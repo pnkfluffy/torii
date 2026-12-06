@@ -13,7 +13,7 @@ import stat
 import subprocess
 import time
 
-from . import extension, host_os, stray_report, sweeps
+from . import extension, host_os, sweeps
 
 from . import accounts, codex_accounts, native_ids, problems
 
@@ -49,9 +49,6 @@ def install(store):
         state TEXT NOT NULL DEFAULT 'pending', retry_at REAL NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
         UNIQUE(root,path,provider,session))''')
-    store.db.execute('''CREATE TABLE IF NOT EXISTS session_cleanup_homes (
-        provider TEXT NOT NULL, root TEXT NOT NULL, attempts INTEGER NOT NULL,
-        PRIMARY KEY(provider,root))''')
     store.db.execute('''CREATE INDEX IF NOT EXISTS session_deletions_pending
         ON session_deletions(state,retry_at,id)''')
 
@@ -249,31 +246,20 @@ def session_files(record):
 
 
 @contextmanager
-def session_lease(store, record, *, read_only=False):
+def session_lease(store, record):
     provider, sid = record['provider'], record['session']
     if not native_ids.valid(provider, sid):
         raise ValueError('Invalid native session identity')
-    with named_lease(store.directory, provider + '-' + sid, read_only=read_only):
+    with named_lease(store.directory, provider + '-' + sid):
         yield
 
 
 @contextmanager
-def named_lease(state_dir, name, *, read_only=False):
+def named_lease(state_dir, name):
     root = state_dir / 'locks'
-    if read_only and not root.exists():
-        yield
-        return
-    if not read_only:
-        root.mkdir(mode=0o700, exist_ok=True)
+    root.mkdir(mode=0o700, exist_ok=True)
     with directory(root) as parent:
-        try:
-            flags = os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR
-            descriptor = os.open(name + '.lock', flags | os.O_NOFOLLOW, 0o600, dir_fd=parent)
-        except FileNotFoundError:
-            if not read_only:
-                raise
-            yield
-            return
+        descriptor = os.open(name + '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=parent)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield
@@ -484,7 +470,7 @@ class SessionStorage:
             "SELECT id,worktree FROM tasks WHERE status NOT IN ('done','dropped')")]
         try:
             handoffs = await asyncio.to_thread(handoff_sessions, store, tasks)
-            process_paths = set(await asyncio.to_thread(stray_report.process_paths))
+            process_paths = set(await asyncio.to_thread(host_os.user_lsof_paths))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise SessionScanError('Could not inspect job handoffs or open files') from error
         trash = host_os.trash_directory()

@@ -876,11 +876,6 @@ class OwnershipFakeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.fake, 'processes', side_effect=OSError('metadata denied')):
             self.assertEqual(ownership.cleanup(self.root)['status'], 'failed')
 
-    async def test_support_is_lazy_and_linux_is_false(self):
-        with patch.object(host_os, 'SYSTEM', 'linux'), patch.object(self.fake, 'load') as load:
-            self.assertFalse(ownership.supported())
-            load.assert_not_called()
-
 
     async def test_identity_read_retries_when_the_process_changes_during_a_scan(self):
         versions = iter([1, 2] + [3] * 100)

@@ -6,18 +6,20 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 import json
 import math
-import os
-import stat
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from .control_api import Refused
+from . import tls
 
 
 USAGE_URL = 'https://opencode.ai/zen/go/v1/usage'
 WINDOWS = {'rolling': '5-hour', 'weekly': 'week', 'monthly': 'month'}
 RECHECK_SECONDS = 300
+CREDIT_DELAYS = (RECHECK_SECONDS, 900, 3600, 21600)
+CREDIT_PROBE_INTERVAL = 60
+CREDIT_PROBED_AT = 'opencode_credit_probed_at:'
 HTTP_TIMEOUT = 15
 MAX_RESET_SECONDS = 32 * 86400
 AUTH_ERRORS = ('key_invalid', 'subscription_required')
@@ -72,25 +74,21 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def open_url(request):
+    return build_opener(NoRedirect(), HTTPSHandler(context=tls.client_context())).open(request, timeout=HTTP_TIMEOUT)
+
+
 def collect_status(alias):
-    from .opencode_accounts import MAX_KEY_BYTES, PINNED_VERSION, account_home, check_key
+    from .opencode_accounts import PINNED_VERSION, read_key
     snapshot = {'observed_at': time.time()}
     try:
-        check_key(alias)
-        with os.fdopen(os.open(account_home(alias) / 'key', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
-            info = os.fstat(handle.fileno())
-            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
-                    or info.st_uid != os.getuid() or not 0 < info.st_size <= MAX_KEY_BYTES):
-                raise Refused('Unsafe key file')
-            key = handle.read(MAX_KEY_BYTES + 1).decode().strip()
-        if not key or '\r' in key or '\n' in key:
-            raise Refused('Invalid key file')
+        key = read_key(alias)
     except (Refused, OSError, ValueError):
         return dict(snapshot, error='key_file')
     try:
         request = Request(USAGE_URL, headers={'Authorization': 'Bearer ' + key, 'Accept': 'application/json',
                                             'User-Agent': 'opencode/' + PINNED_VERSION})
-        with build_opener(NoRedirect()).open(request, timeout=HTTP_TIMEOUT) as response:
+        with open_url(request) as response:
             payload = json.loads(response.read(65537))
         return dict(snapshot, usage=parse_usage(payload))
     except HTTPError as error:
@@ -124,11 +122,123 @@ def request_refresh(store, alias):
 
 def account_block(store, alias, worker_id=None):
     block = (store.get('opencode_account_blocks', {}) or {}).get(alias) or {}
+    if credit_held(block) and 'account_until' in block:
+        return dict(block, until=block['account_until'])
     if block.get('retry_seconds') and (worker_id is None or block.get('worker_id') != worker_id):
         shared = block.get('account_until', block['until'] if block.get('reset_known') else
                            block['observed_at'] + RECHECK_SECONDS)
         return dict(block, until=shared)
     return block
+
+
+def credit_held(block):
+    return block.get('reason') == 'out_of_credit' and block.get('reset_known') is False
+
+
+def save_credit_hold(store, alias, observed_at, until, attempt, *, automatic_probe_at=None):
+    blocks = store.get('opencode_account_blocks') or {}
+    block = {'reason': 'out_of_credit', 'reset_known': False, 'observed_at': observed_at,
+             'until': until, 'probe_attempt': attempt}
+    if automatic_probe_at is not None and automatic_probe_at != until:
+        block['automatic_probe_at'] = automatic_probe_at
+    blocks[alias] = block
+    store.put('opencode_account_blocks', blocks)
+
+
+def record_credit_hold(store, alias, reset):
+    if credit_held(account_block(store, alias)):
+        return True
+    now = time.time()
+    if number(reset) and reset > now:
+        return False
+    save_credit_hold(store, alias, now, now + CREDIT_DELAYS[0], 0)
+    return True
+
+
+def clear_credit_hold(store, alias):
+    blocks = store.get('opencode_account_blocks') or {}
+    if not credit_held(blocks.get(alias, {})):
+        return False
+    blocks.pop(alias)
+    store.put('opencode_account_blocks', blocks)
+    return True
+
+
+def request_credit_probe(store, alias):
+    block = account_block(store, alias)
+    if not credit_held(block):
+        return
+    now = time.time()
+    last = store.get(CREDIT_PROBED_AT + alias)
+    eligible_at = now if last is None else max(now, last + CREDIT_PROBE_INTERVAL)
+    if block['until'] > eligible_at or block['until'] <= now < eligible_at:
+        save_credit_hold(store, alias, block['observed_at'], eligible_at, block.get('probe_attempt', 0),
+                         automatic_probe_at=block.get('automatic_probe_at', block['until']))
+
+
+def probe_credit(key, account):
+    try:
+        request = Request(account['base_url'].rstrip('/') + '/chat/completions',
+                          data=json.dumps({'model': account['model'], 'max_tokens': 1,
+                                           'messages': [{'role': 'user', 'content': 'Reply OK.'}]}).encode(),
+                          headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+        with open_url(request) as response:
+            payload = json.loads(response.read(65537))
+            choices = payload.get('choices') if isinstance(payload, dict) and not payload.get('error') else None
+            return bool(isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                        and isinstance(choices[0].get('message'), dict))
+    except HTTPError as error:
+        error.close()
+        return False
+    except (OSError, HTTPException, ValueError, KeyError, RecursionError):
+        return False
+
+
+async def probe_credit_due(store, aliases=None):
+    from . import opencode_accounts
+    if store.get('opencode_enabled', False) is not True:
+        return
+    for alias in opencode_accounts.accounts(store):
+        if aliases is not None and alias not in aliases:
+            continue
+        account = opencode_accounts.accounts(store).get(alias)
+        if not account or account.get('enabled', True) is not True or is_subscription(account):
+            continue
+        check_key = CREDIT_PROBED_AT + alias
+        block = account_block(store, alias)
+        now = time.time()
+        if not credit_held(block) or block['until'] > now:
+            continue
+        attempt = block.get('probe_attempt', 0)
+        automatic_probe_at = block.get('automatic_probe_at', block['until'])
+        last = store.get(check_key)
+        if last is not None and now < last + CREDIT_PROBE_INTERVAL:
+            continue
+        with store.db:
+            store.put(check_key, now)
+        try:
+            key = opencode_accounts.read_key(alias)
+        except (Refused, OSError, ValueError):
+            success = False
+        else:
+            success = await asyncio.to_thread(probe_credit, key, account)
+        with store.db:
+            current = account_block(store, alias)
+            if (opencode_accounts.accounts(store).get(alias) != account or not credit_held(current)
+                    or current['observed_at'] != block['observed_at']
+                    or store.get(check_key) != now):
+                continue
+            if success:
+                clear_credit_hold(store, alias)
+            else:
+                if automatic_probe_at <= now:
+                    attempt = min(attempt + 1, len(CREDIT_DELAYS) - 1)
+                    automatic_probe_at = time.time() + CREDIT_DELAYS[attempt]
+                until = automatic_probe_at
+                if current['until'] != block['until']:
+                    until = min(until, current['until'])
+                save_credit_hold(store, alias, block['observed_at'], until, attempt,
+                                 automatic_probe_at=automatic_probe_at)
 
 
 def refusal_block(previous, reason, reset=None):
@@ -220,6 +330,7 @@ async def monitor_accounts(store):
     next_refresh = 0
     completed_request = 0
     while True:
+        await probe_credit_due(store)
         profiles = accounts(store)
         request = store.get('opencode_account_status_refresh_requested', 0) or 0
         blocks = store.get('opencode_account_blocks', {}) or {}
