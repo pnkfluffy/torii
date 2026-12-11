@@ -10,6 +10,7 @@ from . import host_os
 
 
 def codex_install_problem(binary):
+    executable_name = 'codex'
     try:
         found = shutil.which(binary) if binary else None
         if not found:
@@ -30,10 +31,10 @@ def codex_install_problem(binary):
             package, target = npm_target
             vendors = [parent / 'node_modules' / '@openai' / package / 'vendor'
                        for parent in (root, *root.parents)] + [root / 'vendor']
-            candidates = [vendor / target / 'bin' / 'codex' for vendor in vendors]
+            candidates = [vendor / target / 'bin' / executable_name for vendor in vendors]
             executable = next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
         else:
-            if executable.name != 'codex':
+            if executable.name != executable_name:
                 return None
             with executable.open('rb') as stream:
                 magic = stream.read(4)

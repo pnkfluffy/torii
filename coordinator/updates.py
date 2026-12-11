@@ -41,22 +41,28 @@ def git(root, *args):
     return watch.command(['git', *args], str(root))
 
 
-def checkout(root, target):
-    if git(root, 'status', '--porcelain', '--untracked-files=no'):
-        raise RuntimeError('Checkout is dirty. Nothing changed.')
+def tracked_branch(root):
+    """The checkout's branch when it is main or verified and tracks the same origin branch."""
     try:
         branch = git(root, 'symbolic-ref', '--short', 'HEAD')
         upstream = git(root, 'rev-parse', '--abbrev-ref', '@{upstream}')
     except RuntimeError:
-        raise RuntimeError('Checkout must be on its tracked main branch. Nothing changed.') from None
-    if branch != 'main' or upstream != 'origin/main':
-        raise RuntimeError('Checkout must be on its tracked main branch. Nothing changed.')
+        branch = upstream = None
+    if branch not in ('main', 'verified') or upstream != 'origin/' + branch:
+        raise RuntimeError('Checkout must be on main or verified, tracking the same origin branch. Nothing changed.')
+    return branch
+
+
+def checkout(root, target):
+    if git(root, 'status', '--porcelain', '--untracked-files=no'):
+        raise RuntimeError('Checkout is dirty. Nothing changed.')
+    upstream = 'origin/' + tracked_branch(root)
     old = git(root, 'rev-parse', 'HEAD')
     ahead, behind = map(int, git(root, 'rev-list', '--left-right', '--count', old + '...' + target).split())
     if ahead and behind:
-        raise RuntimeError('Checkout has diverged from origin/main. Nothing changed.')
+        raise RuntimeError('Checkout has diverged from ' + upstream + '. Nothing changed.')
     if ahead:
-        raise RuntimeError('Checkout is ahead of origin/main. Nothing changed.')
+        raise RuntimeError('Checkout is ahead of ' + upstream + '. Nothing changed.')
     return old
 
 
@@ -79,18 +85,18 @@ def newer(current, latest):
 
 
 def check_available(root):
-    """Compare tracked main with origin's main and v* tags in one bounded ls-remote; None when unknown."""
+    """Compare the tracked branch with its origin branch and v* tags in one bounded ls-remote; None when unknown."""
     try:
-        if (git(root, 'symbolic-ref', '--short', 'HEAD') != 'main' or git(root, 'status', '--porcelain', '--untracked-files=no')
-                or git(root, 'rev-parse', '--abbrev-ref', '@{upstream}') != 'origin/main'):
+        branch = tracked_branch(root)
+        if git(root, 'status', '--porcelain', '--untracked-files=no'):
             return None
         head = git(root, 'rev-parse', 'HEAD')
-        listing = watch.command(['git', 'ls-remote', 'origin', 'refs/heads/main', 'refs/tags/v*'], str(root),
+        listing = watch.command(['git', 'ls-remote', 'origin', 'refs/heads/' + branch, 'refs/tags/v*'], str(root),
                                 timeout=10, env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
         refs = {name: sha for sha, name in (line.split('\t', 1) for line in listing.splitlines())}
     except (RuntimeError, ValueError, OSError):
         return None
-    target = refs.get('refs/heads/main')
+    target = refs.get('refs/heads/' + branch)
     if not target:
         return None
     tags = [name[10:] for name, sha in refs.items() if name.startswith('refs/tags/v') and not name.endswith('^{}')
@@ -107,7 +113,7 @@ def check_available(root):
 
 
 def notice(store, root=ROOT):
-    """The /health line for a cached newer origin/main that the checkout still lacks, or None."""
+    """The /health line for a cached newer origin branch commit that the checkout still lacks, or None."""
     check = store.get(CHECK) or {}
     if check.get('available') is not True:
         return None
@@ -134,9 +140,10 @@ def pinned_version(root, target):
 
 
 def inventory(root, binaries, opencode_binary=None):
-    git(root, 'fetch', 'origin', 'main')
+    branch = tracked_branch(root)
+    git(root, 'fetch', 'origin', branch)
     old = git(root, 'rev-parse', 'HEAD')
-    target = git(root, 'rev-parse', 'origin/main')
+    target = git(root, 'rev-parse', 'origin/' + branch)
     checkout(root, target)
     subjects = []
     for entry in git(root, 'log', '--first-parent', '--format=%s%x00%b%x1e', old + '..' + target).split('\x1e'):
@@ -291,11 +298,12 @@ def accept_reply(store, topic, message):
 
 def prepare(record):
     root = record['root']
-    git(root, 'fetch', 'origin', 'main')
+    branch = tracked_branch(root)
+    git(root, 'fetch', 'origin', branch)
     try:
-        git(root, 'merge-base', '--is-ancestor', record['target'], 'origin/main')
+        git(root, 'merge-base', '--is-ancestor', record['target'], 'origin/' + branch)
     except RuntimeError:
-        raise RuntimeError('origin/main no longer contains the offered commit. Run /update again. Nothing changed.') from None
+        raise RuntimeError('origin/' + branch + ' no longer contains the offered commit. Run /update again. Nothing changed.') from None
     if checkout(root, record['target']) != record['old']:
         raise RuntimeError('Checkout changed since this card. Nothing changed.')
 

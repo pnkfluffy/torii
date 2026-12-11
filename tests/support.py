@@ -118,6 +118,29 @@ def fake_codex_hook_trust(test):
         test.addCleanup(item.stop)
 
 
+def select_added_codex_account(test, runner, root, signed_in=True, used=10):
+    """Two Codex accounts with the added one active. Returns the first home and the added home."""
+    from coordinator.codex_accounts import INHERITED, CodexBroker
+    store = runner.opencode_store or runner.account_broker.store
+    first, added = (Path(root).resolve() / name for name in ('codex-first', 'codex-added'))
+    (first / 'sessions').mkdir(parents=True, exist_ok=True)
+    added.mkdir(exist_ok=True)
+    environment = patch.dict(os.environ, {'CODEX_HOME': str(first)})
+    environment.start()
+    test.addCleanup(environment.stop)
+    for name in set(INHERITED) - {'CODEX_HOME'}:
+        os.environ.pop(name, None)
+    now = time.time()
+    store.put('codex_accounts', {alias: {'config_dir': str(home), 'enabled': True}
+                                 for alias, home in (('first', first), ('second', added))})
+    store.put('codex_account_status', {alias: {
+        'identity': {'email': alias + '@example.com', 'logged_in': signed_in}, 'observed_at': now,
+        'usage': {'seven_day': {'utilization': used, 'resets_at': now + 3600}}} for alias in ('first', 'second')})
+    store.put('codex_active_account', 'second')
+    runner.codex_broker = CodexBroker(store)
+    return first, added
+
+
 def isolate_shared_mcp_home(test, root):
     home = Path(root) / 'shared_mcp-home'
     home.mkdir()

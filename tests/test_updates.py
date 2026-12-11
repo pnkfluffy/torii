@@ -762,12 +762,77 @@ class CheckoutTests(unittest.TestCase):
 
     def test_detached_and_untracked_branches_are_refused(self):
         self.git(self.live, 'checkout', '--detach', self.old)
-        with self.assertRaisesRegex(RuntimeError, 'tracked main branch'):
+        with self.assertRaisesRegex(RuntimeError, 'main or verified'):
             updates.checkout(self.live, self.target)
         self.git(self.live, 'checkout', '-b', 'pinned')
-        with self.assertRaisesRegex(RuntimeError, 'tracked main branch'):
+        with self.assertRaisesRegex(RuntimeError, 'main or verified'):
             updates.checkout(self.live, self.target)
         self.assertEqual(self.git(self.live, 'rev-parse', 'HEAD'), self.old)
+
+    def track_verified(self):
+        self.git(self.source, 'push', 'origin', self.old + ':refs/heads/verified')
+        self.git(self.live, 'fetch', 'origin', 'verified')
+        self.git(self.live, 'checkout', '-q', '-b', 'verified', '--track', 'origin/verified')
+        self.git(self.source, 'push', 'origin', self.target + ':refs/heads/verified')
+        (self.source / 'main-only').write_text('not verified yet\n')
+        self.commit('main only')
+        self.git(self.source, 'push', 'origin', 'main')
+        return self.git(self.source, 'rev-parse', 'HEAD')
+
+    def test_verified_branch_inventory_check_and_fast_forward_follow_origin_verified(self):
+        main_tip = self.track_verified()
+        check = updates.check_available(self.live)
+        self.assertEqual((check['available'], check['head'], check['target']), (True, self.old, self.target))
+        store = Store(self.root / 'state')
+        self.stores.append(store)
+        with store.db:
+            store.put(updates.CHECK, check)
+        self.assertEqual(updates.notice(store, self.live), '**Torii update available** — run /update')
+        with patch.object(updates, 'installation', return_value=(None, None, None)), \
+                patch.object(updates.watch, 'command', wraps=updates.watch.command) as command:
+            result = updates.inventory(self.live, {})
+        self.assertEqual(result, dict(old=self.old, target=self.target, subjects=['new change'], tools=[]))
+        self.assertIn(['git', 'fetch', 'origin', 'verified'], [call.args[0] for call in command.call_args_list])
+        updates.prepare(dict(root=str(self.live), old=self.old, target=self.target))
+        self.assertEqual(updates.checkout(self.live, self.target), self.old)
+        updates.git(self.live, 'merge', '--ff-only', self.target)
+        self.assertEqual(updates.check_available(self.live)['available'], False)
+        self.assertIsNone(updates.notice(store, self.live))
+        with self.assertRaisesRegex(RuntimeError, '^origin/verified no longer contains the offered commit'):
+            updates.prepare(dict(root=str(self.live), old=self.target, target=main_tip))
+        self.assertEqual(self.git(self.live, 'rev-parse', 'HEAD'), self.target)
+
+    def test_verified_branch_refuses_ahead_and_diverged_against_origin_verified(self):
+        self.track_verified()
+        (self.live / 'local').write_text('local work\n')
+        self.git(self.live, 'add', 'local')
+        self.git(self.live, 'commit', '-m', 'local work')
+        with self.assertRaisesRegex(RuntimeError, '^Checkout has diverged from origin/verified. Nothing changed.$'):
+            updates.checkout(self.live, self.target)
+        self.git(self.live, 'fetch', 'origin', 'verified')
+        self.git(self.live, 'reset', '-q', '--hard', 'origin/verified')
+        self.git(self.live, 'commit', '-q', '--allow-empty', '-m', 'ahead')
+        with self.assertRaisesRegex(RuntimeError, '^Checkout is ahead of origin/verified. Nothing changed.$'):
+            updates.checkout(self.live, self.target)
+
+    def test_branch_and_upstream_must_match_main_or_verified(self):
+        self.track_verified()
+        self.git(self.source, 'push', 'origin', 'main:refs/heads/feature')
+        self.git(self.live, 'fetch', 'origin', 'feature', 'main')
+        self.git(self.live, 'checkout', '-q', 'main')
+        for branch, upstream in (('verified', 'origin/main'), ('main', 'origin/verified'),
+                                 ('feature', 'origin/feature'), ('pinned', 'origin/verified')):
+            with self.subTest(branch=branch, upstream=upstream):
+                self.git(self.live, 'checkout', '-q', '-B', branch, self.old)
+                self.git(self.live, 'branch', '--set-upstream-to=' + upstream, branch)
+                with self.assertRaisesRegex(RuntimeError, '^Checkout must be on main or verified'):
+                    updates.checkout(self.live, self.old)
+                with self.assertRaisesRegex(RuntimeError, '^Checkout must be on main or verified'):
+                    updates.inventory(self.live, {})
+                with self.assertRaisesRegex(RuntimeError, '^Checkout must be on main or verified'):
+                    updates.prepare(dict(root=str(self.live), old=self.old, target=self.target))
+                self.assertIsNone(updates.check_available(self.live))
+                self.assertEqual(self.git(self.live, 'rev-parse', 'HEAD'), self.old)
 
     def test_dirty_ahead_and_diverged_change_nothing(self):
         for kind in ('dirty', 'ahead', 'diverged'):
@@ -1072,16 +1137,16 @@ class CheckoutTests(unittest.TestCase):
         self.git(self.live, 'checkout', '-b', 'local', self.old)
         self.git(self.live, 'branch', '--set-upstream-to=origin/main', 'local')
         self.assert_preparation_refused(store, updater,
-            'Checkout must be on its tracked main branch. Nothing changed.')
+            'Checkout must be on main or verified, tracking the same origin branch. Nothing changed.')
         self.git(self.live, 'checkout', '--detach', self.old)
         self.retry_preparation(store)
         self.assert_preparation_refused(store, updater,
-            'Checkout must be on its tracked main branch. Nothing changed.')
+            'Checkout must be on main or verified, tracking the same origin branch. Nothing changed.')
         self.git(self.live, 'checkout', 'main')
         self.git(self.live, 'branch', '--unset-upstream', 'main')
         self.retry_preparation(store)
         self.assert_preparation_refused(store, updater,
-            'Checkout must be on its tracked main branch. Nothing changed.')
+            'Checkout must be on main or verified, tracking the same origin branch. Nothing changed.')
         self.git(self.live, 'branch', '--set-upstream-to=origin/main', 'main')
         self.retry_preparation(store)
         self.assert_prepares_without_verification(store, updater)
@@ -1837,7 +1902,8 @@ class OpenCodeUpdateTests(TemporaryStore):
     def inventory(self, target='1.19.6', subjects=(), binaries=None):
         head = ('b' if subjects else 'a') * 40
         log_range = 'a' * 40 + '..' + head
-        answers = {('fetch', 'origin', 'main'): '', ('rev-parse', 'HEAD'): 'a' * 40,
+        answers = {('symbolic-ref', '--short', 'HEAD'): 'main', ('rev-parse', '--abbrev-ref', '@{upstream}'): 'origin/main',
+                   ('fetch', 'origin', 'main'): '', ('rev-parse', 'HEAD'): 'a' * 40,
                    ('rev-parse', 'origin/main'): head,
                    ('log', '--first-parent', '--format=%s', log_range): '\n'.join(subjects),
                    ('log', '--first-parent', '--format=%s%x00%b%x1e', log_range):

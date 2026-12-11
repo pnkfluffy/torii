@@ -75,7 +75,8 @@ class AcpAdapter:
     result also adds usage.
     continue_prompt(session_id) runs when a turn ends with nothing queued. It returns the
     text of one more prompt, or None to end the run. A run sends at most CONTINUATIONS of them.
-    classify_reply(text, result) can identify a provider failure in a standalone text reply.
+    classify_reply(text, result, worked) can identify a provider failure in the final text reply;
+    worked is true after thinking, a tool call or an overlong reply.
     """
 
     argv: Callable[..., list]
@@ -94,7 +95,7 @@ class AcpAdapter:
     session_ready: Optional[Callable[['AcpProtocol', dict, Optional[str], dict], Awaitable[None]]] = None
     steer_prompt: bool = False
     continue_prompt: Optional[Callable[[str], Optional[str]]] = None
-    classify_reply: Optional[Callable[[str, dict], Optional[str]]] = None
+    classify_reply: Optional[Callable[[str, dict, bool], Optional[str]]] = None
 
 
 class AcpState(Enum):
@@ -485,9 +486,8 @@ class AcpProtocol:
             failure, used_tools = None, self._reply_used_tools
             if prompt and (self.persistent or replay or pending[1] is self._prompt_future):
                 result = event.get('result') or {}
-                if (self.adapter.classify_reply is not None and self._message_open and not self._reply_has_work
-                        and result.get('stopReason') == 'end_turn'):
-                    failure = self.adapter.classify_reply(self.text, result)
+                if self.adapter.classify_reply is not None and self._message_open and result.get('stopReason') == 'end_turn':
+                    failure = self.adapter.classify_reply(self.text, result, self._reply_has_work)
                     if failure and not self.persistent:
                         self._failed_reply = (event['id'], failure)
                 self._reply_has_work = False

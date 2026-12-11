@@ -28,13 +28,14 @@ USAGE_FIELDS = (('input_tokens', 'inputTokens'), ('output_tokens', 'outputTokens
 GENERATION_FIELDS = {2: 'input_tokens', 3: 'output_tokens', 5: 'cached_tokens', 9: 'thought_tokens'}
 EXECUTOR_ERROR = 'failed to construct executor:'
 EXECUTOR_BANNER = re.compile(r'(?:⚠\ufe0f?[ \t]*)?' + EXECUTOR_ERROR + r'[ \t]*[^\r\n]{1,300}\Z')
+STATUS_BANNER = re.compile(r'⚠\ufe0f?[ \t]*[A-Z][A-Z_]+ \(code \d{3}\)(?::[^\r\n]*)?')
 MODEL_UNAVAILABLE = 'The selected model is unavailable.'
 CAPACITY_UNAVAILABLE = 'Antigravity is temporarily out of capacity for this model.'
 REPLY_FAILURES = (
     ('model_unavailable', re.compile(re.escape(EXECUTOR_ERROR))),
     ('quota_limited', re.compile('|'.join(map(re.escape, QUOTA_MARKERS)), re.IGNORECASE)),
     ('auth_failed', re.compile(r'\b(?:unauthenticated|permission_denied)\b|' + '|'.join(LOGIN_MARKERS), re.IGNORECASE)),
-    ('context_overflow', re.compile(r'\binvalid_argument\b|context (?:window|length)|too long|token limit|too many tokens',
+    ('context_overflow', re.compile(r'token count exceeds|context (?:window|length)|too long|token limit|too many tokens',
                                     re.IGNORECASE)),
     ('overloaded', re.compile(r'\b(?:50[0234]|unavailable|internal|deadline[_ ]exceeded|no capacity|high traffic|'
                               r'overloaded)\b', re.IGNORECASE)))
@@ -97,15 +98,17 @@ def find_session_folder(alias, session_id):
     return folder if not folder.is_symlink() and _holds(folder, session_id) else None
 
 
-def classify_reply(text, result):
+def classify_reply(text, result, worked):
     """The failure code of a reply that is only an agy banner, or None.
 
     agy reports an upstream failure as a one-line warning reply, with or without token counts.
-    The caller passes only replies with no tool call and no thinking."""
+    After thinking or a tool call, only its API status banner counts: the agent may write other warnings."""
     text = text.strip()
-    if EXECUTOR_BANNER.fullmatch(text):
+    if not worked and EXECUTOR_BANNER.fullmatch(text):
         return 'model_unavailable'
     if not text.startswith('⚠') or len(text) > 300 or len(text.splitlines()) != 1:
+        return None
+    if worked and not STATUS_BANNER.fullmatch(text):
         return None
     return next((code for code, pattern in REPLY_FAILURES if pattern.search(text)), 'provider_error')
 

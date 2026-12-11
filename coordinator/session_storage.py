@@ -12,8 +12,10 @@ import sqlite3
 import stat
 import subprocess
 import time
+from typing import Callable, NamedTuple
 
 from . import host_os, sweeps
+from .adapters import CAPS
 
 from . import accounts, codex_accounts, native_ids, problems
 
@@ -21,7 +23,6 @@ from . import accounts, codex_accounts, native_ids, problems
 DAY = 86400
 RETENTION = 14 * DAY
 TRASH_PREFIX = 'torii-session-'
-PROVIDERS = ('claude', 'codex', 'antigravity', 'opencode')
 SID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[0-9A-Za-z]{26}')
 REQUEST = '_cleanup.sessions'
 
@@ -61,17 +62,20 @@ def request(store):
 
 
 def home_for(provider, env, session_home=None):
-    if provider == 'claude':
-        return accounts.claude_home_for_environment(env)
-    if provider == 'codex':
-        return codex_accounts.codex_home_for_environment(env)
-    if provider == 'antigravity':
-        home = env.get('HOME')
-        if session_home:
-            return session_home
-        from .antigravity_runtime import account_sessions
-        return str(account_sessions(home)) if home else None
-    data = env.get('XDG_DATA_HOME') if provider == 'opencode' else None
+    layout = SESSION_LAYOUT.get(provider)
+    return layout.home(env, session_home) if layout else None
+
+
+def agy_home(env, session_home):
+    home = env.get('HOME')
+    if session_home:
+        return session_home
+    from .antigravity_runtime import account_sessions
+    return str(account_sessions(home)) if home else None
+
+
+def data_parent(env, session_home):
+    data = env.get('XDG_DATA_HOME')
     return str(Path(data).parent) if data and Path(data).name == 'data' else None
 
 
@@ -107,7 +111,7 @@ def remember(store, provider, session, home, cwd, *, worker=None, parent=None, h
 
 
 def _remember(store, provider, session, home, cwd, *, worker=None, parent=None, host=None, created=False):
-    if provider not in PROVIDERS or not native_ids.valid(provider, session) or not home:
+    if provider not in SESSION_LAYOUT or not native_ids.valid(provider, session) or not home:
         return None
     if (worker is None) == (parent is None) or not Path(home).is_absolute():
         raise ValueError('Native session needs one Torii owner and an absolute home')
@@ -175,9 +179,9 @@ def directory(path):
 
 
 def session_root(provider, home):
-    suffix = {'claude': 'projects', 'codex': 'sessions', 'antigravity': '.', 'opencode': 'data/opencode'}
-    root = Path(home) / suffix[provider]
-    return root.resolve() if provider == 'codex' else root
+    layout = SESSION_LAYOUT[provider]
+    root = Path(home) / layout.root
+    return root.resolve() if layout.resolve_root else root
 
 
 def file_entry(path, info):
@@ -187,6 +191,7 @@ def file_entry(path, info):
 
 
 def file_catalog(provider, root, archived=False):
+    layout = SESSION_LAYOUT[provider]
     found = {}
 
     def walk(descriptor, prefix, depth):
@@ -195,7 +200,7 @@ def file_catalog(provider, root, archived=False):
                 if depth:
                     if not entry.is_dir(follow_symlinks=False):
                         continue
-                    if provider == 'codex' and not re.fullmatch(r'\d{4}' if depth == 3 else r'\d{2}', entry.name):
+                    if depth in layout.dir_names and not re.fullmatch(layout.dir_names[depth], entry.name):
                         continue
                     with child_directory(descriptor, entry.name) as child:
                         walk(child, prefix / entry.name, depth - 1)
@@ -203,14 +208,14 @@ def file_catalog(provider, root, archived=False):
                 if not entry.name.endswith('.jsonl') or not entry.is_file(follow_symlinks=False):
                     continue
                 stem = entry.name[:-6]
-                if provider == 'codex' and not stem.startswith('rollout-'):
+                if not stem.startswith(layout.prefix):
                     continue
-                sid = stem[-36:] if provider == 'codex' else stem
+                sid = stem[layout.sid]
                 if native_ids.valid(provider, sid):
                     found.setdefault(sid, []).append(str(prefix / entry.name))
     try:
         with directory(root) as descriptor:
-            walk(descriptor, Path(), 1 if provider == 'claude' else 0 if archived else 3)
+            walk(descriptor, Path(), layout.depths[archived])
     except FileNotFoundError:
         pass
     return found
@@ -342,8 +347,6 @@ def handoff_sessions(store, tasks):
 
 
 def backfill_records(store):
-    accounts_by_provider = {provider: store.get(key, {}) for provider, key in
-                            (('claude', 'accounts'), ('codex', 'codex_accounts'))}
     rows = store.db.execute('''SELECT w.id,w.provider,w.session,w.account_alias,w.cwd,w.host,
         CASE WHEN json_valid(w.result) THEN json_extract(w.result,'$.transcript_path') END AS transcript
         FROM workers w JOIN tasks t ON t.id=w.task
@@ -353,21 +356,9 @@ def backfill_records(store):
         ORDER BY w.id''').fetchall()
     for worker in rows:
         provider, sid = worker['provider'], worker['session']
-        if provider not in PROVIDERS or not native_ids.valid(provider, sid):
+        if provider not in SESSION_LAYOUT or not native_ids.valid(provider, sid):
             continue
-        if provider == 'opencode':
-            homes = [store.directory / 'opencode' / 'workers' / str(worker['id'])]
-        elif provider == 'antigravity':
-            homes = antigravity_worker_roots(worker)
-        else:
-            account = accounts_by_provider[provider].get(worker['account_alias'], {})
-            homes = [Path(home) for home in (account.get('config_dir'), *account.get('previous_config_dirs', []))
-                     if home and Path(home).is_absolute()]
-            if provider == 'claude' and worker['transcript']:
-                transcript = Path(worker['transcript'])
-                if len(transcript.parents) > 2 and transcript.name == sid + '.jsonl' and transcript.parent.parent.name == 'projects':
-                    homes = [home for home in homes if home.resolve() == transcript.parents[2].resolve()]
-        for home in dict.fromkeys(homes):
+        for home in dict.fromkeys(SESSION_LAYOUT[provider].worker_homes(store, worker)):
             home = home.resolve()
             yield dict(id=None, worker=worker['id'], parent=None, generation=0, provider=provider, session=sid,
                        home=str(home), root=str(session_root(provider, home)), cwd=worker['cwd'], host=worker['host'])
@@ -388,6 +379,47 @@ def antigravity_worker_roots(worker):
         folders = []
     from .antigravity_runtime import account_sessions
     return [account_sessions(base / 'accounts' / alias), *folders]
+
+
+def account_homes(store, key, worker, by_transcript=False):
+    account = store.get(key, {}).get(worker['account_alias'], {})
+    homes = [Path(home) for home in (account.get('config_dir'), *account.get('previous_config_dirs', []))
+             if home and Path(home).is_absolute()]
+    if by_transcript and worker['transcript']:
+        transcript = Path(worker['transcript'])
+        if len(transcript.parents) > 2 and transcript.name == worker['session'] + '.jsonl' and transcript.parent.parent.name == 'projects':
+            homes = [home for home in homes if home.resolve() == transcript.parents[2].resolve()]
+    return homes
+
+
+class SessionLayout(NamedTuple):
+    root: str
+    home: Callable
+    worker_homes: Callable
+    resolve_root: bool = False
+    depths: tuple = (3, 0)
+    dir_names: dict = {}
+    prefix: str = ''
+    sid: slice = slice(None)
+    archive: str = ''
+    database: str = ''
+    shared_database: bool = False
+
+
+SESSION_LAYOUT = {
+    'claude': SessionLayout('projects', lambda env, session_home: accounts.claude_home_for_environment(env),
+                            lambda store, worker: account_homes(store, 'accounts', worker, by_transcript=True),
+                            depths=(1, 1)),
+    'codex': SessionLayout('sessions', lambda env, session_home: codex_accounts.codex_home_for_environment(env),
+                           lambda store, worker: account_homes(store, 'codex_accounts', worker), resolve_root=True,
+                           dir_names={3: r'\d{4}', 2: r'\d{2}', 1: r'\d{2}'}, prefix='rollout-', sid=slice(-36, None),
+                           archive='archived_sessions'),
+    'antigravity': SessionLayout('.', agy_home, lambda store, worker: antigravity_worker_roots(worker),
+                                 database='conversations/{}.db'),
+    'opencode': SessionLayout('data/opencode', data_parent,
+                              lambda store, worker: [store.directory / 'opencode' / 'workers' / str(worker['id'])],
+                              database='opencode.db', shared_database=True),
+}
 
 
 class SessionStorage:
@@ -454,10 +486,10 @@ class SessionStorage:
             if worker is None:
                 return False
             hosts.update(await worker_storage_for(store).host_paths(worker))
-        if record['provider'] == 'opencode':
+        if SESSION_LAYOUT[record['provider']].shared_database:
             for row in store.db.execute("SELECT key,value FROM settings WHERE substr(key,-14)='_native_launch'"):
                 saved = json.loads(row['value'])
-                if isinstance(saved, dict) and saved.get('provider') == 'opencode' and saved.get('home') == record['home']:
+                if isinstance(saved, dict) and saved.get('provider') == record['provider'] and saved.get('home') == record['home']:
                     active = store.get(row['key'][:-14] + '_host') or {}
                     if saved.get('host') and active.get('id') == saved['host']:
                         return False
@@ -493,10 +525,12 @@ class SessionStorage:
                     or record['worker'] is not None and record['worker'] not in finished):
                 continue
             try:
-                if provider in ('claude', 'codex'):
+                layout = SESSION_LAYOUT.get(provider)
+                journal = CAPS[provider].journal if provider in CAPS else None
+                if journal == 'file':
                     roots = [(record['root'], False)]
-                    if provider == 'codex':
-                        roots.append((str((Path(record['home']) / 'archived_sessions').resolve()), True))
+                    if layout.archive:
+                        roots.append((str((Path(record['home']) / layout.archive).resolve()), True))
                     matches = []
                     for root, archived in roots:
                         key = (provider, root, archived)
@@ -507,9 +541,9 @@ class SessionStorage:
                         continue
                     root, path = matches[0]
                     entry = await asyncio.to_thread(inspect_file, root, path)
-                elif provider in ('opencode', 'antigravity'):
+                elif journal == 'db':
                     root = record['root']
-                    path = 'opencode.db' if provider == 'opencode' else 'conversations/' + sid + '.db'
+                    path = layout.database.format(sid)
                     entry = await asyncio.to_thread(database_entry, root, path, cutoff)
                 else:
                     continue
@@ -520,7 +554,7 @@ class SessionStorage:
                     continue
                 if not await self.settled(record):
                     continue
-                if provider == 'opencode':
+                if layout.shared_database:
                     if links is None:
                         links = await asyncio.to_thread(opencode_cleanup.live_links, store.directory, tasks)
                     if any(Path(root).is_relative_to(link) or link.is_relative_to(Path(root)) for link in links):
@@ -577,7 +611,7 @@ class SessionStorage:
         store = self.store
         provider = record['provider']
         original = {key: entry[key] for key in ('path', 'device', 'inode', 'bytes', 'mtime')}
-        worker_database = provider == 'opencode' and record['worker'] is not None
+        worker_database = SESSION_LAYOUT[provider].shared_database and record['worker'] is not None
         home_lease = opencode_cleanup.worker_home_lease(store.directory, record['worker']) if worker_database else nullcontext()
         with session_lease(store, record), home_lease:
             if worker_database:
@@ -588,10 +622,10 @@ class SessionStorage:
             with store.transaction():
                 if store.get('session_delete', False) is not True or not self.eligible(record, cutoff):
                     return
-                if provider in ('opencode', 'antigravity'):
+                if CAPS[provider].journal == 'db':
                     if database_entry(entry['root'], entry['path'], cutoff) != original:
                         return
-                    if provider == 'opencode' and not self.opencode_owned(record, entry['sessions'], set()):
+                    if SESSION_LAYOUT[provider].shared_database and not self.opencode_owned(record, entry['sessions'], set()):
                         return
                 elif inspect_file(entry['root'], entry['path']) != original:
                     return

@@ -265,6 +265,49 @@ async def capture_run(root, binary, base_url, proxy, mode='ok', config_hook=None
         stop_test_hosts(root)
 
 
+class NativeSessionIdFormatTests(unittest.TestCase):
+    UUID = '0000000a-0000-4000-8000-00000000000b'
+    SES = 'ses_' + 'aB3' * 8 + 'xy'
+
+    def test_each_provider_accepts_only_its_own_id_format(self):
+        for provider in ('claude', 'codex', 'antigravity'):
+            with self.subTest(provider=provider):
+                self.assertTrue(native_ids.valid(provider, self.UUID))
+                self.assertFalse(native_ids.valid(provider, self.UUID.upper()))
+                self.assertFalse(native_ids.valid(provider, self.UUID.replace('-', '')))
+                self.assertFalse(native_ids.valid(provider, self.SES))
+        self.assertTrue(native_ids.valid('opencode', self.SES))
+        self.assertFalse(native_ids.valid('opencode', self.UUID))
+        self.assertFalse(native_ids.valid('opencode', self.SES + 'x'))
+        self.assertFalse(native_ids.valid('opencode', self.SES[:-1]))
+
+    def test_uuid_providers_reject_every_noncanonical_spelling(self):
+        for provider in ('claude', 'codex', 'antigravity'):
+            for value in (self.UUID.upper(), '{' + self.UUID + '}', 'urn:uuid:' + self.UUID,
+                          self.UUID.replace('-', ''), self.UUID + '\n', '', ' ' + self.UUID,
+                          self.UUID[:-1], self.UUID + '0', self.SES):
+                with self.subTest(provider=provider, value=value):
+                    self.assertFalse(native_ids.valid(provider, value))
+
+    def test_opencode_ids_need_exactly_twenty_six_characters(self):
+        body = 'aB3' * 8 + 'xy'
+        self.assertTrue(native_ids.valid('opencode', 'ses_' + body))
+        for value in ('ses_' + body[:-1], 'ses_' + body + 'z', self.UUID, '', 'ses_' + body + '\n',
+                      'ses_' + body[:-1] + '-', 'SES_' + body):
+            with self.subTest(value=value):
+                self.assertFalse(native_ids.valid('opencode', value))
+
+    def test_unknown_providers_and_non_strings_are_never_valid(self):
+        for provider in ('other', '', None):
+            for value in (self.UUID, self.SES):
+                with self.subTest(provider=provider, value=value):
+                    self.assertFalse(native_ids.valid(provider, value))
+        for provider in ('claude', 'codex', 'antigravity', 'opencode'):
+            for value in (None, 5, b'x'):
+                with self.subTest(provider=provider, value=value):
+                    self.assertFalse(native_ids.valid(provider, value))
+
+
 class OpenCodeFixtureTests(unittest.TestCase):
     def test_fixture_has_real_wire_shapes_and_neutral_paths(self):
         rows = [json.loads(line) for line in FIXTURE.read_text().splitlines()]

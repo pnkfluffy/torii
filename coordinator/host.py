@@ -22,27 +22,29 @@ from .scrub import Scrubber
 HOST_TIMEOUT = 10
 BACKGROUND_INFRASTRUCTURE = ('ssh', 'codex-code-mode-host', 'node_repl', 'node', 'python')
 _launchers = []
-_systemd_run = None
+WORKER_CAPS = ('--slice=torii-workers.slice', '-p', 'CPUWeight=20', '-p', 'CPUQuota=800%', '-p', 'MemoryHigh=6G', '-p', 'MemoryMax=8G')
+_systemd_run, _worker_caps = None, ()
 
 
 async def probe_systemd_scope():
-    global _systemd_run
-    _systemd_run = None
-    if not host_os.linux() or not os.environ.get('INVOCATION_ID'):
-        return None
-    if not (runner := shutil.which('systemd-run')):
+    global _systemd_run, _worker_caps
+    _systemd_run, _worker_caps = None, ()
+    if not host_os.linux() or not os.environ.get('INVOCATION_ID') or not (runner := shutil.which('systemd-run')):
         return None
     runner = os.path.abspath(runner)
-    try:
-        result = await asyncio.to_thread(subprocess.run, [runner, '--user', '--scope', 'true'],
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.PIPE, text=True, errors='replace', timeout=5)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return str(error)
-    if result.returncode:
-        return result.stderr.strip() or 'systemd-run exited with status %d' % result.returncode
-    _systemd_run = runner
-    return None
+    for caps in (WORKER_CAPS, ()):
+        try:
+            result = await asyncio.to_thread(subprocess.run, [runner, '--user', '--scope', *caps, 'true'],
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.PIPE, text=True, errors='replace', timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            problem = str(error)
+            continue
+        if not result.returncode:
+            _systemd_run, _worker_caps = runner, caps
+            return None
+        problem = result.stderr.strip() or 'systemd-run exited with status %d' % result.returncode
+    return problem
 
 
 async def background_survivors(child_pid, owner, scrub):
@@ -111,14 +113,35 @@ def _reap_launchers():
     _launchers[:] = [launcher for launcher in _launchers if launcher.poll() is None]
 
 
+class HostBackend:
+    """The operating system a host client reaches its hosts through: it starts a host, connects to a
+    host socket, and checks or signals a host pid. A simulation replaces `backend` with its own."""
+
+    def spawn(self, argv, cwd, env):
+        return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+    async def open(self, path):
+        return await asyncio.open_unix_connection(str(path))
+
+    def alive(self, pid):
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except (ValueError, TypeError, ProcessLookupError):
+            return False
+        except PermissionError:
+            return True
+
+    def killpg(self, pid, number):
+        os.killpg(pid, number)
+
+
+backend = HostBackend()
+
+
 def alive(pid):
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except (ValueError, TypeError, ProcessLookupError):
-        return False
-    except PermissionError:
-        return True
+    return backend.alive(pid)
 
 
 def host_state(directory):
@@ -196,7 +219,7 @@ async def _stop_failed_launch(launcher, directory):
     child_pid = int(path.read_text()) if path.exists() else None
     if child_pid:
         try:
-            os.killpg(child_pid, signal.SIGTERM)
+            backend.killpg(child_pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         deadline = time.monotonic() + 2
@@ -205,7 +228,7 @@ async def _stop_failed_launch(launcher, directory):
                 break
             await asyncio.sleep(.05)
         try:
-            os.killpg(child_pid, signal.SIGKILL)
+            backend.killpg(child_pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         deadline = time.monotonic() + 2
@@ -361,7 +384,7 @@ async def _record_failed_launch(directory):
         if child_pid <= 1 or alive(child_pid):
             return
         try:
-            os.killpg(child_pid, 0)
+            backend.killpg(child_pid, 0)
         except ProcessLookupError:
             pass
         else:
@@ -428,6 +451,8 @@ class HostClient:
             usage = spec.get('usage')
             name = 'w%d-j%d' % (usage['worker'], usage['task']) if usage else 'host-' + _folder_hash(directory)
             spec = dict(spec, scope='torii-%s-%s' % (name, os.urandom(4).hex()))
+            if usage and _worker_caps:
+                spec['env'] = {'PYTHON_CPU_COUNT': '4', **spec['env']}
         _write(directory / 'spec.json', spec)
         if spec.get('ownership') == 'coalition':
             try:
@@ -460,12 +485,11 @@ class HostClient:
         if _systemd_run:
             env.update({key: os.environ[key] for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')
                         if key in os.environ})
-            argv = [_systemd_run, '--user', '--scope', '--collect', '--quiet', '--unit=' + spec['scope'], '--', *argv]
+            caps = _worker_caps if spec.get('usage') else ()
+            argv = [_systemd_run, '--user', '--scope', '--collect', '--quiet', '--unit=' + spec['scope'], *caps,
+                    '--', *argv]
         try:
-            launcher = subprocess.Popen(argv,
-                                        cwd=str(Path(__file__).resolve().parents[1]), env=env,
-                                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+            launcher = backend.spawn(argv, str(Path(__file__).resolve().parents[1]), env)
         except OSError:
             if record_failure:
                 try:
@@ -551,7 +575,7 @@ class HostClient:
             if state == 'dead':
                 break
             try:
-                _, writer = await asyncio.open_unix_connection(str(socket_path))
+                _, writer = await backend.open(socket_path)
             except (FileNotFoundError, ConnectionRefusedError):
                 await asyncio.sleep(.05)
                 continue
@@ -564,7 +588,7 @@ class HostClient:
         if op in ('write', 'private_write', 'redacted_write') and hasattr(self.on_seq, 'flush'):
             self.on_seq.flush()
         _, socket_path = _socket_path(self.directory)
-        reader, writer = await asyncio.open_unix_connection(str(socket_path))
+        reader, writer = await backend.open(socket_path)
         try:
             writer.write((json.dumps({'op': op, **fields}) + '\n').encode())
             await writer.drain()

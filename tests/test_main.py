@@ -309,7 +309,7 @@ class PairCommandTests(unittest.TestCase):
                     self.assertEqual(pair(SimpleNamespace(group=True, replace=False), store), 0)
                 self.assertEqual(store.get('execution'), 'pairing')
                 self.assertIn('https://t.me/test_bot?startgroup=', out.getvalue())
-                self.assertIn('&admin=manage_topics+delete_messages+pin_messages', out.getvalue())
+                self.assertIn('&admin=manage_topics+delete_messages', out.getvalue())
                 self.assertNotIn('/pair ', out.getvalue())
                 store.close()
 

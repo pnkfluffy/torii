@@ -14,10 +14,11 @@ from . import extension
 
 
 logger = logging.getLogger(__name__)
-REFRESH_SECONDS = 300
-ACTIVE_REFRESH_SECONDS = 60
+ACTIVE_REFRESH_SECONDS = 300
 REFRESH_RETRY_SECONDS = 30
-REFRESH_RETRY_MAX_SECONDS = 300
+REFRESH_RETRY_MAX_SECONDS = 1800
+REQUESTED = 'account_status_refresh_requested'
+COMPLETED = 'account_status_refresh_completed'
 SAME_WINDOW_SECONDS = 300
 USAGE_CACHE_SECONDS = 3600
 SETTLE_SECONDS = 2
@@ -278,20 +279,34 @@ def hold_blocked(store, alias, snapshot, previous):
 
 
 async def refresh_accounts(store, collect=collect_status, aliases=None, binary='claude'):
-    """Update allowlisted snapshots. A failed refresh keeps clearly dated prior usage."""
-    failed = False
+    """Update allowlisted snapshots, probing the chosen accounts at once. A failed refresh keeps clearly
+    dated prior usage. Returns the set of enabled aliases whose probe failed."""
+    chosen = []
     for alias, account in list(store.get('accounts', {}).items()):
         if not account.get('enabled', True) and not account.get('awaiting_login') or aliases is not None and alias not in aliases:
             continue
         if detached_profile(str(account.get('config_dir'))):
             logger.info('native probe skipped alias=%s: an earlier process still runs', alias)
             continue
-        pick_request = store.get('claude_pick_refresh')
+        chosen.append((alias, account))
+    pick_request = store.get('claude_pick_refresh')
+
+    async def probe(account):
         snapshot = await collect(account)
         if (account.get('awaiting_login') and (snapshot.get('identity') or {}).get('logged_in') is True
                 and not await extension.active().login_ready(account['config_dir'])):
             snapshot = dict(snapshot, identity=dict(snapshot['identity'], logged_in=False), error='login_required')
-        failed = failed or ('error' in snapshot and account.get('enabled') is True)
+        return snapshot
+    read = await asyncio.gather(*(probe(account) for _, account in chosen), return_exceptions=True)
+    failed = set()
+    for (alias, account), snapshot in zip(chosen, read):
+        if isinstance(snapshot, BaseException):
+            if not isinstance(snapshot, Exception):
+                raise snapshot
+            logger.warning('native probe failed alias=%s', alias, exc_info=snapshot)
+            snapshot = {'checked_at': time.time(), 'error': 'usage_unavailable'}
+        if 'error' in snapshot and account.get('enabled') is True:
+            failed.add(alias)
         with store.db:
             if store.get('accounts', {}).get(alias) != account:
                 continue
@@ -358,38 +373,74 @@ async def check_accounts(store):
             for alias, account in accounts.items() if account.get('enabled', True)}
 
 
-def _next_check(interval, retry, failures):
-    return time.monotonic() + (min(REFRESH_RETRY_MAX_SECONDS, retry * 2 ** (failures - 1)) if failures else interval)
+def unsettled(snapshot, now):
+    """The last probe of a signed-in account failed, or a usage window shows a reset time that has passed.
+    Claude can serve the pre-reset window for up to an hour after a reset, so a passed reset stays
+    unsettled until a read shows the next window."""
+    if snapshot.get('error') == 'login_required':
+        return False
+    return 'error' in snapshot or any(
+        isinstance(window, dict) and type(window.get('resets_at')) in (int, float) and window['resets_at'] <= now
+        for window in (snapshot.get('usage') or {}).values())
+
+
+def due(store, probed, retry_at):
+    """Aliases to probe without an owner request: a new account with no snapshot, an account awaiting
+    sign-in that this run has not probed, an `unsettled` account, and an account that running work uses
+    once ACTIVE_REFRESH_SECONDS have passed since its last probe. An idle settled account is never due by
+    time."""
+    now, clock = time.time(), time.monotonic()
+    snapshots = store.get('account_status', {}) or {}
+    aliases = []
+    for alias, account in (store.get('accounts', {}) or {}).items():
+        enabled = account.get('enabled', True)
+        if not enabled and not account.get('awaiting_login') or retry_at.get(alias, 0) > clock:
+            continue
+        snapshot = snapshots.get(alias)
+        if (snapshot is None or account.get('awaiting_login') and alias not in probed
+                or unsettled(snapshot, now)
+                or enabled and clock - probed.get(alias, -math.inf) >= ACTIVE_REFRESH_SECONDS
+                and account_primer.busy(store, alias)):
+            aliases.append(alias)
+    return aliases
 
 
 async def monitor_accounts(store, on_refresh=None):
-    """Probe every account each five minutes and the last selected account each minute; each probe starts Claude twice."""
-    next_refresh = 0
-    next_active = 0
-    completed_request = 0
+    """Probe Claude accounts on events, not on a clock: a pick, an owner request, and the `due` accounts.
+    Each probe starts Claude twice. An account still due after its probe retries with backoff.
+    `on_refresh` is awaited after each pass."""
     completed_pick = 0
-    failures = 0
-    active_failures = 0
+    probed, failures, retry_at = {}, {}, {}
     while True:
-        request = store.get('account_status_refresh_requested', 0)
-        active = store.get('active_account')
+        request = store.get(REQUESTED, 0) or 0
+        completed = store.get(COMPLETED, 0) or 0
         pick = store.get('claude_pick_refresh')
         if isinstance(pick, dict) and pick['id'] != completed_pick:
-            await refresh_accounts(store, aliases=[pick['alias']])
-            if on_refresh:
-                on_refresh()
+            aliases = [pick['alias']]
             completed_pick = pick['id']
-            completed_request = request
-        elif time.monotonic() >= next_refresh or request > completed_request:
-            failures = failures + 1 if await refresh_accounts(store) else 0
-            if on_refresh:
-                on_refresh()
-            completed_request = request
-            next_refresh = _next_check(REFRESH_SECONDS, REFRESH_RETRY_SECONDS, failures)
-            next_active = _next_check(ACTIVE_REFRESH_SECONDS, ACTIVE_REFRESH_SECONDS, 0)
-        elif active and time.monotonic() >= next_active:
-            active_failures = active_failures + 1 if await refresh_accounts(store, aliases=[active]) else 0
-            if on_refresh:
-                on_refresh()
-            next_active = _next_check(ACTIVE_REFRESH_SECONDS, ACTIVE_REFRESH_SECONDS, active_failures)
+        elif request > completed:
+            aliases = None
+        else:
+            aliases = due(store, probed, retry_at)
+            if not aliases:
+                await asyncio.sleep(2)
+                continue
+        failed = await refresh_accounts(store, aliases=aliases) or set()
+        if aliases is None:
+            with store.db:
+                store.put(COMPLETED, request)
+        clock = time.monotonic()
+        checked = list(store.get('accounts', {}) or {}) if aliases is None else aliases
+        probed.update(dict.fromkeys(checked, clock))
+        again = set(due(store, probed, {}))
+        for alias in checked:
+            if alias in failed or alias in again:
+                failures[alias] = failures.get(alias, 0) + 1
+                retry_at[alias] = clock + min(REFRESH_RETRY_MAX_SECONDS,
+                                              REFRESH_RETRY_SECONDS * 2 ** (failures[alias] - 1))
+            else:
+                failures.pop(alias, None)
+                retry_at.pop(alias, None)
+        if on_refresh:
+            await on_refresh()
         await asyncio.sleep(2)

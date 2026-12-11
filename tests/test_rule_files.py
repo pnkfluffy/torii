@@ -247,7 +247,7 @@ class RuleFileTests(unittest.TestCase):
         self.assertIn(sentence, coordinator)
         self.assertNotIn('Declare it on the job', worker)
         secrets = worker.split('## Secrets\n', 1)[1].split('\n## ', 1)[0]
-        self.assertEqual(secrets.strip(), '- Keep the bot token, vault, worker environments, and transcripts private. '
+        self.assertEqual(secrets.strip(), '- Keep the bot token, vault, and worker environments private. '
                                           'Never read or print them.')
 
     def test_workers_do_not_get_coordinator_tools(self):

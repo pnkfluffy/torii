@@ -19,6 +19,8 @@ from coordinator.store import Store
 
 
 BUS_VARIABLES = {'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'}
+CAPS = ['--slice=torii-workers.slice', '-p', 'CPUWeight=20', '-p', 'CPUQuota=800%', '-p', 'MemoryHigh=6G',
+        '-p', 'MemoryMax=8G']
 
 
 class ProcTests(unittest.TestCase):
@@ -56,29 +58,65 @@ class HostScopeTests(unittest.IsolatedAsyncioTestCase):
                                           (True, 'test', None), (False, 'test', '/usr/bin/systemd-run')):
             with self.subTest(linux=linux, invocation=invocation, runner=runner), \
                     tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, INVOCATION_ID=invocation), \
-                    patch.object(host, '_systemd_run', None), \
+                    patch.object(host, '_systemd_run', None), patch.object(host, '_worker_caps', ()), \
                     patch.object(host.host_os, 'linux', return_value=linux), \
                     patch.object(host.shutil, 'which', return_value=runner), \
                     patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
                 directory = Path(temporary).resolve() / 'host'
                 self.assertIsNone(await host.probe_systemd_scope())
                 prefix = []
+                prefix = worker_prefix = []
                 if linux and invocation and runner:
                     run.assert_called_once()
-                    self.assertEqual(run.call_args.args[0], [runner, '--user', '--scope', 'true'])
+                    self.assertEqual(run.call_args.args[0], [runner, '--user', '--scope', *CAPS, 'true'])
                     prefix = [runner, '--user', '--scope', '--collect', '--quiet', '--']
+                    worker_prefix = [*prefix[:-1], *CAPS, '--']
                 else:
                     run.assert_not_called()
-                _, unit = await self.assert_launch(directory, prefix)
+                env, unit = await self.assert_launch(directory, prefix)
+                self.assertNotIn('PYTHON_CPU_COUNT', env)
+                self.assertEqual(json.loads((directory / 'spec.json').read_text())['env'], {})
                 if prefix:
                     folder_hash = hashlib.sha256(os.fsencode(directory)).hexdigest()[:16]
                     self.assertRegex(unit, r'^--unit=torii-host-' + folder_hash + r'-[0-9a-f]{8}$')
                 worker = {'env': {}, 'usage': {'worker': 7, 'task': 42, 'topic': 'home'}}
-                _, unit = await self.assert_launch(directory.with_name('worker'), prefix, worker)
+                env, unit = await self.assert_launch(directory.with_name('worker'), worker_prefix, worker)
+                spec = json.loads((directory.with_name('worker') / 'spec.json').read_text())
+                self.assertEqual(spec['env'], {'PYTHON_CPU_COUNT': '4'} if prefix else {})
+                self.assertEqual(env.get('PYTHON_CPU_COUNT'), '4' if prefix else None)
                 if prefix:
                     self.assertRegex(unit, r'^--unit=torii-w7-j42-[0-9a-f]{8}$')
-                    spec = json.loads((directory.with_name('worker') / 'spec.json').read_text())
                     self.assertEqual('--unit=' + spec['scope'], unit)
+
+    async def test_uncapped_systemd_falls_back_to_plain_worker_scope(self):
+        runner = '/usr/bin/systemd-run'
+        refused = subprocess.CompletedProcess([], 1, '', 'Failed to set unit properties: CPUQuota')
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, INVOCATION_ID='test'), \
+                patch.object(host, '_systemd_run', None), patch.object(host, '_worker_caps', ()), \
+                patch.object(host.host_os, 'linux', return_value=True), \
+                patch.object(host.shutil, 'which', return_value=runner), \
+                patch.object(host.subprocess, 'run',
+                             side_effect=[refused, subprocess.CompletedProcess([], 0, '', '')]) as run:
+            self.assertIsNone(await host.probe_systemd_scope())
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [[runner, '--user', '--scope', *CAPS, 'true'], [runner, '--user', '--scope', 'true']])
+            directory = Path(temporary).resolve() / 'worker'
+            worker = {'env': {'KEEP': '1'}, 'usage': {'worker': 7, 'task': 42, 'topic': 'home'}}
+            env, unit = await self.assert_launch(directory, [runner, '--user', '--scope', '--collect', '--quiet', '--'],
+                                                 worker)
+            self.assertRegex(unit, r'^--unit=torii-w7-j42-[0-9a-f]{8}$')
+            self.assertNotIn('PYTHON_CPU_COUNT', env)
+            self.assertEqual(json.loads((directory / 'spec.json').read_text())['env'], {'KEEP': '1'})
+
+    async def test_worker_keeps_its_own_python_cpu_count(self):
+        runner = '/usr/bin/systemd-run'
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(host, '_systemd_run', runner), patch.object(host, '_worker_caps', host.WORKER_CAPS):
+            directory = Path(temporary).resolve() / 'worker'
+            worker = {'env': {'PYTHON_CPU_COUNT': '2'}, 'usage': {'worker': 7, 'task': 42, 'topic': 'home'}}
+            env, _ = await self.assert_launch(
+                directory, [runner, '--user', '--scope', '--collect', '--quiet', *CAPS, '--'], worker)
+            self.assertEqual(env['PYTHON_CPU_COUNT'], '2')
 
     async def test_scope_launcher_gets_service_bus_variables(self):
         bus = {'XDG_RUNTIME_DIR': '/run/user/test', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/test/bus'}
@@ -94,7 +132,7 @@ class HostScopeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_probe_records_one_problem_and_uses_plain_launch(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, INVOCATION_ID='test'), \
-                patch.object(host, '_systemd_run', None), \
+                patch.object(host, '_systemd_run', None), patch.object(host, '_worker_caps', ()), \
                 patch.object(host.host_os, 'linux', return_value=True), \
                 patch.object(host.shutil, 'which', return_value='/usr/bin/systemd-run'):
             root = Path(temporary).resolve()
@@ -108,7 +146,7 @@ class HostScopeTests(unittest.IsolatedAsyncioTestCase):
                     await service.run()
                 await self.assert_launch(root / 'host-a', [])
                 await self.assert_launch(root / 'host-b', [])
-                run.assert_called_once()
+                self.assertEqual(run.call_count, 2)
             rows = store.db.execute("SELECT detail FROM problems WHERE code='scope-probe-failed'").fetchall()
             self.assertEqual([row['detail'] for row in rows], ['No user bus'])
 
@@ -123,7 +161,8 @@ class RealHostScopeTests(unittest.IsolatedAsyncioTestCase):
                                         stderr=subprocess.DEVNULL, timeout=5)
         if probe.returncode:
             self.skipTest('requires a reachable systemd user manager')
-        for override in (patch.dict(os.environ, INVOCATION_ID='test'), patch.object(host, '_systemd_run', None)):
+        for override in (patch.dict(os.environ, INVOCATION_ID='test'), patch.object(host, '_systemd_run', None),
+                         patch.object(host, '_worker_caps', ())):
             override.start()
             self.addCleanup(override.stop)
         self.assertIsNone(await host.probe_systemd_scope())
@@ -265,6 +304,39 @@ class RealHostScopeTests(unittest.IsolatedAsyncioTestCase):
         [record] = [json.loads(line) for line in journal.read_text().splitlines()]
         self.assertIs(record['final'], True)
         self.assertGreater(record['cpu_usec'], 0)
+
+    async def test_capped_worker_scope_is_measured_under_the_worker_slice(self):
+        if not host._worker_caps:
+            self.skipTest('requires delegated cpu and memory controllers')
+        directory = self.root / 'hosts' / 'capped'
+        script = ('import json, os, pathlib, sys; '
+                  'group = pathlib.Path("/sys/fs/cgroup" + open("/proc/self/cgroup").read().split("::")[1].strip()); '
+                  'print(json.dumps([str(group), *(group.joinpath(name).read_text().strip() for name in '
+                  '("cpu.weight", "cpu.max", "memory.high", "memory.max")), os.environ.get("PYTHON_CPU_COUNT"), '
+                  'os.process_cpu_count() if hasattr(os, "process_cpu_count") else 4])); '
+                  'sys.stdin.read()')
+        spec = {'argv': [sys.executable, '-u', '-c', script], 'cwd': str(self.root),
+                'env': {'PATH': os.environ['PATH'], **self.bus}, 'provider': 'claude', 'locks': [],
+                'usage': {'worker': 7, 'task': 43, 'topic': 'home'}}
+        client = await host.HostClient.launch(directory, spec)
+        self.addCleanup(client.detach)
+        scope = json.loads((directory / 'spec.json').read_text())['scope']
+        group, weight, quota, high, limit, count, cpus = json.loads(await asyncio.wait_for(client.next_event(), 5))
+        self.assertEqual(Path(group).parent.name, 'torii-workers.slice')
+        self.assertEqual(Path(group).name, scope + '.scope')
+        self.assertEqual([weight, quota, high, limit, count, cpus],
+                         ['20', '800000 100000', str(6 << 30), str(8 << 30), '4', 4])
+        self.assertEqual(host.scope_usage.scope_cgroup(scope, Path('/proc/%d/cgroup' % client.child_pid)),
+                         Path(group))
+        await client.stop()
+        records = [json.loads(line) for line in
+                   (self.root / 'usage' / 'worker-cgroup.jsonl').read_text().splitlines()]
+        self.assertEqual([record['scope'] for record in records], [scope])
+        self.assertGreater(records[0]['cpu_usec'], 0)
+        unit = await asyncio.to_thread(subprocess.run, ['systemctl', '--user', 'show', scope + '.scope',
+                                                        '-p', 'ActiveState', '--value'],
+                                       capture_output=True, text=True, timeout=10)
+        self.assertIn(unit.stdout.strip(), ('inactive', ''))
 
     async def test_reused_folder_launches_while_old_scope_lives(self):
         directory = self.root / 'hosts' / 'reused'

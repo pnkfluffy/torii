@@ -487,7 +487,8 @@ sys.stdin.read()
         if host.host_os.linux():
             scope_runner = self.root / 'systemd-run'
             scope_runner.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "${0%/*}/scopes"\n'
-                                    '[ "$#" = 3 ] && exit 0\nshift 6\nexec "$@"\n')
+                                    '[ "$3" = --collect ] || exit 0\n'
+                                    'for arg; do shift; [ "$arg" = -- ] && break; done\nexec "$@"\n')
             scope_runner.chmod(0o700)
             systemctl = self.root / 'systemctl'
             systemctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "${0%/*}/scope-stops"\n')
@@ -548,11 +549,17 @@ sys.stdin.read()
                 self.assertEqual(result['kind'], 'worker_result')
                 if host.host_os.linux():
                     probe, launch_a, launch_b, restart_probe = scope_commands.read_text().splitlines()
-                    self.assertEqual(probe, '--user --scope true')
+                    caps = ('--slice=torii-workers.slice -p CPUWeight=20 -p CPUQuota=800% -p MemoryHigh=6G '
+                            '-p MemoryMax=8G')
+                    self.assertEqual(probe, '--user --scope ' + caps + ' true')
                     self.assertEqual(restart_probe, probe)
-                    units = sorted(launch.split()[4].rsplit('-', 1)[0] for launch in (launch_a, launch_b))
-                    self.assertEqual(units[1], '--unit=torii-w%d-j%d' % (worker_id, task['id']))
-                    self.assertTrue(units[0].startswith('--unit=torii-host-'), units)
+                    parent, worker = sorted((launch_a, launch_b), key=lambda launch: 'torii-w' in launch)
+                    self.assertTrue(parent.split()[4].startswith('--unit=torii-host-'), parent)
+                    self.assertEqual(parent.split()[5], '--')
+                    self.assertEqual(worker.split()[4].rsplit('-', 1)[0], '--unit=torii-w%d-j%d' % (worker_id, task['id']))
+                    self.assertEqual(' '.join(worker.split()[5:5 + len(caps.split())]), caps)
+                    self.assertEqual(json.loads((worker_dir / 'spec.json').read_text())['env']['PYTHON_CPU_COUNT'], '4')
+                    self.assertNotIn('PYTHON_CPU_COUNT', json.loads((coordinator_dir / 'spec.json').read_text())['env'])
                     scope = json.loads((worker_dir / 'spec.json').read_text())['scope']
                     self.assertEqual(set(scope_stops.read_text().splitlines()), {'--user stop -- ' + scope + '.scope'})
             finally:

@@ -7,6 +7,9 @@ The result file is OUT/result.json. Each row has the test file (spec), the verdi
 unrecorded tests after a part lost its result.
 A module that fails runs once more; it is flaky when the second run passes.
 The exit code ignores the second run, so a first-run failure still fails.
+Exit 75 means the run had no failing test but lost results to a part or module
+failure (timeout, crash, missing result, import-time skip). Any failing test
+exits 1, and so does a coverage failure that no part or module failure explains.
 Part warnings list PIDs terminated during cleanup. They do not affect the verdict.
 """
 
@@ -165,7 +168,7 @@ def build_rows(planned, expected, first, second, parts, skipped, timed_out):
     return rows
 
 
-def infrastructure(statuses, records, unowned, coverage_exit):
+def part_problems(statuses, records):
     reasons = []
     for status in statuses:
         part, code = status['part'], status['exit_code']
@@ -177,9 +180,6 @@ def infrastructure(statuses, records, unowned, coverage_exit):
             reasons.append('part %d exited %d without a failing test' % (part, code))
         elif part not in records:
             reasons.append('part %d exited without a result' % part)
-    reasons += ['failure outside the planned modules: ' + name for name in sorted(unowned)]
-    if coverage_exit:
-        reasons.append('exact-ID coverage check failed')
     return reasons
 
 
@@ -228,7 +228,10 @@ def main(argv=None):
     skipped = {SHARDS.module_of(name) for name in observed if name.startswith(SHARDS.MODULE_SKIP_PREFIX)}
     skipped.intersection_update(planned)
     rows = build_rows(planned, expected, first, second, parts, skipped, timed_out)
-    reasons = infrastructure(statuses, first, unowned, coverage_exit)
+    broken_parts = part_problems(statuses, first)
+    reasons = broken_parts + ['failure outside the planned modules: ' + name for name in sorted(unowned)]
+    if coverage_exit:
+        reasons.append('exact-ID coverage check failed')
     reasons.extend('module timed out: ' + module for module in sorted(timed_out))
     reasons.extend('module skipped during import: ' + spec_name(module) for module in sorted(skipped))
     record.update(parts=statuses, coverage_exit_code=coverage_exit,
@@ -245,7 +248,11 @@ def main(argv=None):
         counts[row['result']] = counts.get(row['result'], 0) + 1
     print('Rows: ' + (', '.join('%d %s' % (count, name) for name, count in sorted(counts.items())) or 'none'),
           flush=True)
-    return 0 if run_exit == coverage_exit == 0 and not counts.get('infra') else 1
+    if failed or unowned:
+        return 1
+    if run_exit == coverage_exit == 0 and not counts.get('infra'):
+        return 0
+    return 75 if counts.get('infra') or broken_parts else 1
 
 
 if __name__ == '__main__':

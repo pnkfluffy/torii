@@ -163,7 +163,7 @@ def signal_group(group, signum):
     try:
         os.killpg(group, signum)
         return True
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return False
 
 

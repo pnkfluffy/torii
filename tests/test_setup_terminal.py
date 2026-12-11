@@ -327,7 +327,7 @@ class TokenTerminalTests(unittest.TestCase):
                         patch('pathlib.Path.home', return_value=root), \
                         patch.dict(INSTALLER['setup'].__globals__, state_dir=lambda: root / 'state',
                                    check_prereqs=lambda: ([], False), service_running=lambda *args: False,
-                                   obtain_token=token, confirm_busy_bot=busy, install=Mock(), wait_running=AsyncMock()), \
+                                   obtain_token=token, confirm_busy_bot=busy, fill_bot_profile=AsyncMock(), install=Mock(), wait_running=AsyncMock()), \
                         redirect_stdout(self.output):
                     if outcome is None:
                         self.assertEqual(asyncio.run(INSTALLER['setup'](connect=False)), 0)
@@ -550,8 +550,8 @@ class QrTests(unittest.TestCase):
     @unittest.skipUnless(Path('/usr/bin/osascript').is_file(), 'Core Image requires macOS')
     def test_actual_coreimage_terminal_glyphs_decode_to_both_links(self):
         decoder = Path(__file__).parent / 'helpers/decode-qr.js'
-        urls = [terminal.BOTFATHER, 'https://t.me/test_bot?startgroup=FAKE&admin=manage_topics+delete_messages+pin_messages',
-                'https://t.me/' + 'a' * 29 + 'bot?startgroup=' + 'A' * 64 + '&admin=manage_topics+delete_messages+pin_messages']
+        urls = [terminal.BOTFATHER, 'https://t.me/test_bot?startgroup=FAKE&admin=manage_topics+delete_messages',
+                'https://t.me/' + 'a' * 29 + 'bot?startgroup=' + 'A' * 64 + '&admin=manage_topics+delete_messages']
         for url in urls:
             matrix = terminal.qr_matrix(url)
             rows = self.reconstruct(terminal.render_qr(matrix, 80))
@@ -610,7 +610,7 @@ class InteractiveSetupTests(InteractiveSetupTestsSupport, unittest.IsolatedAsync
                 events.append('claude')
                 return False
             with patch.dict(self.globals, state_dir=lambda: self.store.directory, check_prereqs=lambda: ([], False),
-                            service_running=lambda directory: False, obtain_token=token, confirm_busy_bot=AsyncMock(),
+                            service_running=lambda directory: False, obtain_token=token, confirm_busy_bot=AsyncMock(), fill_bot_profile=AsyncMock(),
                             connect_claude=login, install=lambda: events.append('install'), wait_running=AsyncMock()), \
                     redirect_stdout(io.StringIO()):
                 self.assertEqual(await INSTALLER['setup'](connect=connect), 0)
@@ -690,7 +690,7 @@ class InteractiveSetupTests(InteractiveSetupTestsSupport, unittest.IsolatedAsync
                 patch.object(terminal, 'print_link') as shown, redirect_stdout(io.StringIO()) as output:
             INSTALLER['open_group_link']('test_bot', 'FAKE')
         self.assertEqual(opened.call_args, shown.call_args)
-        self.assertIn('startgroup=FAKE&admin=manage_topics+delete_messages+pin_messages', opened.call_args.args[0])
+        self.assertIn('startgroup=FAKE&admin=manage_topics+delete_messages', opened.call_args.args[0])
         self.assertIn('Next: add the bot to a Telegram group you own.', output.getvalue())
         self.assertIn('Telegram is opening on this Mac. To use your phone instead, scan this:', output.getvalue())
         self.assertIn('If nothing opened, use this link or QR (valid 30 minutes):', output.getvalue())

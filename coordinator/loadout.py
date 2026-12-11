@@ -52,7 +52,7 @@ def effective(store, topic=None, explicit=None, base=None):
     key = 'coordinator' if not topic or topic in (store.get('coordinator_session_topic'), store.get('coordinator_home_topic')) else 'coordinator:' + topic
     selection = store.get(key + '_selection') or store.get('parent_selection') or {}
     provider = selection.get('provider')
-    if provider in ('claude', 'codex'):
+    if provider in values['coordinators']:
         for field in ('model', 'effort'):
             if selection.get(field) is not None:
                 values['coordinators'][provider][field] = selection[field]

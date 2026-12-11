@@ -50,11 +50,13 @@ class SimpleSetupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(username, 'test_bot')
             events.append('link')
             pair_group(store)
+        fill = AsyncMock()
         with patch.dict(self.globals, check_prereqs=Mock(return_value=([], False)),
                         service_running=Mock(return_value=False), obtain_token=AsyncMock(return_value=(api, bot)),
-                        confirm_busy_bot=AsyncMock(), install=install, wait_running=wait), redirect_stdout(io.StringIO()) as out:
+                        confirm_busy_bot=AsyncMock(), fill_bot_profile=fill, install=install, wait_running=wait), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(await INSTALLER['setup'](), 0)
         api.set_default_admin_rights.assert_awaited_once()
+        fill.assert_awaited_once_with(api)
         self.assertEqual(events, ['install', 'link'])
         self.assertIn('Torii setup', out.getvalue())
         self.assertIn('Checking this Mac... ok', out.getvalue())
@@ -97,7 +99,7 @@ class SimpleSetupTests(unittest.IsolatedAsyncioTestCase):
                 patch.dict(self.globals, link=INSTALLER['link']), patch('coordinator.host_os.SYSTEM', 'darwin'), \
                 patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()) as out:
             INSTALLER['open_group_link']('test_bot', 'abc_def-123')
-        url = 'https://t.me/test_bot?startgroup=abc_def-123&admin=manage_topics+delete_messages+pin_messages'
+        url = 'https://t.me/test_bot?startgroup=abc_def-123&admin=manage_topics+delete_messages'
         self.assertEqual(run.call_args.args[0], ['open', url])
         self.assertEqual(out.getvalue().splitlines(), [
             'Next: add the bot to a Telegram group you own.',
@@ -114,16 +116,16 @@ class SimpleSetupTests(unittest.IsolatedAsyncioTestCase):
         hidden.assert_called_once_with('Paste the bot token from @BotFather (input is hidden): ')
         self.assertNotIn('FAKE-TOKEN', out.getvalue())
 
-    async def test_default_admin_rights_include_manage_topics_delete_and_pin(self):
+    async def test_default_admin_rights_include_manage_topics_and_delete_without_pin(self):
         api = Telegram.__new__(Telegram)
         api.call = AsyncMock()
         await api.set_default_admin_rights()
         call = api.call.await_args
         self.assertEqual(call.args, ('setMyDefaultAdministratorRights',))
         rights = call.kwargs['rights']
-        for key in ('can_manage_topics', 'can_delete_messages', 'can_pin_messages'):
+        for key in ('can_manage_topics', 'can_delete_messages'):
             self.assertTrue(rights[key])
-        self.assertFalse(rights['can_promote_members'])
+        self.assertFalse(rights['can_pin_messages'] or rights['can_promote_members'])
 
     def test_default_and_pair_only_installer_arguments(self):
         with patch('coordinator.host_os.SYSTEM', 'darwin'), redirect_stdout(io.StringIO()):

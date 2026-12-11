@@ -14,11 +14,13 @@ from unittest.mock import AsyncMock, patch
 
 from coordinator import host_os
 from coordinator.extension import available
-from coordinator.providers import ProviderRunner, retry_locked
+from coordinator.providers import ProviderRunner, child_environment, retry_locked
 from coordinator.accounts import AccountBroker
+from coordinator.codex_accounts import INHERITED
 from coordinator.store import Store
 
-from tests.support import CODEX_GUARD_FIXTURE, settle, short_host_stop, stop_test_hosts, until, until_exists, until_text
+from tests.support import (CODEX_GUARD_FIXTURE, select_added_codex_account, settle, short_host_stop, stop_test_hosts,
+                           until, until_exists, until_text)
 
 class ProviderTestsSupport:
     def setUp(self):
@@ -827,6 +829,79 @@ print(json.dumps({'type':'result','session_id':path.stem,'subtype':'success','re
                         os.killpg(pid, 9)
                     except ProcessLookupError:
                         pass
+
+
+class ClaudeCodexAccountTests(ProviderTestsSupport, unittest.IsolatedAsyncioTestCase):
+    async def launched(self, provider='claude', **options):
+        """The saved environment of one real worker launch."""
+        events = ([{'type': 'result', 'subtype': 'success', 'session_id': self.sid, 'result': 'done'}]
+                  if provider == 'claude' else
+                  [{'type': 'thread.started', 'thread_id': self.sid},
+                   {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}}, {'type': 'turn.completed'}])
+        self.fake(events)
+        result = await self.run_provider(provider, **options)
+        self.assertTrue(result.success, result.error)
+        return json.loads((Path(result.log_path).parent / 'spec.json').read_text())['env']
+
+    async def test_claude_worker_runs_raw_codex_commands_on_the_next_codex_account(self):
+        first, added = select_added_codex_account(self, self.runner, self.root)
+        seen = self.root / 'seen.json'
+        self.binary.write_text("""#!/usr/bin/env python3
+import json,os,subprocess,sys
+sys.stdin.read()
+report=subprocess.run([sys.executable,'-c','import json,os;print(json.dumps({k:os.environ.get(k) for k in ("CODEX_HOME","CODEX_SQLITE_HOME","CODEX_API_KEY","CODEX_ACCESS_TOKEN")}))'],
+    capture_output=True,text=True,check=True).stdout
+open(%r,'w').write(report)
+assert os.environ['CLAUDE_CONFIG_DIR'].endswith('/profile')
+print(json.dumps({'type':'result','session_id':%r,'subtype':'success','result':'done'}))
+""" % (str(seen), self.sid))
+        self.binary.chmod(0o700)
+        with patch.dict(os.environ, {'CODEX_API_KEY': 'fake-key', 'CODEX_ACCESS_TOKEN': 'fake-token'}):
+            result = await self.run_provider()
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(json.loads(seen.read_text()), {'CODEX_HOME': str(added), 'CODEX_SQLITE_HOME': str(first),
+                                                        'CODEX_API_KEY': None, 'CODEX_ACCESS_TOKEN': None})
+
+    async def test_only_the_codex_names_differ_and_only_during_the_worker_launch(self):
+        first, added = select_added_codex_account(self, self.runner, self.root)
+        plain = self.broker.environment('profile')
+        routed = await self.launched()
+        names = {name for name in plain.keys() | routed.keys() if plain.get(name) != routed.get(name)}
+        self.assertEqual(names, {'CODEX_HOME', 'CODEX_SQLITE_HOME'})
+        self.assertTrue(names <= set(INHERITED))
+        self.assertEqual((plain['CODEX_HOME'], child_environment()['CODEX_HOME']), (str(first), str(first)))
+
+    async def test_no_usable_account_leaves_the_environment_alone(self):
+        self.assertEqual(await self.launched(), self.broker.environment('profile'))
+        for name, options in (('signed out', {'signed_in': False}), ('used up', {'used': 100})):
+            with self.subTest(name):
+                first, added = select_added_codex_account(self, self.runner, self.root, **options)
+                self.assertEqual(await self.launched(), self.broker.environment('profile'))
+        self.store.put('codex_accounts', {})
+        self.assertEqual(await self.launched(), self.broker.environment('profile'))
+
+    async def assert_unrouted_with_a_recorded_problem(self):
+        self.assertEqual(await self.launched(), self.broker.environment('profile'))
+        rows = self.store.db.execute('SELECT area, code FROM problems').fetchall()
+        self.assertEqual([tuple(row) for row in rows], [('worker', 'codex-home-unavailable')])
+
+    async def test_an_added_home_with_its_own_sessions_never_fails_the_launch(self):
+        first, added = select_added_codex_account(self, self.runner, self.root)
+        (added / 'sessions').mkdir()
+        await self.assert_unrouted_with_a_recorded_problem()
+
+    async def test_a_first_home_that_is_not_a_folder_never_fails_the_launch(self):
+        select_added_codex_account(self, self.runner, self.root)
+        blocked = self.root.resolve() / 'not-a-folder'
+        blocked.write_text('')
+        with patch.dict(os.environ, {'CODEX_HOME': str(blocked)}):
+            await self.assert_unrouted_with_a_recorded_problem()
+
+    async def test_codex_launches_keep_their_assigned_account(self):
+        first, added = select_added_codex_account(self, self.runner, self.root)
+        assigned = await self.launched('codex', account_alias='first')
+        unassigned = await self.launched('codex')
+        self.assertEqual((assigned['CODEX_HOME'], unassigned['CODEX_HOME']), (str(first), str(first)))
 
 
 class NativeProviderTests(ProviderTestsSupport, unittest.IsolatedAsyncioTestCase):

@@ -23,4 +23,4 @@ def describe_sender(message):
 
 
 def link(bot, code):
-    return 'https://t.me/' + bot + '?startgroup=' + code + '&admin=manage_topics+delete_messages+pin_messages'
+    return 'https://t.me/' + bot + '?startgroup=' + code + '&admin=manage_topics+delete_messages'

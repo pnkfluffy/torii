@@ -1,7 +1,13 @@
+import asyncio
+import base64
+import http.server
 import io
 import json
+import os
 import socket
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -57,6 +63,199 @@ class ConnectionTests(unittest.TestCase):
         second.close.assert_called_once_with()
 
 
+class BotServer:
+    """A Telegram stand-in on localhost that counts accepted TCP connections and records each request."""
+
+    def __init__(self, test):
+        self.accepted = 0
+        self.requests = []
+        self.closed = threading.Event()
+        self.close_after = False
+        self.connection_close = False
+        self.hold = {}
+        self.quiet = transport._quiet
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def setup(self):
+                super().setup()
+                server.accepted += 1
+
+            def finish(self):
+                super().finish()
+                server.closed.set()
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                method = self.path.rsplit('/', 1)[-1]
+                server.requests.append((self.path, body))
+                if method in server.hold:
+                    server.hold[method]()
+                payload = json.dumps({'ok': True, 'result': {'method': method, 'bytes': len(body)}}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                if server.connection_close:
+                    self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+                if server.close_after:
+                    self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.base = 'http://127.0.0.1:%d' % self.httpd.server_address[1]
+        thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        thread.start()
+        test.addCleanup(self.stop)
+        self.api = object.__new__(Telegram)
+        self.api._token = '123:pool-test-token'
+        self.api._api = self.base
+
+    def stop(self):
+        pool = transport._pools.pop(self.base, None)
+        if pool is not None:
+            for idle in pool.idle.values():
+                for connection, _ in idle:
+                    connection.close()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def methods(self):
+        return [path.rsplit('/', 1)[-1] for path, _ in self.requests]
+
+    def wait_for_close(self):
+        self.assertTrue(self.closed.wait(5), 'server never closed the connection')
+        pooled = transport.pool(self.base).idle[False]
+        deadline = time.monotonic() + 5
+        while pooled and self.quiet(pooled[-1][0].sock) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.closed.clear()
+
+    def assertTrue(self, value, message):
+        if not value:
+            raise AssertionError(message)
+
+
+class PoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_consecutive_calls_share_one_connection(self):
+        server = BotServer(self)
+        for index in range(5):
+            result = await server.api.call('sendMessage', chat_id=1, text='hello %d' % index)
+            self.assertEqual(result['method'], 'sendMessage')
+        self.assertEqual(server.accepted, 1, 'five calls opened more than one TCP connection')
+        self.assertEqual(server.methods(), ['sendMessage'] * 5)
+        self.assertTrue(all(path == '/bot123:pool-test-token/sendMessage' for path, _ in server.requests))
+
+    async def test_long_poll_has_its_own_connection_and_never_blocks_sends(self):
+        server = BotServer(self)
+        polling = threading.Event()
+        release = threading.Event()
+        server.hold['getUpdates'] = lambda: (polling.set(), release.wait(10))
+        poll = asyncio.create_task(server.api.updates(0))
+        self.assertTrue(await asyncio.to_thread(polling.wait, 5), 'getUpdates never reached the server')
+        sent = await asyncio.wait_for(server.api.call('sendMessage', chat_id=1, text='during poll'), 5)
+        self.assertEqual(sent['method'], 'sendMessage')
+        self.assertFalse(poll.done(), 'the long poll ended before the send finished')
+        release.set()
+        self.assertEqual((await poll)['method'], 'getUpdates')
+        server.hold.clear()
+        await server.api.updates(1)
+        await server.api.call('answerCallbackQuery', callback_query_id='q')
+        self.assertEqual(server.accepted, 2, 'each lane should keep exactly one reusable connection')
+
+    async def test_concurrent_calls_never_share_a_connection(self):
+        server = BotServer(self)
+        meeting = threading.Barrier(3, timeout=5)
+        for method in ('answerCallbackQuery', 'setMessageReaction', 'sendMessage'):
+            server.hold[method] = meeting.wait
+        results = await asyncio.gather(
+            server.api.call('answerCallbackQuery', callback_query_id='q'),
+            server.api.call('setMessageReaction', chat_id=1, message_id=2, reaction=[]),
+            server.api.call('sendMessage', chat_id=1, text='hi'))
+        self.assertEqual([result['method'] for result in results],
+                         ['answerCallbackQuery', 'setMessageReaction', 'sendMessage'])
+        self.assertEqual(server.accepted, 3)
+
+    async def test_idle_socket_the_server_closed_is_replaced_before_a_send(self):
+        server = BotServer(self)
+        server.close_after = True
+        await server.api.call('sendMessage', chat_id=1, text='first')
+        server.wait_for_close()
+        server.close_after = False
+        result = await server.api.call('sendMessage', chat_id=1, text='second')
+        self.assertEqual(result['method'], 'sendMessage')
+        self.assertEqual(server.accepted, 2)
+        self.assertEqual(server.methods(), ['sendMessage', 'sendMessage'])
+
+    async def test_dropped_reused_socket_retries_only_idempotent_methods(self):
+        server = BotServer(self)
+        server.close_after = True
+        with patch.object(transport, '_quiet', return_value=True):
+            await server.api.call('sendMessage', chat_id=1, text='first')
+            server.wait_for_close()
+            with self.assertRaises(TelegramError) as caught:
+                await server.api.call('sendMessage', chat_id=1, text='maybe twice')
+            self.assertEqual(caught.exception.code, 'network-or-invalid-response')
+            self.assertEqual(server.methods(), ['sendMessage'])
+            await server.api.call('getMe')
+            server.wait_for_close()
+            server.close_after = False
+            self.assertEqual((await server.api.call('getMe'))['method'], 'getMe')
+        self.assertEqual(server.methods(), ['sendMessage', 'getMe', 'getMe'])
+        self.assertEqual(server.accepted, 3)
+
+    async def test_connection_close_response_is_not_pooled(self):
+        server = BotServer(self)
+        server.connection_close = True
+        await server.api.call('getMe')
+        self.assertEqual(transport.pool(server.base).idle[False], [])
+        await server.api.call('getMe')
+        self.assertEqual(server.accepted, 2)
+
+    async def test_expired_idle_connection_is_not_reused(self):
+        server = BotServer(self)
+        with patch.object(transport, 'IDLE_SECONDS', 0):
+            await server.api.call('getMe')
+            await server.api.call('getMe')
+        self.assertEqual(server.accepted, 2)
+
+    def test_multipart_upload_streams_over_the_pooled_connection(self):
+        server = BotServer(self)
+        with tempfile.TemporaryDirectory() as temp:
+            document = Path(temp) / 'report.bin'
+            content = os.urandom(300 * 1024)
+            document.write_bytes(content)
+            result = server.api._call_multipart('sendDocument', {'chat_id': 1}, str(document),
+                                                Mock(protected=Mock(return_value=False)))
+        self.assertEqual(result['method'], 'sendDocument')
+        path, body = server.requests[0]
+        self.assertEqual(result['bytes'], len(body))
+        self.assertIn(content, body)
+        self.assertIn(b'name="document"; filename="report.bin"', body)
+        server.api._call('getMe', {})
+        self.assertEqual(server.accepted, 1)
+
+    def test_proxy_from_the_environment_tunnels_with_credentials(self):
+        proxied = {'HTTPS_PROXY': 'http://{}@proxy.test:3128'.format('user:pa%20ss'), 'NO_PROXY': 'local.test'}
+        with patch.dict(os.environ, proxied, clear=False):
+            for name in ('https_proxy', 'no_proxy'):
+                os.environ.pop(name, None)
+            self.assertIsNone(transport._proxy('https', 'local.test'))
+            pool = transport.Pool(transport.CLOUD_API)
+        token = base64.b64encode(b'user:pa ss').decode()
+        self.assertEqual(pool.proxy, ('proxy.test', 3128, {'Proxy-Authorization': 'Basic ' + token}))
+        connection = pool.connect(5)
+        self.assertEqual((connection.host, connection.port), ('proxy.test', 3128))
+        self.assertEqual((connection._tunnel_host, connection._tunnel_port), ('api.telegram.org', 443))
+        self.assertIs(connection._context, pool.context)
+
+
 class TelegramTests(unittest.IsolatedAsyncioTestCase):
     def test_topic_rename_errors_have_safe_reason_codes(self):
         cases = [('Bad Request: not enough rights to manage topics', 'topic_manage_required'),
@@ -75,9 +274,8 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(method=method, http_error=http_error):
                     api = object.__new__(Telegram)
                     api._token = 'fake-test-token'
-                    response = io.BytesIO(json.dumps(detail).encode())
-                    effect = urllib.error.HTTPError('https://example.invalid', 400, '', {}, response) if http_error else None
-                    with patch.object(transport.opener, 'open', side_effect=effect, return_value=response):
+                    answer = (400 if http_error else 200, 'Bad Request', json.dumps(detail).encode())
+                    with patch.object(transport.Pool, 'post', return_value=answer):
                         with self.assertRaises(TelegramError) as caught:
                             api._call(method, {})
                     self.assertEqual(caught.exception.reason, expected)
@@ -136,8 +334,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             path = Path(temp) / "token"
             path.write_text("secret-test-token")
             api = Telegram(path)
-            with patch('coordinator.telegram.opener.open',
-                       side_effect=urllib.error.URLError('url with secret-test-token')):
+            with patch.object(transport.Pool, 'post', side_effect=OSError('url with secret-test-token')):
                 with self.assertRaises(TelegramError) as caught:
                     await api.call("getMe")
                 self.assertNotIn("secret-test-token", str(caught.exception))
@@ -274,25 +471,23 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             path = Path(temp) / 'token'
             path.write_text('test-token')
             api = Telegram(path)
-            with patch('coordinator.telegram.opener.open', side_effect=urllib.error.URLError('down')) as urlopen:
+            with patch.object(transport.Pool, 'post', side_effect=OSError('down')) as post:
                 with self.assertRaises(TelegramError):
                     await api.updates(10)
-                self.assertEqual(urlopen.call_args.kwargs['timeout'], 30)
-                self.assertEqual(json.loads(urlopen.call_args.args[0].data)['timeout'], 20)
+                self.assertEqual(post.call_args.args[4], 30)
+                self.assertEqual(json.loads(post.call_args.args[2])['timeout'], 20)
                 with self.assertRaises(TelegramError):
                     await api.call('getMe')
-                self.assertEqual(urlopen.call_args.kwargs['timeout'], 40)
+                self.assertEqual(post.call_args.args[4], 40)
                 with self.assertRaises(TelegramError):
                     await api.call('deleteMessage', chat_id=-42, message_id=5)
-                self.assertEqual(urlopen.call_args.kwargs['timeout'], 10)
+                self.assertEqual(post.call_args.args[4], 10)
                 with self.assertRaises(TelegramError):
                     await api.call('setMessageReaction', chat_id=-42, message_id=5,
                                    reaction=[{'type': 'emoji', 'emoji': '👀'}])
-                self.assertEqual(urlopen.call_args.kwargs['timeout'], 5)
-            for error, reason in ((socket.timeout('timed out'), 'timeout'),
-                                  (urllib.error.URLError(socket.timeout('timed out')), 'timeout'),
-                                  (urllib.error.URLError('down'), None)):
-                with patch('coordinator.telegram.opener.open', side_effect=error):
+                self.assertEqual(post.call_args.args[4], 5)
+            for error, reason in ((socket.timeout('timed out'), 'timeout'), (OSError('down'), None)):
+                with patch.object(transport.Pool, 'post', side_effect=error):
                     with self.assertRaises(TelegramError) as raised:
                         await api.call('setMessageReaction', chat_id=-42, message_id=5,
                                        reaction=[{'type': 'emoji', 'emoji': '👀'}])
@@ -394,9 +589,8 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             path = Path(temp) / 'token'
             path.write_text('secret-test-token')
             api = Telegram(path)
-            response = b'{"ok":true,"result":{}}'
-            with patch('coordinator.telegram.opener.open', side_effect=[io.BytesIO(response),
-                                                                         io.BytesIO(response)]), \
+            response = (200, 'OK', b'{"ok":true,"result":{}}')
+            with patch.object(transport.Pool, 'post', side_effect=[response, response]), \
                     patch('coordinator.telegram.time') as clock, \
                     patch.object(transport.logger, 'info') as log:
                 clock.monotonic.side_effect = [0, 5.1, 10, 30]

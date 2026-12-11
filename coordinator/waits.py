@@ -663,13 +663,13 @@ def pending_text(store, data, limit=None):
 
 
 def owner_header(store, topic):
+    waits = store.waits_list(topic, owner=True)
     lines = []
-    for item in store.waits_list(topic, owner=True):
+    for item in waits[-3:]:
         values = (', '.join(job['title'] for job in item['jobs']) or 'Chat', item['ask'])
-        title, ask = (_short(re.sub(r'\bmessage\s*=', 'message =', value.replace('[', '(').replace(']', ')')), 120)
-                      for value in values)
-        lines.append('%s: %s' % (title, ask))
-    return '; '.join(lines)
+        lines.append('%s: %s' % tuple(_short(re.sub(r'\bmessage\s*=', 'message =', value.replace('[', '(').replace(']', ')')), 120)
+                                      for value in values))
+    return '; '.join(lines) + (' (+%d more; call pending.list)' % (len(waits) - len(lines)) if len(waits) > len(lines) else '')
 
 
 def op_tasks_wait(store, ctx, kind, ask, task=None, topic=None, **params):

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from coordinator import antigravity_accounts, antigravity_parent, antigravity_runtime, control_api, parent, parent_replies, parent_state
+from coordinator import antigravity_accounts, antigravity_parent, antigravity_runtime, control_api, mcp, parent, parent_replies, parent_state
 from coordinator.accounts import AccountBroker
 from coordinator.service import Service
 from coordinator.session import AccountsUnavailable, message_uuid
@@ -16,6 +16,9 @@ from tests.support import settle, until
 from tests.test_antigravity_runtime import AntigravityCase, CAPACITY_WARNING, EXECUTOR_ERROR, QUOTA_RESET_SECONDS, QUOTA_WARNING
 from tests.test_parent_turns import FAKE as FAKE_CLAUDE
 from tests.test_service import FakeTelegram
+
+
+INVALID_ARGUMENT = '⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.'
 
 
 class ParentCase(AntigravityCase):
@@ -492,6 +495,61 @@ class SessionTests(ParentCase):
         await self.capacity_attempt(service, session, self.row())
         self.assertTrue(await service.deliver_once())
         self.assertEqual([item['text'] for item in telegram.sent], [reply])
+
+    async def test_api_error_after_thinking_or_tools_sends_a_plain_notice_without_a_rerun(self):
+        for count, work in enumerate(({'upstream_thought': True}, {'upstream_tool': True}), 1):
+            with self.subTest(work=work):
+                self.scenario(upstream_error=INVALID_ARGUMENT, **work)
+                session = await self.start()
+                await self.send(session, self.row())
+                await session.stop()
+                self.assertEqual(self.executor_replies(), [parent_replies.notice('antigravity', 'provider_error')] * count)
+                self.assertEqual(len(self.calls('session/prompt')), count)
+                self.assertEqual(self.store.messages_pending(), [])
+        self.assertNotIn('INVALID_ARGUMENT', parent_replies.notice('antigravity', 'provider_error'))
+
+    async def test_capacity_and_quota_errors_after_tools_never_rerun_the_turn(self):
+        for banner, code in (('⚠ UNAVAILABLE (code 503): The service is currently unavailable.', 'overloaded'),
+                             ('⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.', 'quota_limited')):
+            with self.subTest(code=code):
+                self.scenario(upstream_error=banner, upstream_tool=True)
+                session = await self.start()
+                await self.send(session, self.row())
+                await settle(session.stop())
+                self.assertEqual(self.executor_replies()[-1], parent_replies.notice('antigravity', code))
+                self.assertEqual(self.store.messages_pending(), [])
+                self.assertIsNone(self.store.get('coordinator:chat_antigravity_capacity_retry'))
+                self.assertEqual(self.store.get('coordinator:chat_lost') or [], [])
+        self.assertEqual(len(self.calls('session/prompt')), 2)
+        self.assertGreater(self.store.get('antigravity_account_blocks')['one'], time.time())
+
+    async def test_api_error_after_telegram_send_stays_quiet(self):
+        self.scenario(upstream_error=INVALID_ARGUMENT, upstream_tool=True)
+        with self.store.db:
+            self.store.put('owner', 1)
+            self.store.put('group', 1)
+        session = await self.start()
+        apply_event = session._apply_event
+
+        def send_first(event, replay=False):
+            if event['type'] == 'turn.completed':
+                sent = mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
+                    'name': 'telegram_send', 'arguments': {'topic': 'chat', 'text': 'Sent with tool'}}}, topic='chat')
+                self.assertFalse(sent['isError'], sent)
+            apply_event(event, replay=replay)
+
+        with patch.object(session, '_apply_event', send_first):
+            await self.send(session, self.row())
+        self.assertEqual([row['text'] for row in self.store.db.execute(
+            "SELECT text FROM outbox WHERE topic='chat' AND kind!='local-note' ORDER BY id")], ['Sent with tool'])
+        self.assertIn('code=provider_error', self.store.db.execute(
+            "SELECT detail FROM problems WHERE code='parent-turn-failed'").fetchone()[0])
+
+    async def test_warning_written_by_the_agent_after_tools_reaches_telegram(self):
+        self.scenario(upstream_error='⚠ Tests failed on shard 2.', upstream_tool=True)
+        session = await self.start()
+        await self.send(session, self.row())
+        self.assertEqual(self.executor_replies(), ['⚠ Tests failed on shard 2.'])
 
     def executor_replies(self):
         return [row['text'] for row in self.store.db.execute("SELECT text FROM outbox WHERE topic='chat' "

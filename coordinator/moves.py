@@ -20,6 +20,9 @@ EQUIVALENT = {
               'gpt-6.1-terra': 'claude-sonnet-5-5', 'gpt-6-luna': 'claude-haiku-5-5'},
 }
 FRONTIER = {'claude': 'claude-opus-5-5', 'codex': 'gpt-6.2-sol'}
+_MODEL_PREFIX = {'claude': 'claude-'}
+_OFF_SWITCH = {'codex': ('codex_enabled', True, 'Codex delegation is disabled.')}
+_MOVES_OUT = {'codex': lambda pool: pool.codex_accounts.managed() and pool.codex_accounts.automatic()}
 STOP = 'stop'
 HANDOFF = ('This job moved to you from another agent that stopped at its usage limit. Its session is not '
            'available to you. Read the job handoff and the results folder. They can be older than its last '
@@ -42,18 +45,18 @@ def same(entry, other):
 
 def label(entry):
     model = entry['model'] or ''
-    if entry['provider'] == 'claude' and model.startswith('claude-'):
-        parts = model.split('-')[1:]
+    if (prefix := _MODEL_PREFIX.get(entry['provider'])) and model.startswith(prefix):
+        parts = model[len(prefix):].split('-')
         version = '.'.join(part for part in parts if part.isdigit())
-        return 'Claude ' + ' '.join(part.title() for part in parts if not part.isdigit()) + (' ' + version if version else '')
+        return LABELS[entry['provider']] + ' ' + ' '.join(part.title() for part in parts if not part.isdigit()) + (' ' + version if version else '')
     return LABELS[entry['provider']] + (' ' + model if model else '')
 
 
 def refusal(store, entry, task, goal=None):
     """Why this route cannot take the worker, or None. Usage limits are not checked here."""
     provider = entry['provider']
-    if provider == 'codex' and not store.get('codex_enabled', True):
-        return 'Codex delegation is disabled.'
+    if (switch := _OFF_SWITCH.get(provider)) and not store.get(switch[0], switch[1]):
+        return switch[2]
     from .claude_settings import plugin_switches
     from .workers import spawn_refusal
     if not CAPS[provider].plugins and any(plugin_switches(store, task['topic']).values()):
@@ -114,8 +117,8 @@ def next_route(pool, worker, task, failed=False):
     """
     if worker['provider'] not in CAPS:
         return None
-    if worker['provider'] == 'codex' and not (pool.codex_accounts.managed() and pool.codex_accounts.automatic()
-                                              and pool.store.get('codex_enabled', True)):
+    if not _MOVES_OUT.get(worker['provider'], lambda pool: True)(pool) or (
+            (switch := _OFF_SWITCH.get(worker['provider'])) and not pool.store.get(switch[0], switch[1])):
         return None
     if CAPS[worker['provider']].switched and pool.store.get(worker['provider'] + '_enabled', False) is not True:
         return None

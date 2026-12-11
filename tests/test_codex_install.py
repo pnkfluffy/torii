@@ -51,6 +51,16 @@ class CodexInstallTests(unittest.TestCase):
                 self.assertIn('Update or reinstall Codex 0.143.0 or newer the same way you installed it (for npm, without --omit=optional)', problem)
                 self.assertIn('restart Torii', problem)
 
+    def test_native_executable_must_be_named_codex(self):
+        for name, expected in (('codex', True), ('codex-other', False), ('agent', False)):
+            with self.subTest(name=name):
+                binary = self.root / ('named-' + name) / name
+                binary.parent.mkdir()
+                binary.write_bytes(b'\xcf\xfa\xed\xfefake')
+                binary.chmod(0o700)
+                problem = isolation.codex_install_problem(str(binary))
+                self.assertEqual(problem is not None, expected)
+
     def test_native_symlinks_and_package_resources_find_the_helper(self):
         launcher = self.root / 'codex'
         launcher.symlink_to(self.binary)

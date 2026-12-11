@@ -565,6 +565,98 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(setting.exists())
         self.assertEqual(next(self.trash.iterdir()).read_bytes(), b'fixture conversation')
 
+    async def test_claude_ignores_an_archived_copy_and_codex_treats_it_as_ambiguous(self):
+        claude = self.file()
+        codex = self.file('codex', sid=OTHER)
+        for copy in (self.home / 'archived_sessions/-fixture' / claude.name, self.home / 'archived_sessions' / codex.name):
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(b'archived copy')
+        self.remember(self.worker())
+        self.remember(self.worker('codex', sid=OTHER), 'codex', sid=OTHER)
+        self.close_round()
+        await self.sweep()
+        self.assertFalse(claude.exists())
+        self.assertTrue(codex.exists())
+
+    async def test_unknown_provider_record_is_skipped_and_the_pass_continues(self):
+        path = self.file()
+        self.remember(self.worker())
+        unknown = self.worker('retired', sid=OTHER)
+        self.store.db.execute('''INSERT INTO native_sessions(provider,session,home,root,cwd,worker)
+            VALUES ('retired',?,?,?,?,?)''', (OTHER, str(self.home), str(self.home), str(self.root), unknown))
+        self.close_round()
+        await self.sweep()
+        self.assertFalse(path.exists())
+        self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT provider,state FROM session_deletions')],
+                         [('claude', 'trashed')])
+
+    async def test_live_parent_launch_on_the_home_does_not_keep_a_conversation_file(self):
+        root = self.home / 'provider-data'
+        path = root / 'conversations' / (SID + '.db')
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'fixture conversation')
+        old = time.time() - 15 * 86400
+        os.utime(path, (old, old))
+        self.remember(self.worker('antigravity'), 'antigravity', home=root)
+        self.store.put('coordinator_native_launch', {'provider': 'antigravity', 'home': str(root), 'host': 'live'})
+        self.store.put('coordinator_host', {'id': 'live'})
+        self.close_round()
+        await self.sweep()
+        self.assertFalse(path.exists())
+
+    def test_backfill_finds_each_provider_worker_home(self):
+        from coordinator.antigravity_runtime import account_sessions
+        first, second, third, fourth = (self.root / name for name in ('first', 'second', 'third', 'fourth'))
+        (self.root / 'linked').mkdir()
+        third.mkdir()
+        (third / 'sessions').symlink_to(self.root / 'linked', target_is_directory=True)
+        self.store.put('accounts', {'a': {'config_dir': str(first), 'previous_config_dirs': [str(second), 'relative']}})
+        self.store.put('codex_accounts', {'a': {'config_dir': str(third), 'previous_config_dirs': [str(fourth)]}})
+        workers = {}
+        for provider, sid, transcript in (('claude', SID, None), ('claude', OTHER, second / 'projects/-x' / (OTHER + '.jsonl')),
+                                          ('codex', THIRD, fourth / 'projects/-x' / (THIRD + '.jsonl')),
+                                          ('antigravity', SID, None), ('opencode', OPENCODE, None), ('retired', SID, None)):
+            worker = self.worker(provider, sid=sid)
+            result = {'success': True, 'session_id': sid, 'transcript_path': transcript and str(transcript)}
+            self.store.db.execute("UPDATE workers SET account_alias='a',result=? WHERE id=?", (json.dumps(result), worker))
+            workers[provider, sid] = worker
+        agy = self.root / 'user' / '.local/share/agy'
+        folder = agy / 'jobs/a' / ('worker-%d.1' % workers['antigravity', SID])
+        folder.mkdir(parents=True)
+        (agy / 'jobs/a' / ('worker-%d9' % workers['antigravity', SID])).mkdir()
+        opencode = self.store.directory / 'opencode/workers' / str(workers['opencode', OPENCODE])
+        self.close_round()
+        with patch('pathlib.Path.home', return_value=self.root / 'user'):
+            found = [(row['provider'], row['session'], row['home'], row['root'])
+                     for row in session_storage.backfill_records(self.store)]
+        sessions = account_sessions(agy / 'accounts/a')
+        self.assertEqual(found, [
+            ('claude', SID, str(first), str(first / 'projects')),
+            ('claude', SID, str(second), str(second / 'projects')),
+            ('claude', OTHER, str(second), str(second / 'projects')),
+            ('codex', THIRD, str(third), str(self.root / 'linked')),
+            ('codex', THIRD, str(fourth), str(fourth / 'sessions')),
+            ('antigravity', SID, str(sessions), str(sessions)),
+            ('antigravity', SID, str(folder), str(folder)),
+            ('opencode', OPENCODE, str(opencode), str(opencode / 'data/opencode'))])
+
+    async def test_conversation_write_after_the_scan_keeps_the_conversation(self):
+        path = self.home / 'conversations' / (SID + '.db')
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'fixture conversation')
+        old = time.time() - 15 * 86400
+        os.utime(path, (old, old))
+        self.remember(self.worker('antigravity'), 'antigravity')
+        self.close_round()
+        real_settled = session_storage.SessionStorage.settled
+
+        async def settled(storage, record):
+            path.with_name(path.name + '-wal').write_bytes(b'pending write')
+            return await real_settled(storage, record)
+        with patch.object(session_storage.SessionStorage, 'settled', settled):
+            await self.sweep()
+        self.assertTrue(path.exists())
+
     async def test_daily_loop_saves_clock_and_sleeps_until_due(self):
         from coordinator import session_storage
         storage = session_storage.storage_for(self.store)
@@ -626,3 +718,65 @@ class SessionLaunchTests(StorageSupport, unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(row)
         self.assertEqual(row['home'], str(self.root / 'profile'))
         self.assertEqual(row['session'], done['session'])
+
+
+class SessionLayoutTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def test_home_for_reads_each_provider_launch_env(self):
+        from coordinator.antigravity_runtime import account_sessions
+        env = {'CLAUDE_CONFIG_DIR': '/c', 'CODEX_HOME': '/x', 'HOME': '/h', 'XDG_DATA_HOME': '/o/data'}
+        expected = {'claude': '/c', 'codex': '/x', 'antigravity': str(account_sessions('/h')), 'opencode': '/o',
+                    'retired': None, None: None}
+        for provider, home in expected.items():
+            with self.subTest(provider=provider):
+                self.assertEqual(session_storage.home_for(provider, env), home)
+                given = '/given' if provider == 'antigravity' else home
+                self.assertEqual(session_storage.home_for(provider, env, '/given'), given)
+        self.assertIsNone(session_storage.home_for('antigravity', {}))
+        self.assertIsNone(session_storage.home_for('opencode', {'XDG_DATA_HOME': '/o/share'}))
+        self.assertIsNone(session_storage.home_for('opencode', {}))
+
+    def test_session_root_suffix_and_resolution(self):
+        real, home = self.root / 'real', self.root / 'linked'
+        real.mkdir()
+        home.symlink_to(real, target_is_directory=True)
+        expected = {'claude': home / 'projects', 'codex': real / 'sessions', 'antigravity': home,
+                    'opencode': home / 'data/opencode'}
+        for provider, root in expected.items():
+            with self.subTest(provider=provider):
+                self.assertEqual(session_storage.session_root(provider, str(home)), root)
+        with self.assertRaises(KeyError):
+            session_storage.session_root('retired', str(home))
+
+    def test_file_catalog_layout_per_provider(self):
+        ids = ['00000000-0000-4000-8000-0000000000%02d' % number for number in range(11)]
+        first, second = ('ses_' + key * 26 for key in 'ab')
+        files = ['%s.jsonl' % ids[1], 'rollout-2026-%s.jsonl' % ids[2], '%s.jsonl' % second,
+                 'proj/%s.jsonl' % ids[3], 'proj/rollout-x-%s.jsonl' % ids[4],
+                 '2026/01/02/rollout-x-%s.jsonl' % ids[5], '2026/01/02/%s.jsonl' % ids[6], '2026/01/02/notes.txt',
+                 'year/01/02/rollout-x-%s.jsonl' % ids[7], '2026/1/02/rollout-x-%s.jsonl' % ids[8],
+                 '2026/01/2/rollout-x-%s.jsonl' % ids[9], 'a/b/c/%s.jsonl' % ids[10], 'a/b/c/%s.jsonl' % first]
+        for name in files:
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text('fixture')
+
+        def catalog(provider, archived):
+            return {sid: sorted(paths) for sid, paths in session_storage.file_catalog(provider, str(self.root), archived).items()}
+        expected = {
+            ('claude', False): {ids[3]: ['proj/%s.jsonl' % ids[3]]},
+            ('claude', True): {ids[3]: ['proj/%s.jsonl' % ids[3]]},
+            ('codex', False): {ids[5]: ['2026/01/02/rollout-x-%s.jsonl' % ids[5]]},
+            ('codex', True): {ids[2]: ['rollout-2026-%s.jsonl' % ids[2]]},
+            ('antigravity', False): {ids[6]: ['2026/01/02/%s.jsonl' % ids[6]], ids[10]: ['a/b/c/%s.jsonl' % ids[10]]},
+            ('antigravity', True): {ids[1]: ['%s.jsonl' % ids[1]]},
+            ('opencode', False): {first: ['a/b/c/%s.jsonl' % first]},
+            ('opencode', True): {second: ['%s.jsonl' % second]},
+        }
+        for (provider, archived), found in expected.items():
+            with self.subTest(provider=provider, archived=archived):
+                self.assertEqual(catalog(provider, archived), found)
+        self.assertEqual(session_storage.file_catalog('codex', str(self.root / 'missing')), {})

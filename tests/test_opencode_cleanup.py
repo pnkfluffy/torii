@@ -283,6 +283,20 @@ class OpenCodeSessionCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(path.exists())
         self.assertFalse(self.trash.exists())
 
+    async def test_subagent_that_turns_live_before_the_move_keeps_private_database(self):
+        child = 'ses_' + 'b' * 26
+        _, path = self.finished_worker(((OPENCODE, None), (child, OPENCODE)))
+        active = self.store.task_create('1:2', 'Resume a child')
+        real_eligible = session_fixtures.session_storage.SessionStorage.eligible
+
+        def resume_then_check(storage, record, cutoff):
+            self.store.db.execute('''INSERT INTO workers(task,topic,provider,prompt,session,cwd,status,created,updated,iteration)
+                VALUES (?,'1:2','opencode','test',?,'/project','running',1,1,?)''', (active['id'], child, active['iteration']))
+            return real_eligible(storage, record, cutoff)
+        with patch.object(session_fixtures.session_storage.SessionStorage, 'eligible', resume_then_check):
+            await self.sweep()
+        self.assertTrue(path.exists())
+
     async def test_live_subagent_keeps_private_database(self):
         child = 'ses_' + 'b' * 26
         _, path = self.finished_worker(((OPENCODE, None), (child, OPENCODE)))
@@ -329,6 +343,18 @@ class OpenCodeSessionCleanupTests(unittest.IsolatedAsyncioTestCase):
         await self.sweep()
         self.assertTrue(path.exists())
         self.assertFalse(self.trash.exists())
+
+    async def test_live_parent_launch_on_the_same_home_keeps_the_database(self):
+        for sid in (OPENCODE, 'ses_' + 'b' * 26, 'ses_' + 'c' * 26):
+            self.remember(provider='opencode', sid=sid, parent='coordinator')
+        path = self.database(self.home, ((OPENCODE, None),))
+        self.store.put('chat_native_launch', {'provider': 'opencode', 'home': str(self.home), 'host': 'live'})
+        self.store.put('chat_host', {'id': 'live'})
+        await self.sweep()
+        self.assertTrue(path.exists())
+        self.store.put('chat_host', {'id': 'replaced'})
+        await self.sweep()
+        self.assertFalse(path.exists())
 
     async def test_retired_single_session_chat_database_can_move(self):
         for sid in (OPENCODE, 'ses_' + 'b' * 26, 'ses_' + 'c' * 26):

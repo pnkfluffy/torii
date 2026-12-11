@@ -5,7 +5,7 @@ import re
 import time
 
 from . import host_os
-from .adapters import PSTACK_ACCOUNTS
+from .adapters import LABELS, PSTACK_ACCOUNTS
 from .controls import _mapping, _timestamp, _until, _window_left
 from . import extension
 
@@ -121,17 +121,12 @@ def claude_line(store, router, alias):
     for key in ('seven_day', 'seven_day_fable'):
         remaining, _ = _window_left(_mapping(usage.get(key)))
         windows.append(f'{remaining:g}%' if remaining is not None else '?')
-    parts = [words]
     shown = state.get('until') if mark == '🔴' and _future(state.get('until')) else None
     if mark != '🔴':
         weekly = _mapping(usage.get('seven_day')).get('resets_at')
         shown = weekly if _future(weekly) else None
         windows[0] += reset_note(weekly)
-        fable = router.account_state(alias, 'fable')
-        if fable['state'] == 'limited':
-            parts.append('Fable paused, ' + _back(fable.get('until')))
-    state_text = ', '.join(filter(None, parts))
-    return mark, shown, f'{mark} {label}: ' + ' · '.join(windows) + (', ' + state_text if state_text else '')
+    return mark, shown, f'{mark} {label}: ' + ' · '.join(windows) + (', ' + words if words else '')
 
 
 def codex_line(broker, alias, active, count):
@@ -261,16 +256,16 @@ def op_health_show(store, ctx):
     if home is None:
         home = next((topic['id'] for topic in topics if topic['enabled'] and store.get('coordinator_session')), None)
     from . import antigravity_accounts
+    model_labels = {'antigravity': antigravity_accounts.model_label}
     parents = {}
     for topic in topics:
         key = 'coordinator' if topic['id'] == home else 'coordinator:' + topic['id']
         host = store.get(key + '_host')
         if host and host_state(store.directory / 'hosts' / host['id']) == 'running':
             provider = host.get('provider', 'claude')
-            fallback = {'codex': 'ChatGPT', 'opencode': 'OpenCode', 'antigravity': 'Antigravity'}.get(provider, 'Claude')
             model = host.get('model')
-            label = antigravity_accounts.model_label(model) if provider == 'antigravity' else None
-            parents[topic['id']] = 'live (%s)' % (label or _parent_model_label(model, fallback))
+            label = model_labels.get(provider, lambda model: None)(model)
+            parents[topic['id']] = 'live (%s)' % (label or _parent_model_label(model, LABELS.get(provider, 'Claude')))
         elif store.get('coordinator_account_retry_at'):
             parents[topic['id']] = 'paused until ' + _timestamp(store.get('coordinator_account_retry_at'))
         else:

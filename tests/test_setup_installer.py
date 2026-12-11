@@ -292,6 +292,52 @@ class SetupInstallerTests(SetupInstallerTestsSupport, unittest.IsolatedAsyncioTe
             await INSTALLER['confirm_busy_bot'](self.store, self.api, self.bot)
         self.api.call.assert_awaited()
 
+    def profile_api(self, profile, failing=()):
+        from coordinator.telegram import TelegramError
+
+        async def call(method, **params):
+            if method in failing:
+                raise TelegramError('network-or-invalid-response')
+            if method == 'getMyCommands':
+                return []
+            field = 'short_description' if method.endswith('ShortDescription') else 'description'
+            if method.startswith('set'):
+                profile[field] = params[field]
+                return True
+            return {field: profile.get(field, '')}
+        return SimpleNamespace(call=AsyncMock(side_effect=call))
+
+    async def test_setup_fills_only_an_empty_bot_profile(self):
+        short, long = (text for _, _, text in INSTALLER['BOT_PROFILE'])
+        self.assertLessEqual(len(short), 120)
+        self.assertLessEqual(len(long), 512)
+        profile = {}
+        await INSTALLER['fill_bot_profile'](self.profile_api(profile))
+        self.assertEqual(profile, {'short_description': short, 'description': long})
+        profile = {'short_description': 'Mine', 'description': 'Owner text'}
+        api = self.profile_api(profile)
+        await INSTALLER['fill_bot_profile'](api)
+        self.assertEqual(profile, {'short_description': 'Mine', 'description': 'Owner text'})
+        self.assertFalse([call for call in api.call.await_args_list if call.args[0].startswith('setMy')])
+        self.assertNotIn('setMyName', [call.args[0] for call in api.call.await_args_list])
+
+    async def test_bot_profile_errors_do_not_stop_setup(self):
+        profile = {}
+        await INSTALLER['fill_bot_profile'](self.profile_api(profile, failing=('setMyDescription',)))
+        self.assertEqual(set(profile), {'short_description'})
+        profile = {}
+        await INSTALLER['fill_bot_profile'](self.profile_api(profile, failing=('getMyShortDescription',)))
+        self.assertEqual(set(profile), {'description'})
+
+    async def test_reinstall_with_torii_profile_is_not_busy(self):
+        profile = {}
+        api = self.profile_api(profile)
+        await INSTALLER['fill_bot_profile'](api)
+        with patch('builtins.input', side_effect=AssertionError('Torii profile needs no confirmation')), \
+                redirect_stdout(io.StringIO()) as out:
+            await INSTALLER['confirm_busy_bot'](self.store, api, self.bot)
+        self.assertNotIn('may already be in use', out.getvalue())
+
     async def test_setup_errors_name_token_network_and_service(self):
         from coordinator.telegram import TelegramError
         for error, expected in ((TelegramError(401), 'Telegram rejected this token'),
@@ -316,7 +362,7 @@ class SetupInstallerTests(SetupInstallerTestsSupport, unittest.IsolatedAsyncioTe
             with patch.object(host_os, 'SYSTEM', platform), patch.dict(os.environ, {'DISPLAY': display, 'WAYLAND_DISPLAY': ''}, clear=True), \
                     patch('subprocess.run', return_value=SimpleNamespace(returncode=0)) as run, patch('builtins.input', return_value=''), redirect_stdout(io.StringIO()) as out:
                 opener('test_bot', 'fake-link-code')
-            self.assertIn('https://t.me/test_bot?startgroup=fake-link-code&admin=manage_topics+delete_messages+pin_messages', out.getvalue())
+            self.assertIn('https://t.me/test_bot?startgroup=fake-link-code&admin=manage_topics+delete_messages', out.getvalue())
             if expected:
                 self.assertEqual(run.call_args.args[0][0], expected)
             else:
@@ -328,10 +374,10 @@ class SetupInstallerTests(SetupInstallerTestsSupport, unittest.IsolatedAsyncioTe
         with patch.object(host_os, 'SYSTEM', 'darwin'), patch.dict(os.environ, {'BROWSER': browser}, clear=True), \
                 patch('subprocess.run', return_value=SimpleNamespace(returncode=0)) as run, patch('builtins.input', return_value=''), redirect_stdout(io.StringIO()) as out:
             opener('test_bot', 'fake-link-code')
-        self.assertEqual(run.call_args.args[0], [browser, 'https://t.me/test_bot?startgroup=fake-link-code&admin=manage_topics+delete_messages+pin_messages'])
+        self.assertEqual(run.call_args.args[0], [browser, 'https://t.me/test_bot?startgroup=fake-link-code&admin=manage_topics+delete_messages'])
         self.assertFalse(run.call_args.kwargs['check'])
         self.assertEqual(run.call_args.kwargs['timeout'], 10)
-        self.assertIn('https://t.me/test_bot?startgroup=fake-link-code&admin=manage_topics+delete_messages+pin_messages', out.getvalue())
+        self.assertIn('https://t.me/test_bot?startgroup=fake-link-code&admin=manage_topics+delete_messages', out.getvalue())
 
     async def test_bot_token_cross_volume_replace_uses_private_destination_staging(self):
         import errno

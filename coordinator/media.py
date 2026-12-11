@@ -1,6 +1,7 @@
 """Bounded Telegram attachment intake and private, durable local artifacts."""
 
 import asyncio
+from collections import namedtuple
 from contextlib import asynccontextmanager, suppress
 import logging
 import math
@@ -445,15 +446,23 @@ def missing_image_instructions(rows):
             'resend them if the task needs them.')
 
 
+_Reading = namedtuple('_Reading', 'image_tool reads_by_shell opens_files')
+
+
+_ANY_READING = _Reading('Read', False, True)
+_READINGS = {'codex': _Reading('view_image', True, True), 'antigravity': _Reading('view_file', True, True),
+             'opencode': _ANY_READING._replace(opens_files=False)}
+
+
 def image_instructions(paths, coordinator=False, provider='claude', forwarded=False):
     if not paths:
         return ''
-    if coordinator and provider == 'opencode':
+    reading = _READINGS.get(provider, _ANY_READING)
+    if coordinator and not reading.opens_files:
         return ('\n\n' + ('Forwarded' if forwarded else 'Owner-provided') + ' images for this message:\n' +
                 '\n'.join(paths) + '\nYou cannot open files or images in this chat. '
                 'Give the file paths to a worker that can read them.')
-    inspection = ('Open each image with %s before answering. ' % (
-                      {'codex': 'view_image', 'antigravity': 'view_file'}.get(provider, 'Read')) +
+    inspection = ('Open each image with %s before answering. ' % reading.image_tool +
                   'Give the file paths to a worker when the worker needs the image.'
                   if coordinator else
                   'Open every image with your native image-reading tool before doing the work. ')
@@ -469,11 +478,12 @@ def file_instructions(rows, provider='claude', forwarded=False, coordinator=Fals
     saved = [row for row in rows if row['path']]
     missing = [row for row in rows if not row['path']]
     text = ''
+    capability = _READINGS.get(provider, _ANY_READING)
     if saved:
         reading = ('Use the transcript below for audio. ' if any(row.get('transcript') for row in saved)
                    else 'Read each file with your shell tools; for a PDF, extract its text with a local tool before answering. '
-                   if provider in ('codex', 'antigravity') else 'Read each file with the Read tool; for a PDF pass the pages parameter. ')
-        if coordinator and provider == 'opencode':
+                   if capability.reads_by_shell else 'Read each file with the Read tool; for a PDF pass the pages parameter. ')
+        if coordinator and not capability.opens_files:
             reading = ('You cannot open files or images in this chat. Give the file paths to a worker that can read them. ' +
                        ('Use the transcript below for audio. ' if any(row.get('transcript') for row in saved) else ''))
         text += ('\n\n' + ('Forwarded' if forwarded else 'Owner-provided') + ' files for this message:\n' +

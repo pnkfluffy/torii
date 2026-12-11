@@ -86,13 +86,13 @@ class CiTestsTests(unittest.TestCase):
         self.assertEqual(rows['test_broken.py']['result'], 'failed')
         self.assertEqual(record['infrastructure'], ['exact-ID coverage check failed'])
 
-    def check_import_rows(self, source, result, tests, infrastructure=()):
+    def check_import_rows(self, source, result, tests, infrastructure=(), exit_code=1):
         sources = {'sample/__init__.py': '', 'sample/test_import.py': source,
                    'sample/test_fine.py': case(PASS)}
         for options in ((), ('--shard', '1/1'), ('--files', 'sample/test_import.py', 'sample/test_fine.py')):
             with self.subTest(options=options):
                 completed, record, rows = self.run_tool(sources, *options)
-                self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+                self.assertEqual(completed.returncode, exit_code, completed.stdout + completed.stderr)
                 self.assertEqual(rows['sample/test_import.py'],
                                  {'spec': 'sample/test_import.py', 'result': result, 'tests': tests, 'seconds': ANY})
                 self.assertEqual(rows['sample/test_fine.py']['result'], 'passed')
@@ -111,7 +111,7 @@ class CiTestsTests(unittest.TestCase):
 
     def test_module_skip_is_infra_under_the_real_module_in_each_mode(self):
         self.check_import_rows('import unittest\nraise unittest.SkipTest("fixture")\n', 'infra', [],
-                               ['module skipped during import: sample/test_import.py'])
+                               ['module skipped during import: sample/test_import.py'], exit_code=75)
 
     def test_module_skip_only_fails_the_shard_that_selects_it(self):
         completed, record, rows = self.run_tool({'test_alpha.py': case(PASS),
@@ -133,12 +133,31 @@ class CiTestsTests(unittest.TestCase):
     def test_a_module_without_a_part_receipt_is_infra(self):
         completed, record, rows = self.run_tool({'test_gone.py': case('os._exit(0)'), 'test_fine.py': case(PASS)},
                                                 '--files', 'test_gone.py', 'test_fine.py')
-        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.returncode, 75)
         self.assertEqual(rows['test_gone.py'], {'spec': 'test_gone.py', 'result': 'infra', 'tests': [],
                                                 'seconds': 0})
         self.assertEqual(rows['test_fine.py']['result'], 'passed')
         self.assertIn('exact-ID coverage check failed', record['infrastructure'])
         self.assertTrue(any(reason.endswith('exited without a result') for reason in record['infrastructure']))
+
+    def test_a_killed_part_without_failing_tests_exits_as_infrastructure(self):
+        killed = case('import signal\n  os.kill(os.getpid(), signal.SIGKILL)')
+        for options in ((), ('--shard', '1/1')):
+            with self.subTest(options=options):
+                completed, record, rows = self.run_tool({'test_killed.py': killed, 'test_fine.py': case(PASS)},
+                                                        *options)
+                self.assertEqual(completed.returncode, 75, completed.stdout + completed.stderr)
+                self.assertNotIn(rows['test_killed.py']['result'], ('passed', 'failed', 'flaky'))
+                self.assertEqual(rows['test_fine.py']['result'], 'passed')
+                self.assertTrue(any('without a failing test' in reason for reason in record['infrastructure']),
+                                record['infrastructure'])
+
+    def test_a_failing_test_beside_an_infrastructure_failure_still_exits_one(self):
+        completed, record, rows = self.run_tool({'test_gone.py': case('os._exit(0)'),
+                                                'test_red.py': case('self.fail("red")')})
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        self.assertEqual(rows['test_red.py']['result'], 'failed')
+        self.assertEqual(rows['test_gone.py']['result'], 'infra')
 
     def test_a_selected_module_without_tests_is_missing(self):
         completed, record, rows = self.run_tool({'test_empty.py': ''}, '--files', 'test_empty.py')

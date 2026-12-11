@@ -52,6 +52,41 @@ class RoutingTests(unittest.TestCase):
         for entries in routing.DEFAULT_ROUTES.values():
             self.assertTrue(all(isinstance(routing.parse(entry), dict) for entry in entries))
 
+    def test_each_provider_route_names_only_models_its_plan_runs(self):
+        claude, chatgpt = 'A Claude route must name a Claude model.', 'A ChatGPT route must name a ChatGPT model.'
+        google = 'An Antigravity route must name a Gemini model: the Google plan runs Gemini work only.'
+        for entry, refused in (
+                ('claude', None), ('claude/opus', None), ('claude/claude-x', None), ('claude/gpt-6', claude),
+                ('claude/gemini-4', claude), ('codex', None), ('codex/gpt-6', None), ('codex/claude-x', chatgpt),
+                ('codex/fable', chatgpt), ('codex/gemini-4', chatgpt), ('antigravity', google),
+                ('antigravity/gemini-4', None), ('antigravity/claude-x', google), ('antigravity/opus', google),
+                ('antigravity/gpt-6', google)):
+            with self.subTest(entry=entry):
+                if refused is None:
+                    provider, _, model = entry.partition('/')
+                    self.assertEqual(routing.parse(entry + '@low'),
+                                     {'provider': provider, 'model': model or None, 'effort': 'low'})
+                    continue
+                with self.assertRaises(control_api.Refused) as caught:
+                    routing.parse(entry)
+                self.assertEqual(str(caught.exception), refused)
+        for entry in ('opencode', 'opencode/gemini-4', 'kimi/x'):
+            with self.subTest(entry=entry), self.assertRaises(control_api.Refused) as caught:
+                routing.parse(entry)
+            self.assertEqual(str(caught.exception), 'Route %r must be provider[/model][@effort] with provider '
+                                                    'claude, codex or antigravity.' % entry)
+
+    def test_only_claude_routes_need_saved_accounts_to_take_a_worker(self):
+        self.store.put('routes', {'general': ['claude/claude-opus-5-5', 'codex/gpt-6.2-sol',
+                                              'antigravity/gemini-4-argon-high']})
+
+        def providers():
+            return [entry['provider'] for entry in routing.candidates(self.store, 'general', self.task)]
+        with patch('coordinator.workers.spawn_refusal', return_value=None):
+            self.assertEqual(providers(), ['claude', 'codex', 'antigravity'])
+            self.store.put('accounts', {})
+            self.assertEqual(providers(), ['codex', 'antigravity'])
+
     def test_spawn_by_kind_uses_the_first_route_that_can_take_the_worker(self):
         self.assertEqual(self.spawn(kind='general'),
                          {'provider': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high', 'kind': 'general'})
@@ -376,6 +411,67 @@ class FallbackTests(unittest.TestCase):
         from coordinator import control_ui
         self.assertIn('\n'.join(lines), control_ui._settings_view(self.store)[0])
         self.assertIn('Route now: ', control_ui._accounts_view(self.store, 0)[0])
+
+    def test_only_chatgpt_routes_show_credits_in_the_route_now(self):
+        self.out.add('credits')
+        self.store.put('routes', {'general': ['antigravity/gemini-4-argon-high', 'claude/claude-opus-5-5', 'codex/gpt-6-luna']})
+        self.assertEqual(routing.order_line(self.pool), 'Route now: Antigravity gemini-4-argon-high → Claude Opus 5.5 → '
+                                                        'ChatGPT credits · owner routes: general')
+        self.pool.codex_accounts.automatic = lambda: False
+        self.assertEqual(routing.order_line(self.pool), 'Route now: Antigravity gemini-4-argon-high → Claude Opus 5.5 → '
+                                                        'ChatGPT gpt-6-luna · owner routes: general')
+
+    def test_each_provider_label_spells_only_its_own_model_names(self):
+        for provider, model, expected in (
+                ('claude', 'claude-opus-5-5', 'Claude Opus 5.5'), ('claude', 'claude-next', 'Claude Next'),
+                ('claude', 'opus', 'Claude opus'), ('claude', None, 'Claude'),
+                ('codex', 'claude-opus-5-5', 'ChatGPT claude-opus-5-5'), ('codex', None, 'ChatGPT'),
+                ('antigravity', 'claude-opus-5-5', 'Antigravity claude-opus-5-5'),
+                ('opencode', 'claude-opus-5-5', 'OpenCode claude-opus-5-5'), ('opencode', None, 'OpenCode')):
+            with self.subTest(provider=provider, model=model):
+                self.assertEqual(moves.label({'provider': provider, 'model': model}), expected)
+        with self.assertRaises(KeyError):
+            moves.label({'provider': 'kimi', 'model': 'claude-opus-5-5'})
+
+    def test_only_codex_routes_stop_when_codex_delegation_is_off(self):
+        task = self.store.task_get(self.task['id'])
+
+        def refusals():
+            return {provider: moves.refusal(self.store, {'provider': provider, 'model': None}, task)
+                    for provider in ('claude', 'codex', 'antigravity', 'opencode')}
+        none = {'claude': None, 'codex': None, 'antigravity': None, 'opencode': None}
+        with patch('coordinator.workers.spawn_refusal', return_value=None):
+            self.assertEqual(refusals(), none)
+            self.store.put('codex_enabled', True)
+            self.assertEqual(refusals(), none)
+            self.store.put('codex_enabled', False)
+            self.assertEqual(refusals(), dict(none, codex='Codex delegation is disabled.'))
+            with self.assertRaises(KeyError):
+                moves.refusal(self.store, {'provider': 'kimi', 'model': None}, task)
+
+    def test_only_codex_work_needs_automatic_signed_in_accounts_and_delegation_to_move(self):
+        self.store.put('antigravity_enabled', True)
+        self.store.put('opencode_enabled', True)
+        self.store.put('routes', {'general': ['claude/claude-opus-5-5', 'codex/gpt-6.2-sol',
+                                              'antigravity/gemini-4-argon-high']})
+
+        def routes():
+            found = {}
+            for provider in ('claude', 'codex', 'antigravity', 'opencode'):
+                self.out = {provider}
+                found[provider] = self.route(self.worker(provider=provider))
+            return found
+        claude, codex, google = 'claude/claude-opus-5-5', 'codex/gpt-6.2-sol', 'antigravity/gemini-4-argon-high'
+        with patch('coordinator.workers.spawn_refusal', return_value=None):
+            self.assertEqual(routes(), {'claude': codex, 'codex': claude, 'antigravity': claude, 'opencode': claude})
+            self.pool.codex_accounts.automatic = lambda: False
+            self.assertEqual(routes(), {'claude': codex, 'codex': None, 'antigravity': claude, 'opencode': claude})
+            self.pool.codex_accounts.automatic = lambda: True
+            self.pool.codex_accounts.managed = lambda: False
+            self.assertEqual(routes(), {'claude': google, 'codex': None, 'antigravity': claude, 'opencode': claude})
+            self.pool.codex_accounts.managed = lambda: True
+            self.store.put('codex_enabled', False)
+            self.assertEqual(routes(), {'claude': google, 'codex': None, 'antigravity': claude, 'opencode': claude})
 
 
 class OneMovePerLaunchTests(unittest.IsolatedAsyncioTestCase):

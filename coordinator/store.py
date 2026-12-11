@@ -1506,7 +1506,8 @@ class Store(WaitStore):
         return self.message_save(topic, kind, text, telegram_message=message, images=images, reacted_to=reacted_to)
 
 
-    def pending_delivery(self):
+    def pending_delivery(self, media=None, busy=()):
+        """Return the oldest ready row of a topic not in busy, text before images; media picks one lane."""
         if self.get('setup_problem') == 'removed':
             return None
         row = self.db.execute("""SELECT o.*,t.chat,t.thread,u.error AS upload_error
@@ -1516,7 +1517,9 @@ class Store(WaitStore):
                 (SELECT 1 FROM settings WHERE key='topic_lifecycle:'||o.topic AND json_extract(value,'$.state') IS NOT NULL))
             AND (? != 'topics_off' OR t.thread=0) AND NOT EXISTS
             (SELECT 1 FROM outbox p WHERE p.topic=o.topic AND p.delivered=0 AND p.retired=0 AND p.id<o.id)
-            ORDER BY o.id LIMIT 1""", (self.chat(), time.time(), self.get('setup_problem') or '')).fetchone()
+            AND (? IS NULL OR (o.image IS NOT NULL)=?) AND o.topic NOT IN (SELECT value FROM json_each(?))
+            ORDER BY o.image IS NOT NULL, o.id LIMIT 1""", (self.chat(), time.time(), self.get('setup_problem') or '',
+                                                          media, media, json.dumps(list(busy)))).fetchone()
         if row is None:
             return None
         result = dict(row)

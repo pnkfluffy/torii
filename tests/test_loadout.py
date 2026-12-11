@@ -52,6 +52,17 @@ class LoadoutTests(unittest.TestCase):
         self.store.put('coordinator_selection', {'provider': 'codex', 'effort': 'high', 'revision': 1})
         self.assertEqual(parent_state.effective_agent(self.store, 'coordinator', 'codex')['effort'], 'low')
 
+    def test_a_chat_selection_sets_coordinator_defaults_only_for_claude_and_codex(self):
+        template = loadout.effective(self.store)[0]['coordinators']
+        self.assertEqual(sorted(template), ['claude', 'codex'])
+        for provider in ('claude', 'codex', 'antigravity', 'opencode', 'kimi', None):
+            with self.subTest(provider=provider):
+                self.store.put('parent_selection', {'provider': provider, 'model': 'picked', 'effort': 'max'})
+                expected = dict(template)
+                if provider in ('claude', 'codex'):
+                    expected[provider] = {'model': 'picked', 'effort': 'max'}
+                self.assertEqual(loadout.effective(self.store)[0]['coordinators'], expected)
+
     def test_expiry_pruning_and_unswap(self):
         with patch('coordinator.loadout.time.time', return_value=1000000):
             result = self.swap(until='1d')

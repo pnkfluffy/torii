@@ -8,9 +8,14 @@ import sqlite3
 import subprocess
 import time
 
-from . import host_os, onboarding
+from . import antigravity_parent, host_os, onboarding, parent_state
 from .control_api import Refused, Result
 from .telegram import TelegramError
+
+
+_PICK_PROBLEM = {'opencode': lambda store: parent_state.opencode_pick_problem(store),
+                 'antigravity': lambda store: antigravity_parent.pick_problem(store)}
+_SELECTS_MODEL = {'opencode': False}
 
 
 def lifecycle(store, topic):
@@ -53,16 +58,8 @@ def queue(store, ctx, op, params):
         raise Refused('Pass message=N for the owner message that confirms folder=trash or keep.')
     asking = _asking(store, ctx, params.get('message'))
     if op == 'topic.create':
-        if params.get('provider') == 'opencode':
-            from .parent_state import opencode_pick_problem
-            problem = opencode_pick_problem(store)
-            if problem:
-                raise Refused(problem)
-        if params.get('provider') == 'antigravity':
-            from .antigravity_parent import pick_problem
-            problem = pick_problem(store)
-            if problem:
-                raise Refused(problem)
+        if problem := _PICK_PROBLEM.get(params.get('provider'), lambda store: None)(store):
+            raise Refused(problem)
         name = params['name']
         if len(name) > 80 or any(c in name for c in '/\\\n\r\x00') or name in ('.', '..'):
             raise Refused('Send a project name of 1–80 characters, without slashes. Example: My Website.')
@@ -446,8 +443,8 @@ async def _create(service, request, params, progress):
             key = session_key(store, progress['cwd'], progress['topic'])
             if params.get('provider'):
                 settings[key + '_selection'] = {'provider': params['provider'],
-                                                'model': None if params['provider'] == 'opencode' else params.get('model'),
-                                                'effort': None if params['provider'] == 'opencode' else params.get('effort'), 'revision': 1}
+                                                'model': params.get('model') if _SELECTS_MODEL.get(params['provider'], True) else None,
+                                                'effort': params.get('effort') if _SELECTS_MODEL.get(params['provider'], True) else None, 'revision': 1}
             if params.get('rules'):
                 from .policy import chat_path, atomic_rule_write
                 path = chat_path(store, progress['topic'])
@@ -555,13 +552,13 @@ async def _close(service, request, params, progress):
                 store.host_logs_changed(task=job['id'])
             _save(store, request, dict(progress, phase='dropped', dropped_jobs=dropped_jobs))
     elif phase == 'dropped':
-        async with service.delivery_lock:
+        async with service.deliveries_paused():
             with store.db:
                 store.db.execute('UPDATE outbox SET retired=1,reaction_state=? WHERE topic=?', ('sent', topic))
                 store.db.execute("UPDATE messages SET reaction_state='sent',reaction_desired=NULL WHERE topic=?", (topic,))
                 _save(store, request, dict(progress, phase='retired'))
     elif phase == 'retired':
-        async with service.delivery_lock:
+        async with service.deliveries_paused():
             try:
                 await service.telegram.call('deleteForumTopic', chat_id=params['_chat'],
                                             message_thread_id=store.topic(topic)['thread'])

@@ -919,6 +919,27 @@ if '--append-system-prompt' in sys.argv:""")
         self.assertFalse(directory.exists())
         self.assertIsNone(self.store.get('host_log_secret_names:' + str(worker)))
 
+    async def test_only_codex_keeps_secret_names_when_a_closed_host_is_cleaned(self):
+        for provider in ('claude', 'codex', 'antigravity', 'opencode', 'other'):
+            with self.subTest(provider=provider):
+                job = self.job()
+                worker = self.worker(job)
+                with self.store.db:
+                    self.store.db.execute("UPDATE workers SET provider=?,status='done',result=? WHERE id=?",
+                                          (provider, json.dumps({'success': True}), worker))
+                directory = self.directory(worker)
+                directory.mkdir(parents=True)
+                (directory / 'launch-failed.json').write_text('true')
+                (directory / 'spec.json').write_text('{"secret_names":["KEPT_NAME"]}')
+                self.store.task_update(job['id'], status='done')
+                service = self._host_log_service()
+
+                await service.host_logs.clean({'worker': worker})
+
+                self.assertFalse(directory.exists())
+                self.assertEqual(self.store.get('host_log_secret_names:' + str(worker)),
+                                 ['KEPT_NAME'] if provider == 'codex' else None)
+
     async def test_codex_reopened_job_keeps_historical_secret_names(self):
         job = self.job()
         worker = self.worker(job)

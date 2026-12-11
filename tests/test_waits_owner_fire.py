@@ -90,6 +90,20 @@ class OwnerWaitFireTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.accept(owner_update(950, 'Use A', reply=ask['telegram_message'])), 'queued')
         self.assertEqual(self.store.wait_get(replied['id'])['outcome'], 'answered')
 
+    async def test_owner_header_names_the_three_newest_waits_and_counts_the_rest(self):
+        for number in range(3):
+            self.wait(self.job('Job %d' % number), ask='Question %d' % number)
+        self.assertEqual(owner_header(self.store, TOPIC), 'Job 0: Question 0; Job 1: Question 1; Job 2: Question 2')
+        self.wait(self.job('Job 3'), ask='Question 3')
+        self.assertEqual(owner_header(self.store, TOPIC),
+                         'Job 1: Question 1; Job 2: Question 2; Job 3: Question 3 (+1 more; call pending.list)')
+        for number in range(4, 53):
+            self.wait(self.job('Job %d ' % number + 't' * 300), ask='Question %d ' % number + 'a' * 3900)
+        header = owner_header(self.store, TOPIC)
+        self.assertIn('Job 52 ', header)
+        self.assertTrue(header.endswith(' (+50 more; call pending.list)'), header[-60:])
+        self.assertLessEqual(len(header), 800)
+
     async def test_buttonless_owner_wait_posts_nothing_and_fires_on_a_later_owner_message(self):
         task = self.job()
         early = self.store.message_save(TOPIC, 'owner', 'Sent before the wait', telegram_message=600)

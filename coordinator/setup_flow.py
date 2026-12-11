@@ -64,14 +64,16 @@ def setup_state(store):
             'forced': store.get('forced_pair_only', False)}
 
 
+_MAIN_CHAT_LINE = {
+    'chatgpt': "\nMain chat: ChatGPT. When its account runs out, I'll tell you and wait for you to pick another.",
+    'claude': '\nMain chat: Claude'}
+
+
 def setup_text(state):
     text = 'Torii is ready. Send me what you want done.' if state['agents'] else 'Torii is paired. Connect Claude or ChatGPT to start working.'
     text += '\nClaude: ' + ('connected' if state['claude'] else 'not connected')
     text += '\nChatGPT: ' + ('connected' if state['codex'] else 'not connected')
-    if state.get('main') == 'chatgpt':
-        text += "\nMain chat: ChatGPT. When its account runs out, I'll tell you and wait for you to pick another."
-    elif state.get('main') == 'claude':
-        text += '\nMain chat: Claude'
+    text += _MAIN_CHAT_LINE.get(state.get('main'), '')
     if state['forced']:
         text += '\nThis service was started with --pair-only. On the computer run ./scripts/install-service.py.'
     return text

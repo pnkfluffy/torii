@@ -81,6 +81,20 @@ class SetupFlowTests(unittest.IsolatedAsyncioTestCase):
         state.update(agents=False, claude=False, codex=False, main=None)
         self.assertIn('Connect Claude or ChatGPT', setup_text(state))
 
+    def test_setup_text_main_chat_line_for_each_main_value(self):
+        from coordinator.setup_flow import setup_text
+        state = {'agents': True, 'claude': True, 'codex': True, 'codex_installed': True, 'forced': False}
+        base = setup_text(dict(state, main=None))
+        self.assertNotIn('Main chat', base)
+        lines = {
+            'claude': '\nMain chat: Claude',
+            'chatgpt': "\nMain chat: ChatGPT. When its account runs out, I'll tell you and wait for you to pick another.",
+            'codex': '', 'antigravity': '', 'opencode': '', 'other': ''}
+        for main, line in lines.items():
+            with self.subTest(main=main):
+                self.assertEqual(setup_text(dict(state, main=main)), base + line)
+        self.assertEqual(setup_text(state), base)
+
     async def test_live_group_with_no_execution_key_still_runs_agents(self):
         self.store.db.execute("DELETE FROM settings WHERE key='execution'")
         with self.store.db:

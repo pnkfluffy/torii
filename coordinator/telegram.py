@@ -1,6 +1,7 @@
 """Telegram transport. Errors never include credential-bearing URLs."""
 
 import asyncio
+import base64
 from contextlib import contextmanager
 import http.client
 import json
@@ -9,8 +10,11 @@ import mimetypes
 import os
 import re
 from pathlib import Path
+import selectors
 import socket
+import ssl
 import stat
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -40,6 +44,10 @@ TOPIC_ERRORS = {'thread_not_found': ('message thread not found', 'thread_not_fou
                 'topic_name_invalid': ('topic_name_invalid',),
                 'topic_not_modified': ('topic_not_modified', 'topic is not modified')}
 CALL_SECONDS = {'setMessageReaction': 5, 'deleteMessage': 10}
+IDLE_SECONDS = 45
+IDLE_PER_LANE = 4
+RETRY_METHODS = frozenset({'getUpdates', 'getMe', 'getFile', 'editMessageText', 'answerCallbackQuery',
+                           'setMessageReaction'})
 
 
 def _plain_parameters(rendered, caption=False):
@@ -98,11 +106,6 @@ class TelegramHTTPSConnection(TelegramConnection, http.client.HTTPSConnection):
     pass
 
 
-class TelegramHTTPHandler(urllib.request.HTTPHandler):
-    def http_open(self, request):
-        return self.do_open(TelegramHTTPConnection, request)
-
-
 class TelegramHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self):
         super().__init__(context=tls.client_context())
@@ -111,7 +114,124 @@ class TelegramHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(TelegramHTTPSConnection, request, context=self._context)
 
 
-opener = urllib.request.build_opener(TelegramHTTPHandler(), TelegramHTTPSHandler())
+def _quiet(sock):
+    """Whether an idle socket has no buffered bytes and no FIN, so a request on it cannot meet a closed peer."""
+    if sock is None or isinstance(sock, ssl.SSLSocket) and sock.pending():
+        return False
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(sock, selectors.EVENT_READ)
+            return not selector.select(0)
+    except (OSError, ValueError):
+        return False
+
+
+def _proxy(scheme, host):
+    """The proxy urllib would use for this server, as (host, port, CONNECT headers), or None."""
+    proxy = urllib.request.getproxies().get(scheme)
+    if not proxy or urllib.request.proxy_bypass(host):
+        return None
+    parts = urllib.parse.urlsplit(proxy if '://' in proxy else 'http://' + proxy)
+    headers = {}
+    if parts.username is not None:
+        credentials = urllib.parse.unquote(parts.username) + ':' + urllib.parse.unquote(parts.password or '')
+        headers['Proxy-Authorization'] = 'Basic ' + base64.b64encode(credentials.encode()).decode()
+    return parts.hostname, parts.port or 80, headers
+
+
+class Pool:
+    """Keep-alive connections to one Telegram server.
+
+    getUpdates has its own lane, so a long poll never holds a connection a send needs.
+    Each connection in use belongs to one thread; only the idle stacks are shared.
+    """
+
+    def __init__(self, base):
+        parts = urllib.parse.urlsplit(base)
+        self.prefix = parts.path.rstrip('/')
+        self.https = parts.scheme == 'https'
+        self.host = parts.hostname
+        self.port = parts.port or (443 if self.https else 80)
+        self.context = tls.client_context() if self.https else None
+        self.proxy = _proxy(parts.scheme, self.host)
+        self.lock = threading.Lock()
+        self.idle = {True: [], False: []}
+
+    def connect(self, timeout):
+        host, port, headers = self.proxy or (self.host, self.port, None)
+        if self.https:
+            connection = TelegramHTTPSConnection(host, port, timeout=timeout, context=self.context)
+        else:
+            connection = TelegramHTTPConnection(host, port, timeout=timeout)
+        if self.proxy:
+            connection.set_tunnel(self.host, self.port, headers)
+        return connection
+
+    def take(self, lane):
+        stale = []
+        connection = None
+        with self.lock:
+            idle = self.idle[lane]
+            while idle and connection is None:
+                candidate, used = idle.pop()
+                if time.monotonic() - used < IDLE_SECONDS and _quiet(candidate.sock):
+                    connection = candidate
+                else:
+                    stale.append(candidate)
+        for candidate in stale:
+            candidate.close()
+        return connection
+
+    def give(self, lane, connection):
+        with self.lock:
+            if len(self.idle[lane]) < IDLE_PER_LANE:
+                self.idle[lane].append((connection, time.monotonic()))
+                return
+        connection.close()
+
+    def post(self, lane, path, body, headers, timeout, retry):
+        """Return (status, reason, body).
+
+        A reused socket the peer dropped is replaced and the request sent again only when retry is set,
+        because bytes of a send may already have reached Telegram.
+        """
+        connection = self.take(lane)
+        while True:
+            reused = connection is not None
+            if reused:
+                connection.timeout = timeout
+                connection.sock.settimeout(timeout)
+            else:
+                connection = self.connect(timeout)
+            try:
+                connection.request('POST', path, body, headers)
+                response = connection.getresponse()
+                data = response.read()
+            except (http.client.BadStatusLine, ConnectionError):
+                connection.close()
+                if not (reused and retry):
+                    raise
+                connection = None
+                continue
+            except BaseException:
+                connection.close()
+                raise
+            if response.will_close:
+                connection.close()
+            else:
+                self.give(lane, connection)
+            return response.status, response.reason, data
+
+
+_pools = {}
+_pools_lock = threading.Lock()
+
+
+def pool(base):
+    with _pools_lock:
+        if base not in _pools:
+            _pools[base] = Pool(base)
+        return _pools[base]
 
 
 def local_server(store):
@@ -250,20 +370,24 @@ class Telegram:
         headers = {'Content-Type': content_type}
         if content_length is not None:
             headers['Content-Length'] = str(content_length)
-        request = urllib.request.Request(
-            self._api + "/bot" + self._token + "/" + method,
-            data=data, headers=headers)
+        connections = pool(self._api)
         try:
-            with opener.open(request, timeout=timeout) as response:
-                result = json.load(response)
-        except urllib.error.HTTPError as error:
-            with error:
-                try:
-                    body = error.read(8192).decode('utf-8', errors='replace')
-                except (OSError, http.client.HTTPException):
-                    body = ''
+            status, status_reason, body = connections.post(
+                method == 'getUpdates', connections.prefix + '/bot' + self._token + '/' + method,
+                data, headers, timeout, method in RETRY_METHODS)
+            if 200 <= status < 300:
+                result = json.loads(body)
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            raise TelegramError("network-or-invalid-response",
+                                reason='timeout' if isinstance(error, socket.timeout) else None) from None
+        finally:
+            seconds = time.monotonic() - started
+            if method != 'getUpdates' and seconds > 5:
+                logger.info('telegram call slow method=%s seconds=%.1f', method, seconds)
+        if not 200 <= status < 300:
+            text = body[:8192].decode('utf-8', errors='replace')
             try:
-                detail = json.loads(body)
+                detail = json.loads(text)
             except ValueError:
                 detail = None
             parsed = detail if isinstance(detail, dict) else {}
@@ -271,17 +395,9 @@ class Telegram:
             retry = parameters.get('retry_after') if isinstance(parameters, dict) else None
             description = None
             if content_length is not None:
-                fallback = html_to_text(body, link_urls=False).strip() if detail is None else ''
-                description = self._upload_description(
-                    parsed.get('description') or fallback or error.reason)
-            raise TelegramError(error.code, retry, _reason(parsed, method), description) from None
-        except (OSError, ValueError, http.client.HTTPException) as error:
-            timed_out = isinstance(error, socket.timeout) or isinstance(getattr(error, 'reason', None), socket.timeout)
-            raise TelegramError("network-or-invalid-response", reason='timeout' if timed_out else None) from None
-        finally:
-            seconds = time.monotonic() - started
-            if method != 'getUpdates' and seconds > 5:
-                logger.info('telegram call slow method=%s seconds=%.1f', method, seconds)
+                fallback = html_to_text(text, link_urls=False).strip() if detail is None else ''
+                description = self._upload_description(parsed.get('description') or fallback or status_reason)
+            raise TelegramError(status, retry, _reason(parsed, method), description)
         if not isinstance(result, dict):
             raise TelegramError('network-or-invalid-response')
         if not result.get("ok"):
@@ -331,7 +447,7 @@ class Telegram:
             'is_anonymous': False, 'can_manage_chat': True, 'can_delete_messages': True,
             'can_manage_video_chats': False, 'can_restrict_members': False,
             'can_promote_members': False, 'can_change_info': False, 'can_invite_users': False,
-            'can_pin_messages': True, 'can_manage_topics': True})
+            'can_pin_messages': False, 'can_manage_topics': True})
 
     async def send(self, row):
         if row.get('kind') == 'local-note':

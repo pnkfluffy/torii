@@ -1,6 +1,7 @@
 """Persistent coordinator input, background workers, and Telegram transport."""
 
 import asyncio
+import contextlib
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -10,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from . import intake, problems, parent, parent_state, sweeps
+from . import chat_action, intake, problems, parent, parent_state, sweeps
 from .accounts import AccountBroker, DEFAULT_ACCOUNTS
 from .adapters import CAPS
 from .codex_accounts import CodexBroker, limit_windows, monitor_codex_accounts
@@ -55,6 +56,7 @@ WORKER_REATTACH_RETRY = 5
 LOOP_ESSENTIAL = {
     'poll': True,
     'deliver': True,
+    'uploads': True,
     'updates': True,
     'accounts': True,
     'codex_accounts': True,
@@ -78,6 +80,7 @@ LOOP_ESSENTIAL = {
     'session_cleanup': False,
     'nightly_maintenance': False,
     'waits': False,
+    'typing': False,
 }
 LOOP_NAMES = {
     'command_menu': 'command menu',
@@ -92,6 +95,7 @@ LOOP_NAMES = {
     'session_cleanup': 'native session cleanup',
     'nightly_maintenance': 'nightly maintenance',
     'waits': 'wait triggers',
+    'typing': 'typing indicator',
 }
 
 if extension.available('update_freeze'):
@@ -107,10 +111,13 @@ def last_check(run):
 
 
 async def pause(wake, seconds):
+    """Wait for wake or seconds without Python 3.9 wait_for losing cancellation on the wake tick."""
+    waiter = asyncio.create_task(wake.wait())
     try:
-        await asyncio.wait_for(wake.wait(), seconds)
-    except asyncio.TimeoutError:
-        pass
+        await asyncio.wait({waiter}, timeout=seconds)
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
     wake.clear()
 
 
@@ -153,7 +160,9 @@ class Service:
         self.last_turn = {}
         self.restart_messages = {}
         self.restart_reason = None
-        self._delivery_lock = None
+        self._delivery_lanes = None
+        self.delivering = {}
+        self.callback_tasks = set()
         self.on_restart = None
         self.feed_tasks = {}
         self.feed_task_topics = {}
@@ -205,11 +214,16 @@ class Service:
         return not any(not task.done() for message_id, task in self.feed_tasks.items()
                        if self.store.db.execute('SELECT topic FROM messages WHERE id=?', (message_id,)).fetchone()[0] == topic)
 
-    @property
-    def delivery_lock(self):
-        if self._delivery_lock is None:
-            self._delivery_lock = asyncio.Lock()
-        return self._delivery_lock
+    def delivery_lane(self, media):
+        if self._delivery_lanes is None:
+            self._delivery_lanes = (asyncio.Lock(), asyncio.Lock())
+        return self._delivery_lanes[media]
+
+    @contextlib.asynccontextmanager
+    async def deliveries_paused(self):
+        """Wait for the text and upload lanes to finish their sends, and hold both."""
+        async with self.delivery_lane(False), self.delivery_lane(True):
+            yield
 
     def home_topic(self):
         return self.store.get('coordinator_home_topic')
@@ -1418,89 +1432,100 @@ class Service:
             if not await self.tldr_once():
                 await asyncio.sleep(0.5)
 
-    async def deliver_once(self):
-        async with self.delivery_lock:
+    async def deliver_once(self, media=None):
+        """Send one ready outbox row. The text lane and the upload lane never send for the same topic at once."""
+        if media is None:
+            return await self.deliver_once(False) or await self.deliver_once(True)
+        async with self.delivery_lane(media):
             if self.restart_reason is not None:
                 return False
-            row = self.store.pending_delivery()
+            row = self.store.pending_delivery(media, self.delivering.values())
             if not row:
                 return False
-            if (row.get('image') and row.get('image_source') and row.get('upload_error') is None
-                    and self.extension.telegram_upload_timeout() is not None):
-                row['upload_error'] = 'pending'
-            upload = row.get('upload_error') is not None
-            wait_card = row['kind'] in ('wait-ask', 'owner-waiting')
-            if wait_card:
-                with self.store.db:
-                    self.store.put('wait_sending:' + str(row['id']), True)
+            self.delivering[media] = row['topic']
             try:
-                if row.get('image'):
-                    from .control_api import Refused, resolve_image
-                    try:
-                        resolve_image(self.store, row['image'])
-                    except Refused as refusal:
-                        problems.record(self.store, 'outbox', 'image-unavailable', 'outbox=%s %s' % (row['id'], refusal),
-                                        topic=row['topic'])
-                        if upload:
-                            self.store.refuse_upload(row, str(refusal))
-                        else:
-                            self.store.image_unavailable(row['id'])
-                        return True
-                result = await self.telegram.send(row)
-                self.store.delivered(row['id'], result['message_id'])
-            except ImageUnavailable:
-                problems.record(self.store, 'outbox', 'image-unavailable', 'outbox=%s file missing' % row['id'],
-                                topic=row['topic'])
-                if upload:
-                    self.store.refuse_upload(row, 'Image file is unavailable.')
-                else:
-                    self.store.image_unavailable(row['id'])
-            except TelegramError as error:
-                if row.get('edit_message') and error.code == 400:
-                    problems.record(self.store, 'outbox', 'edit-failed', 'outbox=%s reason=%s' % (row['id'], error.reason),
-                                    topic=row['topic'])
-                    self.store.edit_failed(row['id'])
-                    return True
-                if error.reason in ('thread_not_found', 'topics_off'):
-                    from .setup_flow import topic_unreachable
-                    with self.store.db:
-                        redirected = topic_unreachable(self.store, row, error.reason)
-                        if redirected and upload:
-                            self.store.refuse_upload(row, error.description or str(error))
-                    self.wake('group_setup').set()
-                    if redirected:
-                        return True
-                if row.get('reply_markup') and error.code == 400 and (not upload or error.reason == 'reply_markup_invalid'):
-                    with self.store.db:
-                        self.store.db.execute('UPDATE outbox SET reply_markup=NULL WHERE id=?', (row['id'],))
-                    return True
-                attempt = row['attempts'] + 1
-                if upload:
-                    permanent = (isinstance(error.code, int) and 400 <= error.code < 500
-                                 and error.code not in (408, 425, 429))
-                    if permanent or str(error.code).startswith(('image-', 'protected-image-')) or attempt >= 3:
-                        problems.record(self.store, 'outbox', 'upload-failed', 'outbox=%s telegram=%s' % (row['id'], error.code),
-                                        topic=row['topic'])
-                        self.store.refuse_upload(row, error.description or str(error))
-                        return True
-                logger.info('delivery failed outbox=%s topic=%s code=%s retry_after=%s',
-                            row['id'], row['topic'], error.code, error.retry_after)
-                if attempt >= 3:
-                    problems.record(self.store, 'outbox', 'send-failed', 'outbox=%s kind=%s telegram=%s reason=%s '
-                                    'retry_after=%s attempts=%s' % (row['id'], row['kind'], error.code, error.reason,
-                                                                    error.retry_after, attempt),
-                                    topic=row['topic'])
-                self.store.delivery_failed(row, error.retry_after)
+                await self.send_row(row)
             finally:
-                if wait_card:
-                    with self.store.db:
-                        self.store.db.execute('DELETE FROM settings WHERE key=?', ('wait_sending:' + str(row['id']),))
-                    self.store.wait_hook('card-refresh-failed', self.store.refresh_owner_waiting)
+                del self.delivering[media]
+                self.wake('deliver').set()
             return True
 
-    async def deliver(self):
+    async def send_row(self, row):
+        if (row.get('image') and row.get('image_source') and row.get('upload_error') is None
+                and self.extension.telegram_upload_timeout() is not None):
+            row['upload_error'] = 'pending'
+        upload = row.get('upload_error') is not None
+        wait_card = row['kind'] in ('wait-ask', 'owner-waiting')
+        if wait_card:
+            with self.store.db:
+                self.store.put('wait_sending:' + str(row['id']), True)
+        try:
+            if row.get('image'):
+                from .control_api import Refused, resolve_image
+                try:
+                    resolve_image(self.store, row['image'])
+                except Refused as refusal:
+                    problems.record(self.store, 'outbox', 'image-unavailable', 'outbox=%s %s' % (row['id'], refusal),
+                                    topic=row['topic'])
+                    if upload:
+                        self.store.refuse_upload(row, str(refusal))
+                    else:
+                        self.store.image_unavailable(row['id'])
+                    return
+            result = await self.telegram.send(row)
+            self.store.delivered(row['id'], result['message_id'])
+        except ImageUnavailable:
+            problems.record(self.store, 'outbox', 'image-unavailable', 'outbox=%s file missing' % row['id'],
+                            topic=row['topic'])
+            if upload:
+                self.store.refuse_upload(row, 'Image file is unavailable.')
+            else:
+                self.store.image_unavailable(row['id'])
+        except TelegramError as error:
+            if row.get('edit_message') and error.code == 400:
+                problems.record(self.store, 'outbox', 'edit-failed', 'outbox=%s reason=%s' % (row['id'], error.reason),
+                                topic=row['topic'])
+                self.store.edit_failed(row['id'])
+                return
+            if error.reason in ('thread_not_found', 'topics_off'):
+                from .setup_flow import topic_unreachable
+                with self.store.db:
+                    redirected = topic_unreachable(self.store, row, error.reason)
+                    if redirected and upload:
+                        self.store.refuse_upload(row, error.description or str(error))
+                self.wake('group_setup').set()
+                if redirected:
+                    return
+            if row.get('reply_markup') and error.code == 400 and (not upload or error.reason == 'reply_markup_invalid'):
+                with self.store.db:
+                    self.store.db.execute('UPDATE outbox SET reply_markup=NULL WHERE id=?', (row['id'],))
+                return
+            attempt = row['attempts'] + 1
+            if upload:
+                permanent = (isinstance(error.code, int) and 400 <= error.code < 500
+                             and error.code not in (408, 425, 429))
+                if permanent or str(error.code).startswith(('image-', 'protected-image-')) or attempt >= 3:
+                    problems.record(self.store, 'outbox', 'upload-failed', 'outbox=%s telegram=%s' % (row['id'], error.code),
+                                    topic=row['topic'])
+                    self.store.refuse_upload(row, error.description or str(error))
+                    return
+            logger.info('delivery failed outbox=%s topic=%s code=%s retry_after=%s',
+                        row['id'], row['topic'], error.code, error.retry_after)
+            if attempt >= 3:
+                problems.record(self.store, 'outbox', 'send-failed', 'outbox=%s kind=%s telegram=%s reason=%s '
+                                'retry_after=%s attempts=%s' % (row['id'], row['kind'], error.code, error.reason,
+                                                                error.retry_after, attempt),
+                                topic=row['topic'])
+            self.store.delivery_failed(row, error.retry_after)
+        finally:
+            if wait_card:
+                with self.store.db:
+                    self.store.db.execute('DELETE FROM settings WHERE key=?', ('wait_sending:' + str(row['id']),))
+                self.store.wait_hook('card-refresh-failed', self.store.refresh_owner_waiting)
+
+    async def deliver(self, media=False):
         while True:
-            if not await self.deliver_once():
+            if not await self.deliver_once(media):
                 await pause(self.wake('deliver'), DELIVERY_IDLE)
 
     async def answer_callback(self, query_id, outcome):
@@ -1527,6 +1552,11 @@ class Service:
             problems.record(self.store, 'telegram', 'callback-failed', 'telegram=%s' % error.code, every=60)
             if outcome == 'envelope_fill':
                 await self.answer_callback(query_id, Result(True, 'Send the value in your private chat with me.'))
+
+    def callback_answered(self, task):
+        self.callback_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            problems.record(self.store, 'telegram', 'callback-failed', internal_detail(task.exception()), every=60)
 
     async def accept_update(self, update):
         from .telegram_updates import update_problem
@@ -1627,7 +1657,9 @@ class Service:
                     for name in ('reactions', 'deliver', 'feed', 'group_setup', 'waits'):
                         self.wake(name).set()
                 for query_id, outcome in answers:
-                    await self.answer_callback(query_id, outcome)
+                    task = asyncio.create_task(self.answer_callback(query_id, outcome))
+                    self.callback_tasks.add(task)
+                    task.add_done_callback(self.callback_answered)
             except TelegramError as error:
                 if error.code == 409:
                     self.poll_succeeded = False
@@ -1735,7 +1767,7 @@ class Service:
         now = time.time()
         if self.store.outbox_has_pending() and (not owned_update or now - request.get('created', now) < 60):
             return False
-        async with self.delivery_lock:
+        async with self.deliveries_paused():
             if self.store.outbox_has_pending() and not owned_update:
                 return False
             last = self.store.get('last_restart_v2')
@@ -1940,11 +1972,12 @@ class Service:
 
     def supervised(self):
         from .account_status import monitor_accounts
+        from .control_ui import refresh_cards
         from .opencode_subscription import monitor_accounts as monitor_opencode_accounts
         codex = getattr(self.workers.runner, 'binaries', {}).get('codex', 'codex')
-        loops = [('poll', self.poll), ('deliver', self.deliver),
+        loops = [('poll', self.poll), ('deliver', self.deliver), ('uploads', lambda: self.deliver(True)),
                  ('updates', self.updater.run),
-                 ('accounts', lambda: monitor_accounts(self.store)),
+                 ('accounts', lambda: monitor_accounts(self.store, lambda: refresh_cards(self.store))),
                  ('codex_accounts', lambda: monitor_codex_accounts(self.store, codex)),
                  ('opencode_accounts', lambda: monitor_opencode_accounts(self.store)),
                  ('command_menu', self.command_menu),
@@ -1962,13 +1995,11 @@ class Service:
             loops += [('feed', self.feed), ('workers', self.workers_loop), ('controls', self.controls),
                       ('tldr', self.tldr)]
             loops += [('worktree_cleanup', self.worktree_cleanup_loop), ('host_logs', self.host_log_cleanup_loop)]
-            loops.append(('records_sync', self.records_sync_loop))
-            loops.append(('result_journal', self.result_journal_loop))
-            loops.append(('invariants', self.invariants_loop))
+            loops += [('records_sync', self.records_sync_loop), ('result_journal', self.result_journal_loop),
+                      ('invariants', self.invariants_loop), ('typing', lambda: chat_action.keep_typing(self.store, self.telegram))]
             from .session_storage import storage_for
             loops.append(('session_cleanup', lambda: storage_for(self.store).run()))
-            loops.append(('nightly_maintenance', self.nightly_maintenance_loop))
-            loops.append(('waits', self.waits_loop))
+            loops += [('nightly_maintenance', self.nightly_maintenance_loop), ('waits', self.waits_loop)]
         return loops
 
     def record_start(self):
@@ -2093,7 +2124,7 @@ class Service:
                     + list(self.control_tasks.values()) + list(self.stop_tasks.values())
                     + list(getattr(self, 'audio_tasks', {}).values())
                     + list(getattr(self, 'attachment_tasks', {}).values())
-                    + list(getattr(self, 'parent_rechecks', {}).values()))
+                    + list(getattr(self, 'parent_rechecks', {}).values()) + list(getattr(self, 'callback_tasks', ())))
         if self.setup_accounts_task is not None:
             children.append(self.setup_accounts_task)
         for task in children:

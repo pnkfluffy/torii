@@ -24,6 +24,7 @@ ACTIVE = ('queued', 'running', 'waiting_for_secret', 'waiting_for_quota')
 WORKER = re.compile(r'worker-([1-9][0-9]*)(?:\.[0-9]+)*(?:-resume-[0-9]+(?:\.[0-9]+)*)?\Z')
 MARKER_LINK_LIMIT = 4096
 SWEEP = 'log-delete'
+RESUME_SECRET_NAMES = {'codex': True}
 
 
 def _marker_record(path):
@@ -392,7 +393,7 @@ class HostLogs:
         return failed
 
     def _save_resume(self, directory, worker):
-        if worker is None or worker['provider'] != 'codex':
+        if worker is None or not RESUME_SECRET_NAMES.get(worker['provider'], False):
             return
         key = 'host_log_secret_names:' + str(worker['id'])
         names = set(self.store.get(key, []))

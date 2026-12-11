@@ -229,10 +229,10 @@ class HandshakeTests(unittest.TestCase):
 
 class CallerTests(unittest.IsolatedAsyncioTestCase):
     def test_telegram_api_and_downloads_use_the_hardened_context(self):
-        handlers = [h for h in telegram.opener.handlers if isinstance(h, telegram.TelegramHTTPSHandler)]
-        self.assertEqual(len(handlers), 1)
-        assert_hardened(self, handlers[0]._context)
-        self.assertTrue(any(isinstance(h, telegram.TelegramHTTPHandler) for h in telegram.opener.handlers))
+        pool = telegram.Pool(telegram.CLOUD_API)
+        assert_hardened(self, pool.context)
+        self.assertIs(pool.connect(5)._context, pool.context)
+        self.assertIsNone(telegram.Pool('http://127.0.0.1:8081').context)
         assert_hardened(self, telegram.TelegramHTTPSHandler()._context)
 
     def test_opencode_requests_use_the_hardened_context(self):
@@ -260,8 +260,10 @@ class CallerTests(unittest.IsolatedAsyncioTestCase):
             if module == 'tls.py':
                 continue
             source = path.read_text()
-            self.assertEqual(re.findall(r'^(?!class ).*?(create_default_context|_create_unverified_context|HTTPSConnection\(|wrap_socket\(|wrap_bio\()',
+            self.assertEqual(re.findall(r'^(?!class ).*?(create_default_context|_create_unverified_context|(?<!Telegram)HTTPSConnection\(|wrap_socket\(|wrap_bio\()',
                                         source, re.M), [], str(path))
+            for call in re.findall(r'^(?!class ).*TelegramHTTPSConnection\([^\n]*', source, re.M):
+                self.assertIn('context=self.context', call, str(path))
             for call in re.findall(r'urlopen\([^\n]*', source):
                 self.assertIn('context=tls.client_context()', call, str(path))
             for call in re.findall(r'build_opener\([^\n]*', source):

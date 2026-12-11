@@ -24,7 +24,7 @@ from coordinator.service import Service
 from coordinator.store import Store
 from coordinator.workers import WorkerPool
 from tests.fake_agy import USAGE, install_fake_agy, sign_in
-from tests.support import read_jsonl, stop_test_hosts, until
+from tests.support import read_jsonl, select_added_codex_account, stop_test_hosts, until
 
 
 usage_events = optional('usage_events')
@@ -224,7 +224,7 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
         for usage in ({'usage': {'totalTokens': 0}}, {'usage': {'totalTokens': 1, 'outputTokens': 7}}):
             for banner, code in cases:
                 with self.subTest(banner=banner, usage=usage):
-                    self.assertEqual(antigravity_runtime.classify_reply('\n' + banner + '\n', usage), code)
+                    self.assertEqual(antigravity_runtime.classify_reply('\n' + banner + '\n', usage, False), code)
 
     def test_classify_reply_leaves_prose_untouched(self):
         prose = ('I read "UNAVAILABLE (code 503): No capacity available".',
@@ -234,7 +234,20 @@ class AntigravityAdapterTests(unittest.IsolatedAsyncioTestCase):
                  CAPACITY_WARNING + ' More details.' * 30)
         for reply in prose:
             with self.subTest(reply=reply):
-                self.assertIsNone(antigravity_runtime.classify_reply(reply, {'usage': {'totalTokens': 0}}))
+                self.assertIsNone(antigravity_runtime.classify_reply(reply, {'usage': {'totalTokens': 0}}, False))
+
+    def test_classify_reply_after_work_maps_only_api_status_banners(self):
+        cases = (('⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.', 'provider_error'),
+                 ('⚠️ INVALID_ARGUMENT (code 400): The input token count exceeds the maximum.', 'context_overflow'),
+                 ('⚠ UNAVAILABLE (code 503): The service is currently unavailable.', 'overloaded'),
+                 ('⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.', 'quota_limited'),
+                 ('⚠ DEADLINE_EXCEEDED (code 504)', 'overloaded'),
+                 ('⚠ Tests failed on shard 2.', None), (CAPACITY_WARNING, None), ('⚠ ' + EXECUTOR_ERROR, None),
+                 ('⚠ Shard 2 logged INVALID_ARGUMENT (code 400): bad flag.', None),
+                 ('⚠ INVALID_ARGUMENT (code 400): bad flag.\nI fixed it.', None))
+        for reply, code in cases:
+            with self.subTest(reply=reply):
+                self.assertEqual(antigravity_runtime.classify_reply('\n' + reply + '\n', {}, True), code)
 
     def test_subagent_usage_reads_only_the_counters_of_each_subagent_conversation(self):
         def varint(value):
@@ -864,6 +877,17 @@ class AntigravityLaunchTests(AntigravityCase):
             self.assertEqual(spec['argv'], [str(self.binary), 'acp', '--dangerously-skip-permissions'])
             self.assertEqual(spec['env']['HOME'], str(self.account))
         self.assertEqual(captured.await_count, 1)
+
+    async def test_worker_gets_the_codex_account_of_the_next_codex_launch(self):
+        first, added = select_added_codex_account(self, self.runner, self.root)
+        envs = []
+        for accounts in (self.store.get('codex_accounts'), {}):
+            self.store.put('codex_accounts', accounts)
+            result = await self.run_worker()
+            self.assertTrue(result.success, result.error)
+            env = json.loads(Path(result.log_path).with_name('spec.json').read_text())['env']
+            envs.append((env['HOME'], env['CODEX_HOME'], env.get('CODEX_SQLITE_HOME')))
+        self.assertEqual(envs, [(str(self.account), str(added), str(first)), (str(self.account), str(first), None)])
 
     def test_spawn_takes_declared_vault_secrets(self):
         self.store.task_update(self.task['id'], secrets=['DUMMY_TOKEN=VAULT_DUMMY'])

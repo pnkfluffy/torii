@@ -360,18 +360,20 @@ class AntigravityParentSession(AcpParentSession):
             executor = failure == 'model_unavailable'
             capacity = failure == 'overloaded'
             active = not replay and not self._stopping
-            retry = executor and active and self._retry_executor(rows)
-            capacity_retry = capacity and active and bool(rows) and self._retry_capacity(turn, rows)
+            rerun = active and not event['used_tools']
+            retry = executor and rerun and self._retry_executor(rows)
+            capacity_retry = capacity and rerun and bool(rows) and self._retry_capacity(turn, rows)
             if capacity_retry:
                 for wire in wires:
                     self.control.forget_receipt(wire)
             limited = failure in QUOTA_FAILURES + SIGNED_OUT
+            requeue = limited and not event['used_tools']
             if capacity and active and rows and not capacity_retry:
                 self.store.messages_confirm(rows, 'received', settle_notices=False)
             with self.store.db:
                 if not (limited or executor or capacity):
                     self.store.settle_restart_notices(rows)
-                if not (replay or limited or retry or capacity_retry):
+                if not (replay or requeue or retry or capacity_retry):
                     if active and rows.intersection(saved.get('rows', ())):
                         self.store.put(self.key + '_antigravity_capacity_retry', None)
                     if active and failure:
@@ -398,7 +400,7 @@ class AntigravityParentSession(AcpParentSession):
                     antigravity_accounts.record_signed_out(self.store, self.account_alias)
                 else:
                     self._quota_hold = asyncio.create_task(self._hold())
-                self.relaunch(rows)
+                self.relaunch(rows if requeue else ())
 
     async def _hold(self):
         """Hold the account until its usage resets, as a refused worker run does."""

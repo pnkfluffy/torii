@@ -166,6 +166,61 @@ class StorageControlTests(StorageSupport, unittest.TestCase):
         self.assertEqual(before, mcp.tools_hash())
 
 
+class ScratchLayoutTests(unittest.TestCase):
+    WORKER_ID = 41
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name).resolve()
+        self.host = self.directory / 'hosts' / 'worker-41'
+        self.host.mkdir(parents=True)
+
+    def paths(self, provider, tmp, spec_provider=True):
+        spec = {'worker_temp': True, 'env': {'TMPDIR': str(tmp)}}
+        if spec_provider:
+            spec['provider'] = provider
+        (self.host / 'spec.json').write_text(json.dumps(spec))
+        worker = {'id': self.WORKER_ID, 'provider': provider}
+        return worker_storage._scratch_paths(self.directory, worker, {'path': None}, [self.host])
+
+    def worker_scratch(self):
+        return worker_storage.temp_directory(self.WORKER_ID)
+
+    def launch(self):
+        return (self.directory / 'opencode' / 'workers' / str(self.WORKER_ID) / 'launches' / ('b' * 32))
+
+    def test_each_provider_has_its_own_scratch_layout(self):
+        base = {worker_storage.temp_directory(self.WORKER_ID)}
+        for provider in ('claude', 'codex', 'antigravity', 'other'):
+            for spec_provider in (True, False):
+                with self.subTest(provider=provider, spec_provider=spec_provider):
+                    self.assertEqual(self.paths(provider, self.worker_scratch(), spec_provider),
+                                     base | {self.worker_scratch()})
+                    with self.assertRaises(OSError):
+                        self.paths(provider, self.launch() / 'tmp', spec_provider)
+        launch = self.launch()
+        for spec_provider in (True, False):
+            with self.subTest(provider='opencode', spec_provider=spec_provider):
+                self.assertEqual(self.paths('opencode', launch / 'tmp', spec_provider),
+                                 base | {launch / 'tmp', launch / 'cache', launch / 'home' / 'Library' / 'Caches'})
+                with self.assertRaises(OSError):
+                    self.paths('opencode', self.worker_scratch(), spec_provider)
+
+    def test_the_saved_launch_provider_wins_over_the_worker_row(self):
+        launch = self.launch()
+        (self.host / 'spec.json').write_text(json.dumps({
+            'worker_temp': True, 'provider': 'opencode', 'env': {'TMPDIR': str(launch / 'tmp')}}))
+        worker = {'id': self.WORKER_ID, 'provider': 'codex'}
+        found = worker_storage._scratch_paths(self.directory, worker, {'path': None}, [self.host])
+        self.assertIn(launch / 'cache', found)
+        (self.host / 'spec.json').write_text(json.dumps({
+            'worker_temp': True, 'provider': 'codex', 'env': {'TMPDIR': str(self.worker_scratch())}}))
+        worker = {'id': self.WORKER_ID, 'provider': 'opencode'}
+        found = worker_storage._scratch_paths(self.directory, worker, {'path': None}, [self.host])
+        self.assertNotIn(launch / 'cache', found)
+
+
 class WorkerStorageTests(StorageSupport, unittest.IsolatedAsyncioTestCase):
     async def test_cleanup_removes_latest_finished_worker_temp_in_open_job(self):
         worker, _ = self.spawn()

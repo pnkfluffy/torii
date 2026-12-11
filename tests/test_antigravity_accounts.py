@@ -60,6 +60,19 @@ class AntigravityUsageTests(AntigravityCase):
                 expected = 'Opus 5.5 low' if model.startswith('claude-') else model
                 self.assertIn('parent live (%s)' % expected, text)
 
+    def test_only_an_antigravity_parent_gets_antigravity_model_labels(self):
+        self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:2',1,2,'test','',1)")
+        self.store.put('coordinator_home_topic', '1:2')
+        for provider, expected in (('antigravity', 'Neon high'), ('claude', 'gemini-4-neon-high'),
+                                   ('codex', 'gemini-4-neon-high'), ('opencode', 'gemini-4-neon-high'),
+                                   ('other', 'gemini-4-neon-high')):
+            with self.subTest(provider=provider):
+                self.store.put('coordinator_host', {'id': 'host', 'provider': provider, 'model': 'gemini-4-neon-high'})
+                with patch('coordinator.host.host_state', return_value='running'), \
+                        patch('coordinator.health.system_pressure', return_value=[]):
+                    text = self.cli('health.show').text
+                self.assertIn('parent live (%s)' % expected, text)
+
     def test_parse_reads_the_live_usage_reply(self):
         document = capture('usage')[0]['msg']
         groups = antigravity_accounts.parse_usage(document)

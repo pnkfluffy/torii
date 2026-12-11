@@ -620,7 +620,7 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         self.scenario()
         session = await self.start()
         session.protocol.adapter = replace(session.protocol.adapter,
-                                           classify_reply=lambda text, result: 'context_overflow')
+                                           classify_reply=lambda text, result, worked: 'context_overflow')
         row = self.row()
         await self.send(session, row)
         await until(session.idle)

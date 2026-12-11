@@ -250,6 +250,57 @@ class ProjectGitTests(unittest.TestCase):
         self.assertEqual(request['state'], 'done')
         self.assert_ready()
 
+    def create_chat(self, provider, **extra):
+        from coordinator import topics
+        from tests.test_group_setup import HOME
+        self.store.put('coordinator_home_topic', HOME)
+        params = {'name': 'Pinned %s' % provider, 'provider': provider, **extra}
+        ctx = SimpleNamespace(source='cli', topic=None)
+        return topics.queue(self.store, ctx, 'topic.create', params)
+
+    def test_topic_create_pick_problem_refuses_only_its_own_provider(self):
+        from coordinator.control_api import Refused
+        with patch('coordinator.parent_state.opencode_pick_problem', return_value='opencode blocked') as opencode, \
+                patch('coordinator.antigravity_parent.pick_problem', return_value='antigravity blocked') as antigravity:
+            for provider, text in (('opencode', 'opencode blocked'), ('antigravity', 'antigravity blocked')):
+                with self.subTest(provider=provider):
+                    with self.assertRaises(Refused) as caught:
+                        self.create_chat(provider)
+                    self.assertEqual(str(caught.exception), text)
+            self.assertEqual((opencode.call_count, antigravity.call_count), (1, 1))
+            opencode.reset_mock()
+            antigravity.reset_mock()
+            for provider in ('claude', 'codex', 'other', None):
+                with self.subTest(provider=provider):
+                    self.assertTrue(self.create_chat(provider).ok)
+            self.assertEqual((opencode.call_count, antigravity.call_count), (0, 0))
+
+    def test_topic_create_selection_keeps_model_and_effort_except_opencode(self):
+        from coordinator import topics
+        service = SimpleNamespace(store=self.store, telegram=GroupTelegram())
+        expected = {'claude': ('m', 'high'), 'codex': ('m', 'high'), 'antigravity': ('m', 'high'),
+                    'opencode': (None, None), 'other': ('m', 'high')}
+        for provider, (model, effort) in expected.items():
+            with self.subTest(provider=provider), \
+                    patch('coordinator.parent_state.opencode_pick_problem', return_value=None), \
+                    patch('coordinator.antigravity_parent.pick_problem', return_value=None):
+                self.store.put('projects_root', str(self.root / 'projects'))
+                (self.root / 'projects').mkdir(exist_ok=True)
+                result = self.create_chat(provider, model='m', effort='high')
+
+                async def finish():
+                    for _ in range(6):
+                        request = self.store.db.execute('SELECT * FROM service_requests WHERE id=?',
+                                                        (result.data['request'],)).fetchone()
+                        if request['state'] == 'done':
+                            return
+                        await topics.advance(service, request)
+
+                asyncio.run(finish())
+                topic = str(self.store.chat()) + ':' + str(service.telegram.thread)
+                self.assertEqual(self.store.get('coordinator:' + topic + '_selection'),
+                                 {'provider': provider, 'model': model, 'effort': effort, 'revision': 1})
+
     def hook(self, directory, name, body):
         directory.mkdir(parents=True, exist_ok=True)
         hook = directory / name

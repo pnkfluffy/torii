@@ -250,6 +250,104 @@ class ControlTests(unittest.TestCase):
         self.assertNotIn('Parent selection:', picked)
         self.assertIn('Parent selection: codex gpt-6.1-sol after active work settles.', unpicked)
 
+    def test_status_card_chat_agent_and_model_lines_for_each_provider(self):
+        from coordinator.controls import _status_card
+        self.store.put('coordinator_home_topic', '1:2')
+        self.store.put('opencode_accounts', {'oc': {'model': 'host/m'}})
+        self.store.put('opencode_active_account', 'oc')
+        expected = {
+            'claude': ('Claude %s · max thinking · default', 'unknown'),
+            'codex': ('ChatGPT %s · xhigh thinking · default', 'unknown'),
+            'antigravity': ('Antigravity %s · max thinking · default', 'unknown'),
+            'opencode': ('OpenCode oc %s · picked for this chat', 'host/m'),
+            'kimi': ('Claude %s · max thinking · default', 'unknown'),
+        }
+        for provider, (agent, slashed) in expected.items():
+            for model, shown in (('m1', 'm1'), ('host/m', slashed)):
+                with self.subTest(provider=provider, model=model):
+                    self.store.put('coordinator:1:3_provider', provider)
+                    self.store.put('coordinator:1:3_host', {'provider': provider, 'model': model, 'effort': 'max', 'picked': False})
+                    lines = [line for line in _status_card(self.store, '1:3').splitlines()
+                             if line.startswith(('Chat agent:', 'Models:'))]
+                    self.assertEqual(lines, ['Chat agent: ' + agent % shown, 'Models: Claude workers opus · chat agent ' + shown])
+
+    def test_model_parent_global_and_chat_picks_for_each_provider(self):
+        from coordinator import control_api
+        from coordinator.antigravity_accounts import DEFAULT_MODEL
+        settle = ' Active turns and native background tasks settle before a change. Worker settings stay unchanged.'
+        self.store.db.execute('UPDATE topics SET cwd=?', (self.temp.name,))
+        self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd) VALUES ('1:5',1,5,'unbound','')")
+        self.store.put('coordinator_home_topic', '1:2')
+        self.store.put('opencode_accounts', {'oc': {'model': 'm-oc'}})
+        self.store.put('opencode_active_account', 'oc')
+        self.store.put('antigravity_accounts', {'ag': {}})
+        models = {'claude': 'claude-opus-5-5', 'codex': 'm1', 'antigravity': 'm-ag', 'opencode': 'm-oc'}
+
+        def pick(ready, **params):
+            self.store.put('opencode_enabled', ready)
+            self.store.put('antigravity_account_status', {'ag': {'logged_in': ready, 'models': [{'id': 'm-ag'}]}})
+            self.store.put('parent_selection', None)
+            self.store.put('coordinator:1:3_selection', None)
+            result = control_api.call(self.store, 'model.parent', params)
+            return (result.ok, result.text, self.store.get('parent_selection'), self.store.get('coordinator:1:3_selection'))
+
+        def chosen(provider, model, effort=None):
+            return {'provider': provider, 'model': model, 'effort': effort, 'revision': 1}
+
+        cases = {
+            'claude': (
+                (False, 'Supply both provider and model, or omit both for automatic parent selection.', None, None),
+                (True, 'Parent chats: claude claude-opus-5-5.' + settle, {'provider': 'claude', 'model': 'claude-opus-5-5'}, None),
+                (True, 'Chat 1:3 agent: claude claude-opus-5-5 · high thinking.' + settle, None,
+                 chosen('claude', 'claude-opus-5-5', 'high')),
+                (True, 'Chat 1:3 agent: claude provider default · default thinking.' + settle, None, chosen('claude', None)),
+                (False, 'Supply both provider and model, or omit both for automatic parent selection.', None, None),
+                (True, 'Chat 1:3 agent: claude provider default · default thinking.' + settle, None, chosen('claude', None))),
+            'codex': (
+                (False, 'Supply both provider and model, or omit both for automatic parent selection.', None, None),
+                (True, 'Parent chats: codex m1.' + settle, {'provider': 'codex', 'model': 'm1'}, None),
+                (True, 'Chat 1:3 agent: codex m1 · high thinking.' + settle, None, chosen('codex', 'm1', 'high')),
+                (True, 'Chat 1:3 agent: codex provider default · default thinking.' + settle, None, chosen('codex', None)),
+                (False, 'Supply both provider and model, or omit both for automatic parent selection.', None, None),
+                (True, 'Chat 1:3 agent: codex provider default · default thinking.' + settle, None, chosen('codex', None))),
+            'antigravity': (
+                (True, 'Parent chats: antigravity %s.' % DEFAULT_MODEL + settle,
+                 {'provider': 'antigravity', 'model': DEFAULT_MODEL}, None),
+                (True, 'Parent chats: antigravity m-ag.' + settle, {'provider': 'antigravity', 'model': 'm-ag'}, None),
+                (True, 'Chat 1:3 agent: antigravity m-ag · high thinking.' + settle, None, chosen('antigravity', 'm-ag', 'high')),
+                (True, 'Chat 1:3 agent: antigravity provider default · default thinking.' + settle, None,
+                 chosen('antigravity', None)),
+                (False, 'No Antigravity account is signed in. Add one with antigravity.account first.', None, None),
+                (False, 'No Antigravity account is signed in. Add one with antigravity.account first.', None, None)),
+            'opencode': (
+                (True, 'Parent chats: opencode account model.' + settle, {'provider': 'opencode', 'model': None}, None),
+                (True, 'Parent chats: opencode m-oc.' + settle, {'provider': 'opencode', 'model': 'm-oc'}, None),
+                (False, 'OpenCode chat agents have no thinking setting.', None, None),
+                (True, 'Chat 1:3 agent: OpenCode on account oc (m-oc).' + settle, None, chosen('opencode', None)),
+                (False, 'OpenCode is off. Turn on delegation.opencode first.', None, None),
+                (False, 'OpenCode is off. Turn on delegation.opencode first.', None, None)),
+        }
+        for provider, expected in cases.items():
+            model = models[provider]
+            with self.subTest(provider=provider):
+                self.assertEqual((pick(True, provider=provider), pick(True, provider=provider, model=model),
+                                  pick(True, provider=provider, model=model, topic='1:3', effort='high'),
+                                  pick(True, provider=provider, topic='1:3'), pick(False, provider=provider),
+                                  pick(False, provider=provider, topic='1:3')), expected)
+                self.assertEqual(pick(False, provider=provider, topic='1:5')[:2], (False, 'Choose a linked channel first.'))
+                self.assertEqual(pick(True, provider=provider, model=model, effort='high')[:2],
+                                 (False, 'OpenCode chat agents have no thinking setting.' if provider == 'opencode' else
+                                  'Supply topic for chat thinking, or use effort.parent for global parent thinking.'))
+                first = pick(True, provider=provider, topic='1:3')
+                self.assertTrue(first[0], first[1])
+                repeated = control_api.call(self.store, 'model.parent', {'provider': provider, 'topic': '1:3'})
+                self.assertEqual(repeated.text, 'Chat 1:3 agent is already set to OpenCode on account oc (m-oc).'
+                                 if provider == 'opencode' else
+                                 'Chat 1:3 agent is already set to this provider, model and thinking.')
+        self.assertEqual(pick(True), (True, 'Parent chats: automatic provider and model selection.' + settle, None, None))
+        self.assertEqual(pick(True, model='m1')[:2],
+                         (False, 'Supply both provider and model, or omit both for automatic parent selection.'))
+
     def test_claude_use_saves_pick_requests_fresh_usage_and_automatic_clears_it(self):
         from coordinator import control_api
         with self.store.db:

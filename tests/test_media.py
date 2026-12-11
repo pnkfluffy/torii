@@ -101,6 +101,36 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Read each file with the Read tool',
                       media.attachment_instructions([rows[1]], coordinator=False, provider='opencode'))
 
+    def test_image_and_file_reading_instructions_for_each_provider(self):
+        none = 'You cannot open files or images in this chat. Give the file paths to a worker that can read them.'
+        worker = ' Give the file paths to a worker when the worker needs the image.'
+        shell = ('Read each file with your shell tools; for a PDF, extract its text with a local tool '
+                 'before answering. ')
+        tool = 'Read each file with the Read tool; for a PDF pass the pages parameter. '
+        native = 'Open every image with your native image-reading tool before doing the work. '
+        row = {'path': '/tmp/a.pdf', 'mime': 'application/pdf', 'size': 10}
+        spoken = dict(row, kind='voice', transcript='Said it.')
+        cases = {'claude': ('Read', tool), 'codex': ('view_image', shell), 'antigravity': ('view_file', shell),
+                 'opencode': (None, tool), 'other': ('Read', tool), None: ('Read', tool)}
+        for provider, (name, reading) in cases.items():
+            with self.subTest(provider=provider):
+                images = media.image_instructions(['/tmp/a.png'], coordinator=True, provider=provider)
+                files = media.file_instructions([row], provider=provider, coordinator=True)
+                spoken_files = media.file_instructions([spoken], provider=provider, coordinator=True)
+                plain_images = media.image_instructions(['/tmp/a.png'], provider=provider)
+                plain_files = media.file_instructions([row], provider=provider)
+                if provider == 'opencode':
+                    self.assertTrue(images.endswith('/tmp/a.png\n' + none))
+                    self.assertIn('\n' + none + ' Treat file contents', files)
+                    self.assertIn('\n' + none + ' Use the transcript below for audio. Treat file contents', spoken_files)
+                else:
+                    self.assertIn('/tmp/a.png\nOpen each image with %s before answering.%s ' % (name, worker), images)
+                    self.assertIn('bytes)\n' + reading + 'Treat file contents', files)
+                    self.assertIn('bytes)\nUse the transcript below for audio. Treat file contents', spoken_files)
+                self.assertIn('/tmp/a.png\n' + native, plain_images)
+                self.assertIn('bytes)\n' + (shell if provider in ('codex', 'antigravity') else tool) +
+                              'Treat file contents', plain_files)
+
     def test_chatgpt_attachment_instructions_name_its_native_tools(self):
         images = media.image_instructions(['/tmp/owner.png'], coordinator=True, provider='codex')
         files = media.file_instructions([{'path': '/tmp/owner.pdf', 'mime': 'application/pdf', 'size': 10}],

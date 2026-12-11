@@ -21,6 +21,7 @@ FINAL = ('done', 'interrupted')
 BATCH = 16
 DELETE_BATCH = 8
 SWEEP = 'temp-cleanup'
+PER_LAUNCH_SCRATCH = {'opencode': True}
 
 
 def results_directory(store, task_id, create=False):
@@ -385,7 +386,7 @@ def _scratch_paths(directory, worker, state, hosts):
         spec = json.loads(spec_path.read_text())
         if not spec.get('worker_temp'):
             continue
-        if spec.get('provider', worker['provider']) != 'opencode':
+        if not PER_LAUNCH_SCRATCH.get(spec.get('provider', worker['provider']), False):
             saved = Path(spec['env']['TMPDIR'])
             if (not saved.is_absolute() or saved.name != 'torii-w' + str(worker['id'])
                     or saved.parent != saved.parent.resolve()):

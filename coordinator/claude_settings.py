@@ -31,21 +31,24 @@ def _plugin_json(path):
     return value if isinstance(value, dict) else {}
 
 
+def _claude_versions(root):
+    registry = _plugin_json(root / 'plugins/installed_plugins.json').get('plugins')
+    entries = registry.get(PSTACK) if isinstance(registry, dict) else None
+    return sorted({entry['version'] for entry in (entries if isinstance(entries, list) else [])
+                   if isinstance(entry, dict) and entry.get('scope') == 'user' and isinstance(entry.get('version'), str)
+                   and isinstance(entry.get('installPath'), str) and Path(entry['installPath']).is_absolute()
+                   and (Path(entry['installPath']) / 'skills/poteto-mode/SKILL.md').is_file()})
+
+
+def _codex_versions(root):
+    return sorted({path.name for path in (root / 'plugins/cache/pstack-claude/pstack').glob('*')
+                   if (path / 'skills/poteto-mode/SKILL.md').is_file()
+                   and _plugin_json(path / '.codex-plugin/plugin.json').get('version') == path.name})
+
+
+PSTACK_LAYOUT = {'claude': _claude_versions, 'codex': _codex_versions}
+
+
 def pstack_versions(provider, home):
     """List usable pstack versions from the native home without reading login files."""
-    root = Path(home)
-    if provider == 'claude':
-        registry = _plugin_json(root / 'plugins/installed_plugins.json').get('plugins')
-        entries = registry.get(PSTACK) if isinstance(registry, dict) else []
-        if not isinstance(entries, list):
-            return []
-        return sorted({entry['version'] for entry in entries if isinstance(entry, dict)
-                       and entry.get('scope') == 'user' and isinstance(entry.get('version'), str)
-                       and isinstance(entry.get('installPath'), str) and Path(entry['installPath']).is_absolute()
-                       and (Path(entry['installPath']) / 'skills/poteto-mode/SKILL.md').is_file()})
-    if provider == 'codex':
-        cache = root / 'plugins/cache/pstack-claude/pstack'
-        return sorted({path.name for path in cache.glob('*')
-                       if (path / 'skills/poteto-mode/SKILL.md').is_file()
-                       and _plugin_json(path / '.codex-plugin/plugin.json').get('version') == path.name})
-    return []
+    return PSTACK_LAYOUT.get(provider, lambda root: [])(Path(home))

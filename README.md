@@ -35,11 +35,11 @@ installer saves the path of the Python interpreter that runs it. Keep that
 interpreter installed. Use its absolute path instead of `python3` if needed.
 
 In Telegram, select a group you own and add the bot as an administrator. Keep
-**Manage topics**, **Delete messages**, and **Pin messages** enabled. Turn on
-**Topics** if asked, then tap **Check again**. In the **Torii** topic, select
-**Connect Claude** or **Add ChatGPT** and follow the sign-in card. Send the
-first request and choose its project name. Torii holds work until a provider is
-connected. Use **New project** in `/projects` for another project.
+**Manage topics** and **Delete messages** enabled. Turn on **Topics** if asked,
+then tap **Check again**. In the **Torii** topic, select **Connect Claude** or
+**Add ChatGPT** and follow the sign-in card. Send the first request and choose
+its project name. Torii holds work until a provider is connected. Use **New
+project** in `/projects` for another project.
 
 ### Agent-assisted setup
 
@@ -410,10 +410,12 @@ name and Torii records a `codex-name-taken` problem.
 Telegram updates are off by default. Ask the coordinator to turn them on
 (`service.updates enabled=true`) if wanted. `/update` shows a card before applying the displayed versions. The
 updater refuses tracked changes and non-fast-forward checkouts. It runs no tests.
+It follows `main` or `verified`, whichever the checkout is on, when that branch
+tracks the origin branch of the same name. It refuses any other branch.
 A successful first Telegram poll at the intended commit is its health signal;
 failed updates can roll back. Do not infer live success from a process exit.
-When `origin/main` moves before the tap, Torii still updates to the commit shown
-on the card if `origin/main` contains it.
+When the tracked origin branch moves before the tap, Torii still updates to the
+commit shown on the card if that branch contains it.
 
 Before a manual update or uninstall, stop new work and let active turns,
 background tasks, and workers settle. Inspect the installed checkout and service

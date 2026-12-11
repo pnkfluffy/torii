@@ -32,6 +32,12 @@ TEXT_KINDS = tuple(kind for kind in KINDS if kind != 'image')
 _ENTRY = re.compile(r'(claude|codex|antigravity)(?:/([A-Za-z0-9][A-Za-z0-9._:-]{0,79}))?'
                     r'(?:@(low|medium|high|xhigh|max))?\Z')
 CLAUDE_ALIASES = ('opus', 'sonnet', 'haiku', 'fable')
+_ROUTE_MODEL = {'claude': (lambda model: model is None or model.startswith('claude-') or model in CLAUDE_ALIASES, 'A Claude route must name a Claude model.'),
+                'codex': (lambda model: model is None or not (model.startswith(('claude-', 'gemini-')) or model in CLAUDE_ALIASES), 'A ChatGPT route must name a ChatGPT model.'),
+                'antigravity': (lambda model: (model or '').startswith('gemini-'), 'An Antigravity route must name a Gemini model: the Google plan runs Gemini work only.')}
+_ACCOUNTS_KEY = {'claude': 'accounts'}
+_CREDITS_LABEL = {'codex': lambda pool: pool.codex_accounts.automatic() and pool.codex_accounts.select()
+                  and pool.codex_accounts.uses_credits(pool.codex_accounts.select()) and 'ChatGPT credits'}
 
 
 def parse(text):
@@ -43,13 +49,9 @@ def parse(text):
     if not match:
         raise Refused('Route %r must be provider[/model][@effort] with provider claude, codex or antigravity.' % text[:80])
     provider, model, effort = match.groups()
-    claude_model = model is not None and (model.startswith('claude-') or model in CLAUDE_ALIASES)
-    if provider == 'antigravity' and not (model or '').startswith('gemini-'):
-        raise Refused('An Antigravity route must name a Gemini model: the Google plan runs Gemini work only.')
-    if provider == 'claude' and model is not None and not claude_model:
-        raise Refused('A Claude route must name a Claude model.')
-    if provider == 'codex' and model is not None and (claude_model or model.startswith('gemini-')):
-        raise Refused('A ChatGPT route must name a ChatGPT model.')
+    accepts, problem = _ROUTE_MODEL[provider]
+    if not accepts(model):
+        raise Refused(problem)
     return {'provider': provider, 'model': model, 'effort': effort}
 
 
@@ -88,7 +90,7 @@ def candidates(store, kind, task, goal=None):
     """The entries of the kind's list that can take this worker, in order."""
     check_kind(kind)
     return [entry for entry in routes(store, task['topic'])[kind] if entry != STOP and refusal(store, entry, task, goal) is None
-            and (entry['provider'] != 'claude' or store.get('accounts'))]
+            and (entry['provider'] not in _ACCOUNTS_KEY or store.get(_ACCOUNTS_KEY[entry['provider']]))]
 
 
 def pick(store, kind, task, goal=None):
@@ -143,9 +145,7 @@ def order_line(pool):
     entries = chain(pool.store, {'provider': first['provider'], 'model': first['model'], 'kind': 'general'})
     usable = [entry for entry in entries if capacity(pool, entry)]
     out = sorted({LABELS[entry['provider']] for entry in entries if entry not in usable})
-    broker = pool.codex_accounts
-    names = ['ChatGPT credits' if entry['provider'] == 'codex' and broker.automatic() and broker.select()
-             and broker.uses_credits(broker.select()) else label(entry) for entry in usable]
+    names = [_CREDITS_LABEL.get(entry['provider'], lambda pool: None)(pool) or label(entry) for entry in usable]
     return ('Route now: ' + (' → '.join(names) or 'none, work waits')
             + (' · out: ' + ', '.join(out) if out else '')
             + (' · owner routes: ' + ', '.join(sorted(pool.store.get('routes'))) if pool.store.get('routes') else ''))

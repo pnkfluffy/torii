@@ -46,7 +46,7 @@ Workers and scripts use the CLI: `{ctl} <op> key=value …`.
 
 ## Secrets
 
-- Keep the bot token, vault, worker environments, and transcripts private. Never read or print them.
+- Keep the bot token, vault, and worker environments private. Never read or print them.
 - Declare it on the job just before the step that needs it, and clear it after.
 
 ## Job folders

@@ -2,7 +2,7 @@ import asyncio
 from argparse import Namespace
 from contextlib import redirect_stdout
 from datetime import datetime
-from io import BytesIO, StringIO
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -365,7 +365,8 @@ class ServiceTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
     async def test_nonessential_loop_pauses_once_and_message_delivery_and_workers_continue(self):
         names = {'command_menu': 'command menu', 'reactions': 'reactions', 'signins': 'account sign-in',
                  'tldr': 'summaries', 'worktree_cleanup': 'worktree cleanup',
-                 'host_logs': 'host log cleanup', 'session_cleanup': 'native session cleanup', 'waits': 'wait triggers'}
+                 'host_logs': 'host log cleanup', 'session_cleanup': 'native session cleanup', 'waits': 'wait triggers',
+                 'typing': 'typing indicator'}
         self.enable_claude_account()
         factory = self.service.session_factory
         for name in names:
@@ -6596,7 +6597,6 @@ class CloseTopicsTests(CloseTopicsTestsSupport, unittest.IsolatedAsyncioTestCase
     async def assert_message_close_telegram_errors(self, delete_description, close_description, outcome):
         from coordinator.control_api import call
         from coordinator.telegram import Telegram
-        from urllib.error import HTTPError
 
         thread = 20 + self.store.db.execute('SELECT count(*) FROM topics').fetchone()[0]
         topic = '-10042:' + str(thread)
@@ -6613,17 +6613,16 @@ class CloseTopicsTests(CloseTopicsTestsSupport, unittest.IsolatedAsyncioTestCase
         api = object.__new__(Telegram)
         api._token = 'fake-topic-test-token'
 
-        def respond(request, timeout):
-            method = request.full_url.rsplit('/', 1)[-1]
-            calls.append((method, json.loads(request.data)))
+        def respond(lane, path, body, headers, timeout, retry):
+            method = path.rsplit('/', 1)[-1]
+            calls.append((method, json.loads(body)))
             description = descriptions[method]
             if description:
-                body = json.dumps({'ok': False, 'error_code': 400, 'description': description}).encode()
-                raise HTTPError('https://telegram.invalid', 400, 'Bad Request', {}, BytesIO(body))
-            return BytesIO(b'{"ok":true,"result":true}')
+                return 400, 'Bad Request', json.dumps({'ok': False, 'error_code': 400, 'description': description}).encode()
+            return 200, 'OK', b'{"ok":true,"result":true}'
 
         with patch.object(self.telegram, 'call', api.call), \
-                patch('coordinator.telegram.opener.open', side_effect=respond):
+                patch('coordinator.telegram.Pool.post', side_effect=respond):
             settled = await self.finish_close(queued.data['request'])
         self.assertEqual(settled['state'], 'done')
         progress = json.loads(settled['result'])

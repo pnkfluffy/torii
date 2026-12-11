@@ -1,5 +1,6 @@
 """Native CLI execution. History remains owned by the installed provider CLI."""
 import asyncio
+import contextvars
 from dataclasses import dataclass, replace
 import json
 import os
@@ -29,10 +30,9 @@ from .adapters import CAPS, PSTACK_ACCOUNTS
 from . import antigravity_accounts, antigravity_runtime
 
 
-ADAPTERS = opencode_runtime.ADAPTERS.copy()
 usage_events = extension.optional('usage_events')
-ADAPTERS['antigravity'] = antigravity_runtime.adapter
 LOCK_RETRY_SECONDS = 30
+_worker_codex = contextvars.ContextVar('worker_codex', default=None)
 
 
 async def retry_locked(function, *args, retry_store=None, **kwargs):
@@ -93,12 +93,27 @@ def _scrub_result(result, scrub):
         setattr(result, name, scrub.data(getattr(result, name)))
 
 
+def worker_codex(env):
+    """Give Claude and Antigravity the account of the next Codex launch."""
+    route = _worker_codex.get()
+    if route is None:
+        return env
+    held = _worker_codex.set(None)
+    try:
+        return route(env)
+    finally:
+        _worker_codex.reset(held)
+
+
 def child_environment():
-    """The service environment without Telegram, vault, and parent-session variables."""
-    return {key: value for key, value in os.environ.items()
-            if not ('TELEGRAM' in key.upper() or key.upper().startswith('CMUX_') or
-                    key.upper() in ('BOT_TOKEN', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID',
-                                    'TORII_VAULT_KEY', 'TORII_VAULT_KEY_FILE'))}
+    """The service environment without Telegram, vault, and parent-session variables, through `worker_codex`."""
+    return worker_codex({key: value for key, value in os.environ.items()
+                         if not ('TELEGRAM' in key.upper() or key.upper().startswith('CMUX_') or
+                                 key.upper() in ('BOT_TOKEN', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID',
+                                                 'TORII_VAULT_KEY', 'TORII_VAULT_KEY_FILE'))})
+
+
+ADAPTERS = {**opencode_runtime.ADAPTERS, 'antigravity': antigravity_runtime.adapter}
 
 
 CODEX_SECRET_OVERRIDES = (
@@ -153,6 +168,20 @@ class ProviderRunner:
         else:
             raise ValueError('Unknown provider')
 
+    def _codex_routed(self, env):
+        """`env` with the account of the next Codex launch, so that the worker's own `codex` commands use that account."""
+        alias = self.codex_broker.select() if self.codex_broker else None
+        if alias is None:
+            return env
+        from .codex_accounts import INHERITED
+        try:
+            account = self.codex_broker.environment(alias)
+        except (ValueError, OSError) as error:
+            problems.record(self.codex_broker.store, 'worker', 'codex-home-unavailable', type(error).__name__, every=300)
+            return env
+        return {**{name: value for name, value in env.items() if name not in INHERITED},
+                **{name: account[name] for name in INHERITED if name in account}}
+
     async def launch_secrets(self, env, secrets=None):
         """Given secrets plus private environment values from the launch extension."""
         values = dict(secrets or {})
@@ -170,6 +199,8 @@ class ProviderRunner:
 
     async def run(self, provider, prompt, cwd, session_id, **options):
         control = options.get('control')
+        codex_route = self._codex_routed if provider in ('claude', 'antigravity') else None
+        route = _worker_codex.set(codex_route) if _worker_codex.get() is not codex_route else None
         try:
             if control is not None:
                 control.stop_before_launch = options.get('goal_only', False) or provider == 'codex'
@@ -199,6 +230,9 @@ class ProviderRunner:
             if control is not None:
                 control.close()
             raise
+        finally:
+            if route is not None:
+                _worker_codex.reset(route)
 
     async def _run(self, provider, prompt, cwd, session_id, *, fresh, model=None,
                   effort='medium',

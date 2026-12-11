@@ -134,6 +134,23 @@ async def obtain_token(folder, store=None):
         raise
 
 
+BOT_PROFILE = (('ShortDescription', 'short_description',
+                'Torii runs AI coding agents on your own computer and reports back in Telegram.'),
+               ('Description', 'description',
+                'Torii is a self-hosted coordinator for AI coding agents. It runs on your own computer and works '
+                'only for its owner. Add this bot to your Telegram group, send a request in a topic, and Torii '
+                'plans the work, starts agents, and replies there.'))
+
+
+async def fill_bot_profile(api):
+    for method, field, text in BOT_PROFILE:
+        try:
+            if not (await api.call('getMy' + method)).get(field):
+                await api.call('setMy' + method, **{field: text})
+        except TelegramError:
+            pass
+
+
 async def confirm_busy_bot(store, api, bot):
     if store.get('bot_id') == bot['id']:
         return
@@ -141,7 +158,7 @@ async def confirm_busy_bot(store, api, bot):
     if await api.call('getMyCommands'):
         signals.append('bot commands are already set')
     description = await api.call('getMyDescription')
-    if description.get('description'):
+    if description.get('description', '') not in ('', BOT_PROFILE[1][2]):
         signals.append('the bot has a description')
     if signals:
         print('This bot may already be in use: ' + ', '.join(signals) + '.')
@@ -411,6 +428,7 @@ async def setup(connect=None):
         else:
             api, bot = await obtain_token(Path.home() / '.config/telegram-agent-coordinator', store)
             await confirm_busy_bot(store, api, bot)
+            await fill_bot_profile(api)
             await api.set_default_admin_rights()
             username = bot['username']
             with store.db:

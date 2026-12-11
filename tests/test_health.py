@@ -99,6 +99,19 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
                     text = control_api.call(self.store, 'health.show').text
                 self.assertIn('parent live (%s)' % expected, text)
 
+    def test_a_live_parent_of_an_unknown_provider_is_labelled_like_claude(self):
+        for model, expected in ((None, 'Claude'), ('claude-opus-5-5', 'Opus 5.5'), ('custom-model-1', 'custom-model-1')):
+            with self.subTest(model=model):
+                self.store.put('coordinator_home_topic', '1:2')
+                host = {'id': 'host', 'provider': 'other'}
+                if model is not None:
+                    host['model'] = model
+                self.store.put('coordinator_host', host)
+                with patch('coordinator.host.host_state', return_value='running'), \
+                        patch('coordinator.health.system_pressure', return_value=[]):
+                    text = control_api.call(self.store, 'health.show').text
+                self.assertIn('parent live (%s)' % expected, text)
+
     def test_live_parent_model_fallbacks(self):
         for provider, model, expected in (
                 ('antigravity', None, 'Antigravity'),
@@ -309,7 +322,7 @@ class HealthTests(HealthTestsSupport, unittest.TestCase):
                 'usage': {'seven_day': {'utilization': 59, 'resets_at': now + 7200},
                           'seven_day_fable': {'utilization': 100, 'resets_at': now + 7200}}}})
         text = _subscription(self.store)
-        self.assertIn('\n🟢 fable@example.com: 41% (1h 59m) · 0%, Fable paused', text)
+        self.assertIn('🟢 fable@example.com: 41% (1h 59m) · 0%', text.splitlines())
 
     def test_subscription_lists_the_opus_account_first_when_others_are_only_fable_full(self):
         now = time.time()

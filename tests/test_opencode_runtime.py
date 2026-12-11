@@ -27,7 +27,7 @@ from coordinator.providers import ProviderRunner
 from coordinator.store import Store
 from coordinator.workers import WorkerPool, host_directory
 from tests.fake_opencode import SESSION_ID, install_fake_opencode, install_versioned_opencode
-from tests.support import SETTLE, finish_background_tasks, read_jsonl, settle, stop_test_hosts
+from tests.support import SETTLE, finish_background_tasks, read_jsonl, select_added_codex_account, settle, stop_test_hosts
 
 
 ACCOUNT = {'base_url': 'http://127.0.0.1:1/v1', 'model': 'example-model', 'small_model': 'other-title-model',
@@ -100,6 +100,19 @@ class OpenCodeRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def run_worker(self, **options):
         return await asyncio.wait_for(self.runner.run('opencode', 'short prompt', self.cwd, None,
                                      fresh=True, worker_id=31, topic='1:2', **options), 20)
+
+    async def test_worker_does_not_select_or_receive_the_codex_account(self):
+        first, _ = select_added_codex_account(self, self.runner, self.root)
+        broker = self.runner.codex_broker
+        self.assertEqual(broker.select(), 'second')
+        with patch.dict(os.environ, {'CODEX_SQLITE_HOME': str(first)}), \
+                patch.object(broker, 'select', wraps=broker.select) as select:
+            result = await self.run_worker()
+        self.assertTrue(result.success, result.error)
+        env = json.loads(Path(result.log_path).with_name('spec.json').read_text())['env']
+        self.assertEqual(env.keys() & {'CODEX_HOME', 'CODEX_SQLITE_HOME'}, set())
+        self.assertNotEqual(env['HOME'], str(self.home))
+        select.assert_not_called()
 
     async def test_background_reporting_does_not_apply_to_opencode(self):
         result = await self.run_worker()

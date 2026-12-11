@@ -395,6 +395,24 @@ class IntakeBatchingTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase)
                 self.assertEqual(session.next_turn(), [*owners, event['id']])
                 self.assertEqual(self.store.messages_pending(), [])
 
+    async def test_many_armed_owner_waits_keep_an_acp_burst_in_one_turn(self):
+        session = await self.parent('antigravity')
+        ask = 'Reply with the option you want for this booking so the worker can continue. ' * 2
+        for number in range(53):
+            job = self.store.task_create(TOPIC, 'Job %d: book the hotel and confirm the dates with the owner' % number)
+            self.store.task_wait(TOPIC, 'owner', '%d %s' % (number, ask), task=job['id'])
+        event = self.store.message_event(TOPIC, 'Worker finished.', preview=False)
+        await self.flush()
+        owners = []
+        for number in range(3):
+            owners.append(self.store.message_save(TOPIC, 'owner', 'Owner message %d.' % number)['id'])
+            await self.flush()
+        self.assertEqual(session.sent, [])
+        session.busy = False
+        await self.flush()
+        self.assertEqual(session.next_turn(), [*owners, event['id']])
+        self.assertEqual(self.store.messages_pending(), [])
+
     async def test_idle_acp_sends_on_the_first_feed_pass(self):
         for provider in ('antigravity', 'opencode'):
             with self.subTest(provider=provider):

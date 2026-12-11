@@ -1,0 +1,214 @@
+import asyncio
+import os
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from coordinator.service import _Restart
+from tests.test_service import TOPIC, ServiceTestsSupport
+
+OTHER = '-10042:9'
+THIRD = '-10042:11'
+
+
+class DeliveryLaneTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        with self.store.db:
+            for topic, thread in ((OTHER, 9), (THIRD, 11)):
+                self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                                      (topic, -10042, thread, topic, str(self.root)))
+        self.image = self.root / 'chart.png'
+        self.image.write_bytes(b'png')
+        self.gates = {}
+        self.started = []
+        self.active = set()
+        self.overlaps = []
+        self.telegram.send = self.send
+
+    async def send(self, row):
+        if row['topic'] in self.active:
+            self.overlaps.append(row['topic'])
+        self.active.add(row['topic'])
+        self.started.append(row['text'])
+        try:
+            if row['text'] in self.gates:
+                await self.gates[row['text']].wait()
+            else:
+                await asyncio.sleep(0.005 if row['image'] else 0)
+        finally:
+            self.active.discard(row['topic'])
+        self.telegram.sent.append(dict(row))
+        return {'message_id': 1000 + len(self.telegram.sent)}
+
+    def gate(self, text):
+        self.gates[text] = asyncio.Event()
+        return self.gates[text]
+
+    async def until(self, condition):
+        async def wait():
+            while not condition():
+                await asyncio.sleep(0.001)
+        await asyncio.wait_for(wait(), 2)
+
+    def sent(self):
+        return [row['text'] for row in self.telegram.sent]
+
+    def queue(self, topic, text, image=False):
+        with self.store.db:
+            self.store.enqueue_report(topic, text, image=str(self.image) if image else None)
+
+    async def test_poll_reads_next_updates_while_a_callback_answer_is_slow(self):
+        answer = asyncio.Event()
+        reads = []
+        answered = []
+
+        async def updates(offset):
+            reads.append(offset)
+            await asyncio.sleep(0)
+            if len(reads) == 1:
+                return [{'update_id': 1, 'callback_query': {
+                    'id': 'tap', 'data': 'torii:x:0', 'from': {'id': 7},
+                    'message': {'message_id': 5, 'message_thread_id': 4, 'chat': {'id': -10042}}}}]
+            return []
+
+        async def call(method, **params):
+            if method == 'answerCallbackQuery':
+                await answer.wait()
+                answered.append(params['callback_query_id'])
+            return True
+
+        self.telegram.updates = updates
+        self.telegram.call = call
+        poll = asyncio.create_task(self.service.poll())
+        try:
+            await self.until(lambda: len(reads) >= 3)
+            self.assertEqual(answered, [])
+            self.assertEqual(len(self.service.callback_tasks), 1)
+            answer.set()
+            await self.until(lambda: answered == ['tap'] and not self.service.callback_tasks)
+        finally:
+            poll.cancel()
+            await asyncio.gather(poll, return_exceptions=True)
+
+    async def test_failed_callback_answer_is_recorded_and_released(self):
+        async def call(method, **params):
+            raise RuntimeError('socket closed')
+
+        self.telegram.call = call
+        task = asyncio.create_task(self.service.answer_callback('tap', 'duplicate'))
+        self.service.callback_tasks.add(task)
+        task.add_done_callback(self.service.callback_answered)
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+        self.assertEqual(self.service.callback_tasks, set())
+        self.assertEqual(self.store.db.execute(
+            "SELECT COUNT(*) FROM problems WHERE code='callback-failed'").fetchone()[0], 1)
+
+    async def test_other_topic_text_is_sent_while_an_upload_is_in_flight(self):
+        upload = self.gate('chart')
+        self.queue(TOPIC, 'chart', image=True)
+        self.queue(OTHER, '/accounts reply')
+        uploading = asyncio.create_task(self.service.deliver_once(True))
+        await self.until(lambda: self.started == ['chart'])
+        self.assertTrue(await asyncio.wait_for(self.service.deliver_once(False), 1))
+        self.assertEqual(self.sent(), ['/accounts reply'])
+        upload.set()
+        self.assertTrue(await uploading)
+        self.assertEqual(self.sent(), ['/accounts reply', 'chart'])
+
+    async def test_same_topic_text_waits_for_its_upload(self):
+        upload = self.gate('chart')
+        self.queue(TOPIC, 'chart', image=True)
+        self.queue(TOPIC, 'after the chart')
+        uploading = asyncio.create_task(self.service.deliver_once(True))
+        await self.until(lambda: self.started == ['chart'])
+        self.assertFalse(await self.service.deliver_once(False))
+        self.assertEqual(self.started, ['chart'])
+        upload.set()
+        await uploading
+        self.assertTrue(await self.service.deliver_once(False))
+        self.assertEqual(self.sent(), ['chart', 'after the chart'])
+
+    async def test_concurrent_lanes_send_each_row_once_in_topic_order(self):
+        expected = {}
+        for index in range(30):
+            topic = (TOPIC, OTHER, THIRD)[index % 3]
+            text = 'row %d' % index
+            self.queue(topic, text, image=index % 4 == 0)
+            expected.setdefault(topic, []).append(text)
+        lanes = [asyncio.create_task(self.service.deliver(False)), asyncio.create_task(self.service.deliver(True))]
+        try:
+            extra = [self.service.deliver_once() for _ in range(6)] + [self.service.deliver_once(True) for _ in range(3)]
+            await asyncio.gather(*extra)
+            await self.until(lambda: len(self.telegram.sent) >= 30 and not self.store.outbox_has_pending())
+            await asyncio.sleep(0.05)
+        finally:
+            for lane in lanes:
+                lane.cancel()
+            await asyncio.gather(*lanes, return_exceptions=True)
+        ids = [row['id'] for row in self.telegram.sent]
+        self.assertEqual(len(ids), 30)
+        self.assertEqual(len(set(ids)), 30)
+        self.assertEqual(self.overlaps, [])
+        for topic, texts in expected.items():
+            self.assertEqual([row['text'] for row in self.telegram.sent if row['topic'] == topic], texts)
+
+    async def test_ready_text_rows_come_before_queued_uploads(self):
+        self.queue(TOPIC, 'chart', image=True)
+        self.queue(TOPIC, 'after the chart')
+        self.queue(OTHER, 'reply')
+        self.assertEqual(self.store.pending_delivery()['text'], 'reply')
+        self.assertEqual(self.store.pending_delivery(True)['text'], 'chart')
+        self.assertEqual(self.store.pending_delivery(False, [OTHER]), None)
+        self.assertEqual(self.store.pending_delivery(True, [TOPIC]), None)
+        with self.store.db:
+            self.store.db.execute("UPDATE outbox SET delivered=1 WHERE text='reply'")
+        self.assertEqual(self.store.pending_delivery()['text'], 'chart')
+
+    async def test_restart_waits_for_both_lanes(self):
+        from coordinator import updates
+        upload = self.gate('chart')
+        reply = self.gate('reply')
+        self.queue(TOPIC, 'chart', image=True)
+        self.queue(OTHER, 'reply')
+        uploading = asyncio.create_task(self.service.deliver_once(True))
+        replying = asyncio.create_task(self.service.deliver_once(False))
+        await self.until(lambda: sorted(self.started) == ['chart', 'reply'])
+        self.store.put(updates.KEY, dict(id='update', phase='restart', old_pid=os.getpid(), old_process='service'))
+        self.store.put('restart_requested_v2', dict(update_id='update', reason='Telegram update',
+                                                    created=time.time() - 120))
+        self.service.on_restart = Mock(side_effect=lambda: self.assertEqual(sorted(self.sent()), ['chart', 'reply']))
+        with patch.object(updates.watch, 'process_identity', return_value='service'):
+            restart = asyncio.create_task(self.service.restart_once())
+            await asyncio.sleep(0.02)
+            self.assertFalse(restart.done())
+            reply.set()
+            await replying
+            await asyncio.sleep(0.02)
+            self.assertFalse(restart.done())
+            upload.set()
+            await uploading
+            with self.assertRaises(_Restart):
+                await restart
+        self.service.on_restart.assert_called_once_with()
+        self.assertFalse(await self.service.deliver_once())
+
+    async def test_pause_propagates_cancel_on_the_same_tick_as_wake(self):
+        from coordinator.service import pause
+        wake = asyncio.Event()
+
+        async def loop():
+            while True:
+                await pause(wake, 10)
+
+        task = asyncio.create_task(loop())
+        await asyncio.sleep(0.01)
+        wake.set()
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+        self.assertTrue(task.cancelled())
+
+
+if __name__ == '__main__':
+    unittest.main()

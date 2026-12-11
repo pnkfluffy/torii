@@ -1,11 +1,61 @@
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from coordinator.claude_settings import claude_md_excludes
+from coordinator.claude_settings import PSTACK, claude_md_excludes, pstack_versions
 from coordinator.extension import available
+
+
+class PstackVersionsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+
+    def claude_install(self, version):
+        install = self.home / 'cache' / version
+        (install / 'skills/poteto-mode').mkdir(parents=True)
+        (install / 'skills/poteto-mode/SKILL.md').write_text('skill')
+        registry = self.home / 'plugins/installed_plugins.json'
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry.write_text(json.dumps({'plugins': {PSTACK: [
+            {'scope': 'user', 'version': version, 'installPath': str(install)}]}}))
+
+    def codex_install(self, version):
+        install = self.home / 'plugins/cache/pstack-claude/pstack' / version
+        (install / 'skills/poteto-mode').mkdir(parents=True)
+        (install / 'skills/poteto-mode/SKILL.md').write_text('skill')
+        (install / '.codex-plugin').mkdir()
+        (install / '.codex-plugin/plugin.json').write_text(json.dumps({'version': version}))
+
+    def test_claude_reads_the_installed_plugin_registry(self):
+        self.claude_install('0.9.1')
+        self.assertEqual(pstack_versions('claude', self.home), ['0.9.1'])
+        self.assertEqual(pstack_versions('claude', str(self.home)), ['0.9.1'])
+
+    def test_codex_reads_the_plugin_cache_with_matching_manifest(self):
+        self.codex_install('0.9.2')
+        stale = self.home / 'plugins/cache/pstack-claude/pstack/0.0.1'
+        (stale / 'skills/poteto-mode').mkdir(parents=True)
+        (stale / 'skills/poteto-mode/SKILL.md').write_text('skill')
+        self.assertEqual(pstack_versions('codex', self.home), ['0.9.2'])
+
+    def test_each_provider_reads_only_its_own_layout(self):
+        self.claude_install('0.9.1')
+        self.codex_install('0.9.2')
+        self.assertEqual(pstack_versions('claude', self.home), ['0.9.1'])
+        self.assertEqual(pstack_versions('codex', self.home), ['0.9.2'])
+        for provider in ('antigravity', 'opencode', 'other', '', None):
+            with self.subTest(provider=provider):
+                self.assertEqual(pstack_versions(provider, self.home), [])
+
+    def test_empty_home_has_no_versions_for_any_provider(self):
+        for provider in ('claude', 'codex', 'antigravity', 'opencode', 'other'):
+            with self.subTest(provider=provider):
+                self.assertEqual(pstack_versions(provider, self.home), [])
 
 
 class ClaudeSettingsTests(unittest.TestCase):

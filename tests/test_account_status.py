@@ -187,7 +187,7 @@ class AccountStatusTests(unittest.IsolatedAsyncioTestCase):
             async def refresh(current, aliases=None):
                 probes.append(aliases)
             async def tick(seconds):
-                if len(probes) == 1:
+                if not probes:
                     self.assertTrue(control_api.call(store, 'account.use', {'alias': 'b'}).ok)
                 else:
                     raise asyncio.CancelledError
@@ -195,7 +195,7 @@ class AccountStatusTests(unittest.IsolatedAsyncioTestCase):
                     patch('coordinator.account_status.asyncio.sleep', tick):
                 with self.assertRaises(asyncio.CancelledError):
                     await monitor_accounts(store)
-            self.assertEqual(probes, [None, ['b']])
+            self.assertEqual(probes, [['b']])
             store.close()
 
     async def test_refresh_started_before_pick_cannot_consume_its_trusted_read(self):
@@ -706,25 +706,25 @@ else:
                 os.kill(pid, 0)
         self.assertIn('native process stopped at cap pid=%d' % pid, logs.output[-1])
 
-    async def test_refresh_request_runs_before_periodic_deadline(self):
-        import time
+    async def test_a_refresh_request_probes_every_account_once(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory))
-            with store.db:
-                store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd) VALUES ('1:2',1,2,'test','')")
             refreshed = []
             async def refresh(current, aliases=None):
-                refreshed.append(current)
+                refreshed.append(aliases)
+            ticks = []
             async def tick(seconds):
-                if len(refreshed) == 1:
+                ticks.append(seconds)
+                if len(ticks) == 1:
                     with store.db:
                         store.put('account_status_refresh_requested', time.time())
-                else:
+                elif len(ticks) > 3:
                     raise asyncio.CancelledError
-            with patch('sys.platform', 'linux'), patch('coordinator.account_status.refresh_accounts', refresh), patch('coordinator.account_status.asyncio.sleep', tick):
+            with patch('coordinator.account_status.refresh_accounts', refresh), \
+                    patch('coordinator.account_status.asyncio.sleep', tick):
                 with self.assertRaises(asyncio.CancelledError):
                     await monitor_accounts(store)
-            self.assertEqual(len(refreshed), 2)
+            self.assertEqual(refreshed, [None])
             store.close()
 
     async def test_stale_usage_refresh_failure_stays_visible_and_records_problem(self):
@@ -734,6 +734,7 @@ else:
             observed = time.time() - 600
             with store.db:
                 store.put('accounts', {'work': {'config_dir': directory, 'enabled': True}})
+                store.put('account_status_refresh_requested', 1)
                 store.put('account_status', {'work': {'identity': {
                     'email': 'work@example.com', 'logged_in': True}, 'observed_at': observed,
                     'usage': {'seven_day': {'utilization': 12}}}})
@@ -758,7 +759,7 @@ else:
             self.assertEqual(tuple(problem), ('accounts', 'status-timeout', 'account=work'))
             store.close()
 
-    async def probes_in_fifteen_minutes(self, profiles, collect_result, active=None):
+    async def probes_in_fifteen_minutes(self, profiles, collect_result, snapshots=None, busy=(), before=None):
         import types
         from coordinator import account_status
         with tempfile.TemporaryDirectory() as directory:
@@ -767,10 +768,17 @@ else:
             for name, profile in profiles.items():
                 (Path(directory) / name).mkdir()
                 accounts[name] = dict(profile, config_dir=str(Path(directory) / name))
+            clock = [time.time()]
             with store.db:
                 store.put('accounts', accounts)
-                store.put('active_account', active)
-            clock = [time.time()]
+                store.put('account_status', snapshots(clock[0]) if snapshots else {})
+                store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd) VALUES ('1:2',1,2,'test','')")
+                store.db.execute("INSERT INTO tasks(id,topic,number,title,created,updated) VALUES (1,'1:2',1,'busy',0,0)")
+                for index, alias in enumerate(busy, 1):
+                    store.db.execute("INSERT INTO workers(id,topic,task,provider,prompt,status,account_alias,created,"
+                                     "updated) VALUES (?,'1:2',1,'claude','busy','running',?,0,0)", (index, alias))
+            if before:
+                before(store)
             end = clock[0] + 900
             probes = []
 
@@ -778,7 +786,7 @@ else:
                 name = Path(account['config_dir']).name
                 probes.append(name)
                 clock[0] += 5
-                return dict(collect_result(name), checked_at=clock[0])
+                return dict(collect_result(name, clock[0]), checked_at=clock[0])
 
             async def sleep(seconds):
                 clock[0] += seconds
@@ -787,52 +795,248 @@ else:
 
             original = account_status.refresh_accounts
 
-            async def refresh(current, aliases=None):
-                return await original(current, collect, aliases)
+            async def refresh(current, *args, aliases=None):
+                return await original(current, collect, args[1] if len(args) > 1 else aliases)
 
             fake = types.SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0])
-            with patch.object(account_status, 'time', fake), \
+            with patch.object(account_status, 'time', fake), patch('coordinator.account_primer.time', fake), \
                     patch.object(account_status, 'refresh_accounts', refresh), \
-                    patch.object(account_status, 'asyncio', types.SimpleNamespace(sleep=sleep)):
+                    patch.object(account_status.asyncio, 'sleep', sleep):
                 with self.assertRaises(asyncio.CancelledError):
                     await monitor_accounts(store)
+            self.store_after = {key: store.get(key) for key in ('account_status', 'account_reset_prime_state')}
             store.close()
             return probes
 
-    async def test_a_profile_awaiting_sign_in_does_not_speed_up_the_periodic_refresh(self):
-        def result(name):
+    @staticmethod
+    def signed_in(names, utilization=1, resets=86400, observed=-60):
+        def snapshots(now):
+            return {name: {'identity': {'email': name + '@example.com', 'logged_in': True},
+                           'observed_at': now + observed,
+                           'usage': {'seven_day': {'utilization': utilization, 'resets_at': now + resets}}}
+                    for name in names}
+        return snapshots
+
+    @staticmethod
+    def fresh(name, now):
+        return {'identity': {'email': name + '@example.com', 'logged_in': True},
+                'usage': {'seven_day': {'utilization': 1, 'resets_at': now + 86400}}, 'observed_at': now}
+
+    async def test_idle_and_full_accounts_are_never_probed_on_a_clock(self):
+        def snapshots(now):
+            idle = self.signed_in(['idle'])(now)
+            full = self.signed_in(['full'], utilization=100)(now)
+            return {**idle, **full}
+        probes = await self.probes_in_fifteen_minutes(
+            {'idle': {'enabled': True}, 'full': {'enabled': True}}, self.fresh, snapshots)
+        self.assertEqual(probes, [])
+
+    async def test_an_account_that_running_work_uses_is_probed_every_five_minutes(self):
+        probes = await self.probes_in_fifteen_minutes(
+            {'work': {'enabled': True}, 'spare': {'enabled': True}}, self.fresh,
+            self.signed_in(['work', 'spare']), busy=['work'])
+        self.assertIn(probes.count('work'), (3, 4))
+        self.assertEqual(probes.count('spare'), 0)
+
+    async def test_an_account_a_coordinator_host_uses_is_probed_and_idle_is_not(self):
+        def host(store):
+            with store.db:
+                store.put('coordinator_host', {'id': 'h', 'account': 'work'})
+        probes = await self.probes_in_fifteen_minutes(
+            {'work': {'enabled': True}}, self.fresh, self.signed_in(['work']), before=host)
+        self.assertIn(probes.count('work'), (3, 4))
+        idle = await self.probes_in_fifteen_minutes(
+            {'work': {'enabled': True}}, self.fresh, self.signed_in(['work']))
+        self.assertEqual(idle, [])
+
+    async def test_a_reset_window_is_probed_once_and_primes_the_idle_account(self):
+        from unittest.mock import AsyncMock
+        def reset(name, now):
+            return {'identity': {'email': name + '@example.com', 'logged_in': True},
+                    'usage': {'seven_day': {'utilization': 0}}, 'observed_at': now}
+        send = AsyncMock(return_value=True)
+
+        def prime(store):
+            with store.db:
+                store.put('account_reset_prime', True)
+        with patch('coordinator.account_primer.send', send):
+            probes = await self.probes_in_fifteen_minutes(
+                {'work': {'enabled': True}, 'other': {'enabled': True}}, reset,
+                lambda now: {**self.signed_in(['work'], utilization=40, resets=120, observed=-3600)(now),
+                             **self.signed_in(['other'])(now)}, before=prime)
+        self.assertEqual(probes, ['work', 'work'])
+        send.assert_awaited_once()
+        self.assertEqual(self.store_after['account_status']['work']['usage']['seven_day']['utilization'], 0)
+        self.assertIn('claude:work', self.store_after['account_reset_prime_state'])
+
+    async def test_a_failing_reset_probe_backs_off(self):
+        probes = await self.probes_in_fifteen_minutes(
+            {'work': {'enabled': True}}, lambda name, now: {'error': 'timeout'},
+            self.signed_in(['work'], resets=1, observed=-3600))
+        self.assertGreaterEqual(len(probes), 4)
+        self.assertLessEqual(len(probes), 6)
+
+    def failed_check(self, names):
+        def snapshots(now):
+            return {name: dict(snapshot, error='timeout') for name, snapshot in self.signed_in(names)(now).items()}
+        return snapshots
+
+    async def test_an_idle_account_whose_check_failed_is_checked_again(self):
+        probes = await self.probes_in_fifteen_minutes(
+            {'work': {'enabled': True}, 'spare': {'enabled': True}}, self.fresh,
+            lambda now: {**self.failed_check(['work'])(now), **self.signed_in(['spare'])(now)})
+        self.assertEqual(probes, ['work'])
+        self.assertNotIn('error', self.store_after['account_status']['work'])
+
+    async def test_an_idle_account_that_keeps_failing_backs_off(self):
+        probes = await self.probes_in_fifteen_minutes(
+            {'work': {'enabled': True}}, lambda name, now: {'error': 'timeout'}, self.failed_check(['work']))
+        self.assertGreaterEqual(len(probes), 4)
+        self.assertLessEqual(len(probes), 6)
+
+    async def test_a_signed_out_idle_account_is_not_checked_again(self):
+        def signed_out(now):
+            return {'work': {'identity': {'logged_in': False}, 'error': 'login_required', 'observed_at': now - 60}}
+        probes = await self.probes_in_fifteen_minutes({'work': {'enabled': True}}, self.fresh, signed_out)
+        self.assertEqual(probes, [])
+
+    async def test_a_cached_pre_reset_read_is_checked_again_with_backoff(self):
+        start = []
+
+        def snapshots(now):
+            start.append(now)
+            return self.signed_in(['work'], utilization=55, resets=-5, observed=-600)(now)
+
+        def cached(name, now):
+            return {'identity': {'email': name + '@example.com', 'logged_in': True}, 'observed_at': now,
+                    'usage': {'seven_day': {'utilization': 55, 'resets_at': start[0] - 5}}}
+        probes = await self.probes_in_fifteen_minutes({'work': {'enabled': True}}, cached, snapshots)
+        self.assertGreaterEqual(len(probes), 4)
+        self.assertLessEqual(len(probes), 6)
+
+    async def test_checks_after_a_reset_stop_once_the_new_window_shows(self):
+        start, reads = [], []
+
+        def snapshots(now):
+            start.append(now)
+            return self.signed_in(['work'], utilization=55, resets=-5, observed=-600)(now)
+
+        def read(name, now):
+            reads.append(now)
+            if len(reads) < 3:
+                return {'identity': {'email': name + '@example.com', 'logged_in': True}, 'observed_at': now,
+                        'usage': {'seven_day': {'utilization': 55, 'resets_at': start[0] - 5}}}
+            return self.fresh(name, now)
+        probes = await self.probes_in_fifteen_minutes({'work': {'enabled': True}}, read, snapshots)
+        self.assertEqual(probes, ['work'] * 3)
+        self.assertEqual(self.store_after['account_status']['work']['usage']['seven_day']['utilization'], 1)
+
+    async def test_one_failing_probe_keeps_the_other_accounts_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'state')
+            self.addCleanup(store.close)
+            with store.db:
+                store.put('accounts', {name: {'config_dir': str(Path(directory) / name), 'enabled': True}
+                                       for name in ('a', 'b')})
+
+            async def collect(account):
+                name = Path(account['config_dir']).name
+                if name == 'a':
+                    raise RuntimeError('boom')
+                await asyncio.sleep(0.05)
+                return self.fresh(name, time.time())
+            with self.assertLogs('coordinator.account_status', 'WARNING'):
+                self.assertEqual(await refresh_accounts(store, collect), {'a'})
+            saved = store.get('account_status')
+            self.assertEqual(saved['a']['error'], 'usage_unavailable')
+            self.assertEqual(saved['b']['usage']['seven_day']['utilization'], 1)
+
+    async def test_a_pick_does_not_complete_an_owner_refresh_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'state')
+            self.addCleanup(store.close)
+            now = time.time()
+            with store.db:
+                store.put('accounts', {name: {'config_dir': str(Path(directory) / name), 'enabled': True}
+                                       for name in ('a', 'b')})
+                store.put('account_status', {name: self.fresh(name, now) for name in ('a', 'b')})
+                store.put('claude_pick_refresh', {'alias': 'a', 'id': 1})
+                store.put('account_status_refresh_requested', 5)
+            calls, ticks = [], []
+
+            async def refresh(current, aliases=None):
+                calls.append(aliases)
+                return set()
+
+            async def tick(seconds):
+                ticks.append(seconds)
+                if len(ticks) > 2:
+                    raise asyncio.CancelledError
+            with patch('coordinator.account_status.refresh_accounts', refresh), \
+                    patch('coordinator.account_status.asyncio.sleep', tick):
+                with self.assertRaises(asyncio.CancelledError):
+                    await monitor_accounts(store)
+            self.assertEqual(calls, [['a'], None])
+            self.assertEqual(store.get('account_status_refresh_completed'), 5)
+
+    async def test_a_new_account_and_one_awaiting_sign_in_are_probed_once_at_start(self):
+        def result(name, now):
             if name == 'spare':
                 return {'identity': {'logged_in': False}, 'error': 'login_required'}
-            return {'identity': {'email': 'work@example.com', 'logged_in': True},
-                    'usage': {'seven_day': {'utilization': 1}}, 'observed_at': time.time()}
+            return self.fresh(name, now)
         probes = await self.probes_in_fifteen_minutes(
             {'work': {'enabled': True}, 'spare': {'enabled': False, 'awaiting_login': True}}, result)
-        self.assertIn(probes.count('work'), (3, 4))
+        self.assertEqual(sorted(probes), ['spare', 'work'])
 
-    async def test_a_failing_account_backs_off_instead_of_probing_every_30_seconds(self):
-        probes = await self.probes_in_fifteen_minutes({'work': {'enabled': True}},
-                                                      lambda name: {'error': 'timeout'})
-        self.assertLessEqual(len(probes), 8)
-        self.assertGreaterEqual(len(probes), 5)
+    async def test_due_accounts_are_probed_at_the_same_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'state')
+            self.addCleanup(store.close)
+            names = ['a', 'b', 'c', 'd', 'e']
+            with store.db:
+                store.put('accounts', {name: {'config_dir': str(Path(directory) / name), 'enabled': True}
+                                       for name in names})
+            running = []
+            peak = []
 
-    async def test_the_active_account_is_probed_every_minute_and_the_rest_every_five(self):
-        def result(name):
-            return {'identity': {'email': name + '@example.com', 'logged_in': True},
-                    'usage': {'seven_day': {'utilization': 1}}, 'observed_at': time.time()}
-        probes = await self.probes_in_fifteen_minutes(
-            {'work': {'enabled': True}, 'spare': {'enabled': True}}, result, active='work')
-        self.assertGreaterEqual(probes.count('work'), 12)
-        self.assertIn(probes.count('spare'), (3, 4))
+            async def collect(account):
+                running.append(account)
+                peak.append(len(running))
+                await asyncio.sleep(0.2)
+                running.remove(account)
+                return self.fresh(Path(account['config_dir']).name, time.time())
+            started = time.monotonic()
+            self.assertEqual(await refresh_accounts(store, collect), set())
+            elapsed = time.monotonic() - started
+            self.assertEqual(max(peak), len(names))
+            self.assertLess(elapsed, 0.6)
+            self.assertEqual(sorted(store.get('account_status')), names)
 
-    async def test_a_failing_spare_account_does_not_slow_the_active_probe(self):
-        def result(name):
-            if name == 'spare':
-                return {'error': 'timeout'}
-            return {'identity': {'email': name + '@example.com', 'logged_in': True},
-                    'usage': {'seven_day': {'utilization': 1}}, 'observed_at': time.time()}
-        probes = await self.probes_in_fifteen_minutes(
-            {'work': {'enabled': True}, 'spare': {'enabled': True}}, result, active='work')
-        self.assertGreaterEqual(probes.count('work'), 12)
+    async def test_monitor_refreshes_cards_after_each_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            store.put('account_status_refresh_requested', 5)
+            calls = []
+            notices = []
+
+            async def refresh(current, aliases=None):
+                calls.append(aliases)
+                return set()
+
+            async def notify():
+                notices.append(len(calls))
+
+            async def tick(seconds):
+                raise asyncio.CancelledError
+
+            with patch('coordinator.account_status.refresh_accounts', refresh), \
+                    patch('coordinator.account_status.asyncio.sleep', tick):
+                with self.assertRaises(asyncio.CancelledError):
+                    await monitor_accounts(store, notify)
+            self.assertEqual(calls, [None])
+            self.assertEqual(notices, [1])
+            self.assertEqual(store.get('account_status_refresh_completed'), 5)
+            store.close()
 
     def test_only_a_limit_asks_for_a_usage_refresh(self):
         from coordinator.accounts import AccountBroker
@@ -862,32 +1066,6 @@ else:
                 with self.assertRaises(asyncio.CancelledError):
                     await monitor_accounts(store)
             self.assertEqual(calls, [store])
-            store.close()
-
-    async def test_monitor_notifies_after_full_and_active_refreshes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            store = Store(Path(directory))
-            store.put('active_account', 'work')
-            clock = [0]
-            calls = []
-            notices = []
-
-            async def refresh(current, aliases=None):
-                calls.append(aliases)
-                return False
-
-            async def tick(seconds):
-                clock[0] += 61
-                if len(calls) == 2:
-                    raise asyncio.CancelledError
-
-            with patch('coordinator.account_status.refresh_accounts', refresh), \
-                    patch('coordinator.account_status.asyncio.sleep', tick), \
-                    patch('coordinator.account_status.time.monotonic', lambda: clock[0]):
-                with self.assertRaises(asyncio.CancelledError):
-                    await monitor_accounts(store, lambda: notices.append(len(calls)))
-            self.assertEqual(calls, [None, ['work']])
-            self.assertEqual(notices, [1, 2])
             store.close()
 
     async def test_setup_checks_enabled_accounts_with_approval_time(self):

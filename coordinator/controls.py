@@ -2,7 +2,9 @@
 
 from datetime import datetime, timezone
 import asyncio
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 import json
 import math
 import logging
@@ -11,6 +13,7 @@ import shutil
 import time
 from pathlib import Path
 
+from .adapters import LABELS
 from .control_api import Refused, Result
 from .policy import PARENT_EFFORT
 from .account_status import identity_label
@@ -314,6 +317,39 @@ def _change_folder(store, topic_id, raw):
     return f'Project folder: {old} → {new}. Sessions and settings unchanged.'
 
 
+def _opencode_status(store, key, value):
+    from . import opencode_accounts, opencode_subscription
+    alias = value.get('account') or opencode_accounts.active(store)
+    account = opencode_accounts.accounts(store).get(alias) or {}
+    subscription = opencode_subscription.is_subscription(account)
+    model = _safe(value['model'], _OPENCODE_MODEL_DISPLAY)
+    line = 'OpenCode subscription %s' % model if subscription else 'OpenCode %s %s' % (alias or 'none', model)
+    usd = (store.get(key + '_opencode') or {}).get('usd')
+    if not subscription and _number(usd):
+        line += ' · API spend (estimate) $%.2f this session' % usd
+    return line + ' · picked for this chat'
+
+
+def _opencode_pick_label(store):
+    from . import opencode_accounts, opencode_subscription
+    alias = opencode_accounts.active(store)
+    account = opencode_accounts.accounts(store)[alias]
+    return ('OpenCode subscription (%s)' % account['model'] if opencode_subscription.is_subscription(account) else
+            'OpenCode on account %s (%s)' % (alias, account['model']))
+
+
+_ChatAgent = namedtuple('_ChatAgent', 'pick_problem selects_model default_model pick_label status_line model_pattern native_effort',
+                        defaults=(lambda store: None, True, lambda: None, None, None, _MODEL, lambda effort: effort))
+_CHAT_AGENTS = {
+    'claude': _ChatAgent(),
+    'codex': _ChatAgent(native_effort=codex_reasoning_effort),
+    'antigravity': _ChatAgent(pick_problem=lambda store: import_module('.antigravity_parent', __package__).pick_problem(store),
+                              default_model=lambda: import_module('.antigravity_accounts', __package__).DEFAULT_MODEL),
+    'opencode': _ChatAgent(pick_problem=opencode_pick_problem, selects_model=False, pick_label=_opencode_pick_label,
+                           status_line=_opencode_status, model_pattern=_OPENCODE_MODEL_DISPLAY),
+}
+
+
 def _status_card(store, topic_id):
     """The facts the owner asks for most. Everything else is one tap down."""
     from .policy import chat_tags
@@ -355,21 +391,11 @@ def _status_card(store, topic_id):
     provider, coordinator = agent['provider'], agent['model']
 
     def agent_line(value):
-        if value['provider'] == 'opencode':
-            from . import opencode_accounts, opencode_subscription
-            alias = value.get('account') or opencode_accounts.active(store)
-            account = opencode_accounts.accounts(store).get(alias) or {}
-            subscription = opencode_subscription.is_subscription(account)
-            model = _safe(value['model'], _OPENCODE_MODEL_DISPLAY)
-            line = 'OpenCode subscription %s' % model if subscription else 'OpenCode %s %s' % (alias or 'none', model)
-            usd = (store.get(key + '_opencode') or {}).get('usd')
-            if not subscription and _number(usd):
-                line += ' · API spend (estimate) $%.2f this session' % usd
-            return line + ' · picked for this chat'
-        effort = codex_reasoning_effort(value['effort']) if value['provider'] == 'codex' else value['effort']
+        row = _CHAT_AGENTS.get(value['provider'], _ChatAgent())
+        if row.status_line:
+            return row.status_line(store, key, value)
         return '%s %s · %s thinking · %s' % (
-            {'codex': 'ChatGPT', 'antigravity': 'Antigravity'}.get(value['provider'], 'Claude'),
-            _safe(value['model'], _MODEL), effort,
+            LABELS.get(value['provider'], 'Claude'), _safe(value['model'], _MODEL), row.native_effort(value['effort']),
             'picked for this chat' if value['picked'] else 'default')
 
     chat_agent = agent_line(agent)
@@ -386,7 +412,7 @@ def _status_card(store, topic_id):
         topic.get('cwd') or 'No folder bound. Use /setup.',
         'Chat agent: ' + chat_agent,
         'Models: Claude workers ' + ('native default' if worker is None else _safe(worker, _MODEL)) +
-        ' · chat agent ' + _safe(coordinator, _OPENCODE_MODEL_DISPLAY if provider == 'opencode' else _MODEL),
+        ' · chat agent ' + _safe(coordinator, _CHAT_AGENTS.get(provider, _ChatAgent()).model_pattern),
         'Account: ' + account,
         (f"Job {task['number']}: {task['status']} · {task['title']}" +
          ((' · workers ' + ', '.join('%d %s' % (row['id'], row['effort']) for row in active)) if active else ''))
@@ -730,15 +756,7 @@ def op_model_coordinator(store, ctx, model=None):
 
 
 def op_model_parent(store, ctx, provider=None, model=None, topic=None, effort=None, message=None):
-    if provider == 'opencode' and topic is None and opencode_pick_problem(store):
-        raise Refused(opencode_pick_problem(store))
-    if provider == 'antigravity' and topic is None:
-        from .antigravity_accounts import DEFAULT_MODEL
-        from .antigravity_parent import pick_problem
-        problem = pick_problem(store)
-        if problem:
-            raise Refused(problem)
-        model = model or DEFAULT_MODEL
+    chat = _CHAT_AGENTS.get(provider, _ChatAgent())
     if topic is not None:
         from . import topics
         row = store.topic(topic)
@@ -747,29 +765,20 @@ def op_model_parent(store, ctx, provider=None, model=None, topic=None, effort=No
         if topics.lifecycle(store, topic):
             raise Refused('This chat is closing or closed.')
         key = session_key(store, row['cwd'], topic)
-        if provider == 'opencode':
-            from . import opencode_accounts, opencode_subscription
-            problem = opencode_pick_problem(store)
-            if problem:
-                raise Refused(problem)
-            alias = opencode_accounts.active(store)
-            account = opencode_accounts.accounts(store)[alias]
-            label = ('OpenCode subscription (%s)' % account['model'] if opencode_subscription.is_subscription(account) else
-                     'OpenCode on account %s (%s)' % (alias, account['model']))
-            opencode_text = 'Chat %s agent: %s.' % (topic, label)
+    problem = chat.pick_problem(store)
+    if problem:
+        raise Refused(problem)
+    if topic is not None:
+        label = chat.pick_label and chat.pick_label(store)
+        if not chat.selects_model:
             model, effort = None, None
-        if provider == 'antigravity':
-            from .antigravity_parent import pick_problem
-            problem = pick_problem(store)
-            if problem:
-                raise Refused(problem)
         previous = store.get(key + '_selection') or {}
         if provider and (provider, model, effort) == tuple(previous.get(field) for field in (
                 'provider', 'model', 'effort')):
             if store.get(key + '_start_failed') is not None:
                 store.put(key + '_start_failed', None)
             return Result(True, ('Chat %s agent is already set to %s.' % (topic, label)
-                                 if provider == 'opencode' else
+                                 if chat.pick_label else
                                  'Chat %s agent is already set to this provider, model and thinking.' % topic),
                           {'topic': topic, 'selection': previous})
         revision = max(previous.get('revision', 0), store.get(key + '_selection_revision', 0)) + 1
@@ -782,14 +791,15 @@ def op_model_parent(store, ctx, provider=None, model=None, topic=None, effort=No
         for suffix in ('_selection_retry_at', '_selection_notice', '_start_failed'):
             if store.get(key + suffix) is not None:
                 store.put(key + suffix, None)
-        return Result(True, (opencode_text if provider == 'opencode' else 'Chat %s agent: %s %s · %s thinking.' % (
+        return Result(True, ('Chat %s agent: %s.' % (topic, label) if chat.pick_label else 'Chat %s agent: %s %s · %s thinking.' % (
             topic, provider, model or 'provider default', effort or 'default') if selection else
             'Chat %s agent: default provider, model and thinking.' % topic) +
             ' Active turns and native background tasks settle before a change. Worker settings stay unchanged.',
             {'topic': topic, 'selection': selection})
     if effort is not None:
         raise Refused('Supply topic for chat thinking, or use effort.parent for global parent thinking.')
-    if provider != 'opencode' and bool(provider) != bool(model):
+    model = model or chat.default_model()
+    if chat.selects_model and bool(provider) != bool(model):
         raise Refused('Supply both provider and model, or omit both for automatic parent selection.')
     selection = {'provider': provider, 'model': model} if provider else None
     if provider != (store.get('parent_selection') or {}).get('provider'):
@@ -931,7 +941,6 @@ def op_account_use(store, ctx, alias, topic=None, models=None, message=None):
         _change(store, 'claude_account_pick', picks_value({**account_picks(store), **dict.fromkeys(groups, alias)}))
         store.put('claude_pick_refresh_id', request_id)
         store.put('claude_pick_refresh', {'alias': alias, 'id': request_id, 'topic': ctx.topic, 'models': groups})
-        store.put('account_status_refresh_requested', time.time())
         return f'{display} is picked for {_PICK_SCOPES[models]}; its usage is being checked.'
     if not broker.signed_in(alias):
         raise Refused(f'{broker.label(alias)} is not signed in or is disabled. Sign it in or enable it first.')

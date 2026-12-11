@@ -1,17 +1,11 @@
 """Validate native session ids before using them in provider locks."""
 
 import re
-import uuid
+
+_UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+ID_PATTERN = {'claude': _UUID, 'codex': _UUID, 'antigravity': _UUID, 'opencode': r'ses_[0-9A-Za-z]{26}'}
 
 
 def valid(provider, session_id):
-    if not isinstance(session_id, str):
-        return False
-    if provider == 'opencode':
-        return re.fullmatch(r'ses_[0-9A-Za-z]{26}', session_id) is not None
-    if provider not in ('claude', 'codex', 'antigravity'):
-        return False
-    try:
-        return str(uuid.UUID(session_id)) == session_id
-    except ValueError:
-        return False
+    pattern = ID_PATTERN.get(provider)
+    return isinstance(session_id, str) and pattern is not None and re.fullmatch(pattern, session_id) is not None

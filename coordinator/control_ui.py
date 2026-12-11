@@ -1,10 +1,16 @@
 """Persisted Telegram menus. All mutations use the existing owner controls."""
 
+import asyncio
+from collections import namedtuple
+import hashlib
+from importlib import import_module
+import json
 import secrets
 import logging
 import re
 import time
 
+from .adapters import LABELS
 
 
 CANCEL_DATA = re.compile(r'envelope:(\d{1,18}):cancel\Z')
@@ -15,6 +21,9 @@ CARD_LIMIT = 4000
 PAGE = 8
 ACCOUNT_PAGE = 12
 BUTTON = 40
+LIVE_CARDS = 'account_live_cards'
+LIVE_DEBOUNCE_SECONDS = 30
+LIVE_DELIVERY_SECONDS = 15
 
 
 def _key(topic):
@@ -180,13 +189,92 @@ def control_report(store, topic, text, command, args, reply_to=None):
     if command == '/projects':
         return _projects(store, topic, reply_to, prefix, text=text)
     rows = [[_view('Accounts', 'accounts:0')]] if command == '/health' else []
-    emit(store, topic, (prefix + '\n\n' if prefix else '') + text, rows, reply_to,
-         where=' '.join([command] + [str(a) for a in args]))
+    where = ' '.join([command] + [str(a) for a in args])
+    text = (prefix + '\n\n' if prefix else '') + text
+    emit(store, topic, text, rows, reply_to, where=where)
+    if where == '/health':
+        _watch(store, topic, where, prefix, text, rows)
     return True
+
+
+def _digest(text, rows):
+    return hashlib.sha256(json.dumps([text, [[label for label, _ in row] for row in rows]]).encode()).hexdigest()
+
+
+def _watch(store, topic, where, prefix, text, rows):
+    """Ask for a fresh account read, at most once per LIVE_DEBOUNCE_SECONDS, and remember the card just
+    shown so `refresh_cards` can edit it when that read changes it."""
+    from .account_status import COMPLETED, REQUESTED
+    request = store.get(REQUESTED, 0) or 0
+    if time.time() - request >= LIVE_DEBOUNCE_SECONDS:
+        request = time.time()
+        store.put(REQUESTED, request)
+    cards = dict(store.get(LIVE_CARDS) or {})
+    cards.pop(topic, None)
+    if request > (store.get(COMPLETED, 0) or 0):
+        cards[topic] = {'outbox': (store.get(_key(topic), {}) or {}).get('outbox'), 'where': where,
+                        'prefix': prefix, 'request': request, 'digest': _digest(text, rows)}
+    store.put(LIVE_CARDS, cards)
+
+
+def _live(store, topic, where, prefix):
+    if where == '/health':
+        from .health import op_health_show
+        return (prefix + '\n\n' if prefix else '') + str(op_health_show(store, None)), [[_view('Accounts', 'accounts:0')]]
+    return _render(store, topic, where, prefix)
+
+
+def _refresh_cards(store, final):
+    """Edit each watched card whose account read finished, if it is still the topic's card and its text changed.
+    Return whether a card still waits for its first delivery."""
+    from .account_status import COMPLETED
+    completed = store.get(COMPLETED, 0) or 0
+    cards = dict(store.get(LIVE_CARDS) or {})
+    waiting = False
+    for topic, card in list(cards.items()):
+        if card['request'] > completed:
+            continue
+        state = store.get(_key(topic), {}) or {}
+        if state.get('outbox') != card['outbox'] or state.get('where') != card['where'] or state.get('pending'):
+            cards.pop(topic)
+            continue
+        row = store.db.execute('SELECT delivered,telegram_message FROM outbox WHERE id=?', (card['outbox'],)).fetchone()
+        if not row or not (row['delivered'] and row['telegram_message']):
+            if row and not final:
+                waiting = True
+            else:
+                cards.pop(topic)
+            continue
+        cards.pop(topic)
+        text, rows = _live(store, topic, card['where'], card['prefix'])
+        if _digest(text, rows) != card['digest']:
+            emit(store, topic, text, rows, where=card['where'], in_place=True)
+    store.put(LIVE_CARDS, cards)
+    return waiting
+
+
+async def refresh_cards(store):
+    """After an account read, edit the watched /accounts and /health cards in place, waiting a short time
+    for a card that Telegram has not received yet."""
+    deadline = time.monotonic() + LIVE_DELIVERY_SECONDS
+    while True:
+        final = time.monotonic() >= deadline
+        with store.db:
+            waiting = _refresh_cards(store, final)
+        if not waiting:
+            return
+        await asyncio.sleep(0.5)
 
 
 _MODEL_TITLES = {'worker': 'Worker model', 'codex': 'Codex model', 'coordinator': 'Coordinator model'}
 _MODEL_UNSET = {'worker': 'native default', 'codex': 'Codex CLI default', 'coordinator': 'service default'}
+_MODEL_PRESETS = {'codex': ((('GPT-6.2 Sol (default)', 'gpt-6.2-sol'), ('GPT-6 Luna', 'gpt-6-luna')),
+                            (('GPT-6 Astra', 'gpt-6-astra'), ('GPT-6.2 Astra', 'gpt-6.2-astra')))}
+_AccountKind = namedtuple('_AccountKind', 'accounts_key can_turn_off trashes_profile remove_card')
+_ACCOUNT_KINDS = {'claude': _AccountKind('accounts', True, False, None),
+                  'codex': _AccountKind('codex_accounts', True, False, None),
+                  'antigravity': _AccountKind('antigravity_accounts', False, True,
+                                              lambda store, alias: import_module('.antigravity_accounts', __package__).card(store, alias))}
 _ACCOUNT_BUTTONS = {'⚪': ('Sign in %s', 'account:'), '⚫': ('Turn on %s', 'account:'), None: ('Remove %s', 'remove:')}
 _SIGNIN_STATES = {'starting': 'starting', 'link': 'waiting for you to open the link',
                   'code': 'waiting for the code', 'checking': 'checking the sign-in',
@@ -340,8 +428,8 @@ def _registered(store, alias):
     from .controls import _ALIAS
     if not isinstance(alias, str) or not _ALIAS.fullmatch(alias):
         return None, None
-    for provider, key in (('claude', 'accounts'), ('codex', 'codex_accounts'), ('antigravity', 'antigravity_accounts')):
-        profile = (store.get(key, {}) or {}).get(alias)
+    for provider, kind in _ACCOUNT_KINDS.items():
+        profile = (store.get(kind.accounts_key, {}) or {}).get(alias)
         if isinstance(profile, dict):
             return provider, profile
     return None, None
@@ -356,15 +444,15 @@ def _account_view(store, alias):
     if not provider:
         return None
     label = _plain(signin_label(store, alias, provider))
-    name = {'claude': 'Claude', 'codex': 'ChatGPT', 'antigravity': 'Antigravity'}[provider]
+    name = LABELS[provider]
     if not account_authenticated(store, alias, provider):
         text = (f'{label} ({name}) is signed out.\n'
                 f'Sign in with the same {name} account to bring it back. Its alias, history and settings stay.\n'
-                'Remove takes it off this list. ' + ('Its profile folder goes to the Trash.' if provider == 'antigravity'
+                'Remove takes it off this list. ' + ('Its profile folder goes to the Trash.' if _ACCOUNT_KINDS[provider].trashes_profile
                                                      else 'Its folder stays on this Mac.'))
         return text, [[_operation('Sign in', 'account.add', 'accounts:0', alias=alias),
                        _view('Remove', 'remove:' + alias)]]
-    if provider != 'antigravity' and profile.get('enabled') is not True:
+    if _ACCOUNT_KINDS[provider].can_turn_off and profile.get('enabled') is not True:
         return (f"{label} ({name}) is signed in but turned off, so Torii doesn't use it.",
                 [[_operation('Turn on', 'account.enable', 'accounts:0', alias=alias)]])
     return None
@@ -376,13 +464,11 @@ def _remove_view(store, alias):
     if not provider:
         return None
     signed = account_authenticated(store, alias, provider)
-    detail = ''
-    if provider == 'antigravity' and signed:
-        from .antigravity_accounts import card
-        detail = card(store, alias) + '\n\n'
+    kind = _ACCOUNT_KINDS[provider]
+    detail = kind.remove_card(store, alias) + '\n\n' if kind.remove_card and signed else ''
     text = (detail + 'Remove %s from Torii? ' % _plain(signin_label(store, alias, provider))
             + ('New work moves to your other accounts. ' if signed else "It's signed out, so no work uses it. ")
-            + ('Its profile folder goes to the Trash.' if provider == 'antigravity' else
+            + ('Its profile folder goes to the Trash.' if kind.trashes_profile else
                "Its folder stays on this Mac and Torii won't re-add it on its own."))
     return text, [[_operation('Remove', 'account.remove', 'accounts:0', alias=alias)]]
 
@@ -541,11 +627,8 @@ def _model_view(store, role):
     if role not in _MODEL_TITLES:
         return None
     text = f'{_MODEL_TITLES[role]}: {_plain(_model_value(store, role))}\nChoose a model or enter its ID. Your provider checks model access.'
-    presets = ([[_operation('GPT-6.2 Sol (default)', 'model.codex', 'settings', model='gpt-6.2-sol'),
-                 _operation('GPT-6 Luna', 'model.codex', 'settings', model='gpt-6-luna')],
-                [_operation('GPT-6 Astra', 'model.codex', 'settings', model='gpt-6-astra'),
-                 _operation('GPT-6.2 Astra', 'model.codex', 'settings', model='gpt-6.2-astra')]] if role == 'codex' else
-               [[_operation('Opus 5.5', 'model.' + role, 'settings', model='claude-opus-5-5')]])
+    presets = [[_operation(label, 'model.' + role, 'settings', model=model) for label, model in row]
+               for row in _MODEL_PRESETS.get(role, ((('Opus 5.5', 'claude-opus-5-5'),),))]
     return text, presets + [[_input('Custom model', 'model:' + role)],
                   [_operation(_MODEL_UNSET[role][0].upper() + _MODEL_UNSET[role][1:], 'model.' + role, 'settings', model=None)]]
 
@@ -563,11 +646,23 @@ def _page(name):
 def view(store, topic, name, reply_to=None, prefix='', in_place=False):
     if name in ('models', 'delegation'):
         name = 'settings'
+    shown = _render(store, topic, name, prefix)
+    if shown is None:
+        return False
+    text, rows = shown
+    emit(store, topic, text, rows, reply_to, where=name, in_place=in_place)
+    if name.startswith('accounts:'):
+        _watch(store, topic, name, prefix, text, rows)
+    return True
+
+
+def _render(store, topic, name, prefix=''):
+    """A card's text and rows, or None when the name is not a card."""
     head, _, rest = name.partition(':')
     if head in ('accounts', 'secrets') and rest:
         page = _page(name)
         if page is None:
-            return False
+            return None
         shown = _accounts_view(store, page) if head == 'accounts' else _secrets_view(store, page)
     elif head == 'account' and rest:
         shown = _account_view(store, rest)
@@ -594,17 +689,16 @@ def view(store, topic, name, reply_to=None, prefix='', in_place=False):
         else:
             shown = 'Personal rules\n' + _readable(rules), []
     else:
-        return False
+        return None
     if shown is None:
-        return False
+        return None
     text, rows = shown
     back = _back_row(name)
     if back:
         rows = rows + [back]
     whole = name == 'policy'
     text = (prefix + '\n\n' if prefix else '') + (text if whole else clip(text, CARD_LIMIT))
-    emit(store, topic, text if whole else clip(text, 4096), rows, reply_to, where=name, in_place=in_place)
-    return True
+    return text if whole else clip(text, 4096), rows
 
 
 def prompt(store, topic, kind, reply_to=None, error='', in_place=False):

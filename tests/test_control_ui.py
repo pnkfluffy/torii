@@ -123,7 +123,7 @@ class ControlUITests(OnboardingFixture):
             'seven_day_fable': {'utilization': 99, 'resets_at': now + 3600}})
         self.send(2, '/accounts')
         text = self.latest()['text']
-        self.assertIn('🟢 personal@example.com: 9% (1h 59m) · 1%, Fable paused, back in 0h 59m', text)
+        self.assertIn('🟢 personal@example.com: 9% (1h 59m) · 1%', text.splitlines())
         self.assertNotIn('· next', text)
         self.assertNotIn('No Claude account can take work now.', text)
 
@@ -879,6 +879,75 @@ class ControlUITests(OnboardingFixture):
         self.assertIs(self.store.get('codex_accounts')['dave']['enabled'], True)
         self.assertIn('🟢 dave@example.com', self.latest()['text'])
 
+    def test_account_and_remove_cards_for_each_provider(self):
+        from coordinator import antigravity_accounts
+        from coordinator.control_ui import _account_view, _remove_view
+        self.account('cl-on', 'cl-on@example.com')
+        self.account('cl-out', 'cl-out@example.com', signed_in=False)
+        self.account('cl-off', 'cl-off@example.com', enabled=False)
+        self.codex('cx-on', 'cx-on@example.com')
+        self.codex('cx-out', 'cx-out@example.com', signed_in=False)
+        self.codex('cx-off', 'cx-off@example.com', enabled=False)
+        with self.store.db:
+            self.store.put('antigravity_accounts', {'ag-on': {}, 'ag-out': {}, 'ag-off': {'enabled': False}})
+            self.store.put('antigravity_account_status', {'ag-on': {'logged_in': True}, 'ag-off': {'logged_in': True}})
+        keep = "Its folder stays on this Mac and Torii won't re-add it on its own."
+        trash = 'Its profile folder goes to the Trash.'
+        signed_in = 'New work moves to your other accounts. '
+        signed_out = "It's signed out, so no work uses it. "
+
+        def out(label, name, ending):
+            return (f'{label} ({name}) is signed out.\nSign in with the same {name} account to bring it back. '
+                    f'Its alias, history and settings stay.\nRemove takes it off this list. {ending}')
+
+        def off(label, name):
+            return f"{label} ({name}) is signed in but turned off, so Torii doesn't use it."
+
+        expected = {
+            'cl-on': (None, 'Remove cl-on@example.com from Torii? ' + signed_in + keep),
+            'cl-out': (out('cl-out@example.com', 'Claude', 'Its folder stays on this Mac.'),
+                       'Remove cl-out@example.com from Torii? ' + signed_out + keep),
+            'cl-off': (off('cl-off@example.com', 'Claude'), 'Remove cl-off@example.com from Torii? ' + signed_in + keep),
+            'cx-on': (None, 'Remove cx-on@example.com from Torii? ' + signed_in + keep),
+            'cx-out': (out('cx-out', 'ChatGPT', 'Its folder stays on this Mac.'), 'Remove cx-out from Torii? ' + signed_out + keep),
+            'cx-off': (off('cx-off@example.com', 'ChatGPT'), 'Remove cx-off@example.com from Torii? ' + signed_in + keep),
+            'ag-on': (None, antigravity_accounts.card(self.store, 'ag-on') + '\n\nRemove ag-on from Torii? ' + signed_in + trash),
+            'ag-out': (out('ag-out', 'Antigravity', trash), 'Remove ag-out from Torii? ' + signed_out + trash),
+            'ag-off': (None, antigravity_accounts.card(self.store, 'ag-off') + '\n\nRemove ag-off from Torii? ' + signed_in + trash),
+        }
+        self.assertEqual(antigravity_accounts.card(self.store, 'ag-on'), 'Antigravity ag-on\nUsage has not been checked yet.')
+        for alias, (account, remove) in expected.items():
+            with self.subTest(alias=alias):
+                card = _account_view(self.store, alias)
+                if account is None:
+                    self.assertIsNone(card)
+                elif 'signed out' in account:
+                    self.assertEqual(card, (account, [[('Sign in', {'op': 'account.add', 'params': {'alias': alias},
+                                                                    'page': 'accounts:0'}),
+                                                       ('Remove', {'view': 'remove:' + alias})]]))
+                else:
+                    self.assertEqual(card, (account, [[('Turn on', {'op': 'account.enable', 'params': {'alias': alias},
+                                                                    'page': 'accounts:0'})]]))
+                self.assertEqual(_remove_view(self.store, alias), (remove, [[('Remove', {
+                    'op': 'account.remove', 'params': {'alias': alias}, 'page': 'accounts:0'})]]))
+
+    def test_worker_and_coordinator_model_presets(self):
+        from coordinator.control_ui import _model_view
+        for role, title, value, unset in (('worker', 'Worker model', 'opus', 'Native default'),
+                                          ('coordinator', 'Coordinator model', 'service default', 'Service default')):
+            with self.subTest(role=role):
+                self.assertEqual(_model_view(self.store, role), (
+                    f'{title}: {value}\nChoose a model or enter its ID. Your provider checks model access.',
+                    [[('Opus 5.5', {'op': 'model.' + role, 'params': {'model': 'claude-opus-5-5'}, 'page': 'settings'})],
+                     [('Custom model', {'input': 'model:' + role})],
+                     [(unset, {'op': 'model.' + role, 'params': {'model': None}, 'page': 'settings'})]]))
+        codex = [[(label, {'op': 'model.codex', 'params': {'model': model}, 'page': 'settings'}) for label, model in row]
+                 for row in ((('GPT-6.2 Sol (default)', 'gpt-6.2-sol'), ('GPT-6 Luna', 'gpt-6-luna')),
+                             (('GPT-6 Astra', 'gpt-6-astra'), ('GPT-6.2 Astra', 'gpt-6.2-astra')))]
+        self.assertEqual(_model_view(self.store, 'codex')[1][:2], codex)
+        self.assertIsNone(_model_view(self.store, 'opencode'))
+        self.assertIsNone(_model_view(self.store, 'antigravity'))
+
     def test_banked_resets_show_as_text_without_a_button(self):
         self.codex('dave', usage_allowed=False, resets_available=2)
         self.show('accounts:0')
@@ -935,6 +1004,77 @@ class ControlUITests(OnboardingFixture):
         self.assertEqual(self.labels(), ['Accounts'])
         self.click(3, 'Accounts')
         self.assertTrue(self.latest()['text'].startswith('**Accounts**'))
+
+    def finish_refresh(self, percent, delivery=None):
+        import asyncio
+        from coordinator import control_ui
+        status = dict(self.store.get('account_status'))
+        reset = status['work']['usage']['seven_day']['resets_at']
+        status['work'] = dict(status['work'], usage={'seven_day': {'utilization': percent, 'resets_at': reset}})
+        with self.store.db:
+            self.store.put('account_status', status)
+            self.store.put('account_status_refresh_completed', self.store.get('account_status_refresh_requested'))
+        with patch.object(control_ui, 'LIVE_DELIVERY_SECONDS', delivery if delivery is not None else 15):
+            asyncio.run(control_ui.refresh_cards(self.store))
+
+    def test_accounts_card_shows_cached_lines_then_edits_in_place_after_its_refresh(self):
+        self.account('work', 'work@example.com', usage={'seven_day': {'utilization': 10, 'resets_at': time.time() + 86400}})
+        self.send(2, '/accounts')
+        card = self.deliver()
+        self.assertIn('90%', card['text'])
+        requested = self.store.get('account_status_refresh_requested')
+        self.assertGreater(requested, self.store.get('account_status_refresh_completed', 0) or 0)
+        self.finish_refresh(55)
+        edit = self.latest()
+        self.assertEqual(edit['edit_message'], card['telegram_message'])
+        self.assertIn('45%', edit['text'])
+        self.assertNotIn('90%', edit['text'])
+        self.assertEqual(self.labels(edit), self.labels(card))
+        self.assertEqual(self.store.get('account_live_cards'), {})
+        self.deliver(edit)
+        self.click(3, 'Models ›', row=edit)
+        self.assertEqual(self.store.get('control_ui:' + TOPIC)['where'], 'settings')
+
+    def test_accounts_refresh_is_debounced_and_an_unchanged_card_is_not_edited(self):
+        self.account('work', 'work@example.com', usage={'seven_day': {'utilization': 10, 'resets_at': time.time() + 86400}})
+        self.send(2, '/accounts')
+        requested = self.store.get('account_status_refresh_requested')
+        self.send(3, '/accounts')
+        self.assertEqual(self.store.get('account_status_refresh_requested'), requested)
+        card = self.deliver()
+        count = self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0]
+        self.finish_refresh(10)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], count)
+        self.assertEqual(self.latest()['id'], card['id'])
+
+    def test_accounts_card_is_not_edited_after_the_owner_moves_on(self):
+        self.account('work', 'work@example.com', usage={'seven_day': {'utilization': 10, 'resets_at': time.time() + 86400}})
+        self.send(2, '/accounts')
+        self.deliver()
+        self.show('settings')
+        moved = self.deliver()
+        self.finish_refresh(55)
+        self.assertEqual(self.latest()['id'], moved['id'])
+        self.assertNotIn('45%', self.latest()['text'])
+
+    def test_an_undelivered_card_is_left_alone(self):
+        self.account('work', 'work@example.com', usage={'seven_day': {'utilization': 10, 'resets_at': time.time() + 86400}})
+        self.send(2, '/accounts')
+        card = self.latest()
+        self.finish_refresh(55, delivery=0)
+        self.assertEqual(self.latest()['id'], card['id'])
+        self.assertEqual(self.store.get('account_live_cards'), {})
+
+    def test_health_card_edits_in_place_after_its_refresh(self):
+        self.account('work', 'work@example.com', usage={'seven_day': {'utilization': 10, 'resets_at': time.time() + 86400}})
+        self.send(2, '/health')
+        card = self.deliver()
+        self.assertIn('90%', card['text'])
+        self.finish_refresh(55)
+        edit = self.latest()
+        self.assertEqual(edit['edit_message'], card['telegram_message'])
+        self.assertIn('45%', edit['text'])
+        self.assertEqual(self.labels(edit), ['Accounts'])
 
     def test_projects_card_buttons_depend_on_the_topic(self):
         self.send(2, '/projects')
