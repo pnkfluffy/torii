@@ -36,6 +36,8 @@ class RunControl:
         self._goal_sender = None
         self._closed = False
         self._receipts = {}
+        self._sends = []
+        self._sends_moved = asyncio.Event()
         self.stop_before_launch = False
 
     def begin_attempt(self):
@@ -89,13 +91,23 @@ class RunControl:
             return await asyncio.shield(self._receipts[message_id])
         future = asyncio.create_task(self._send(str(message_id), prompt, goal))
         self._receipts[message_id] = future
+        entry = (str(message_id), future)
+        self._sends.append(entry)
 
         def settled(done):
+            self._sends.remove(entry)
+            self._sends_moved.set()
+            self._sends_moved = asyncio.Event()
             if not done.cancelled() and done.exception() is None and done.result() in ('closed', 'unsupported'):
                 self._receipts.pop(message_id, None)
 
         future.add_done_callback(settled)
         return await asyncio.shield(future)
+
+    async def turn(self, message_id):
+        """Wait until every send accepted before this message's has ended, so a resent message keeps its place."""
+        while next((index for index, (sent, _) in enumerate(self._sends) if sent == message_id), 0):
+            await self._sends_moved.wait()
 
     async def _send(self, message_id, prompt, goal):
         while True:
@@ -156,6 +168,7 @@ class NativeProtocol:
         self.goal_after_turn = goal_after_turn
         self.goal_next = False
         self.turn_ended = asyncio.Event()
+        self.cut_off = set()
 
     async def wait_input_closed(self):
         try:
@@ -163,14 +176,21 @@ class NativeProtocol:
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    async def write(self, event):
+    async def write(self, event, guard=None):
         async with self.write_lock:
             if self.closed:
-                raise BrokenPipeError()
+                raise WriteRefused()
+            if guard is not None and not guard():
+                return False
             if self.persistent and event.get('method') == 'turn/start' and self.on_handoff:
                 self.on_handoff(event['id'])
             self.process.stdin.write((json.dumps(event) + '\n').encode())
-            await self.process.stdin.drain()
+            try:
+                await self.process.stdin.drain()
+            except asyncio.CancelledError:
+                if self.persistent and event.get('type') == 'user' and not getattr(self.process.stdin, 'unsent', False):
+                    self.cut_off.add(event['uuid'])
+                raise
             if self.persistent and event.get('type') == 'user' and self.on_handoff:
                 self.on_handoff(event['uuid'])
 
@@ -418,7 +438,13 @@ class NativeProtocol:
                     'input': [{'type': 'text', 'text': prompt}]})
                 return 'received' if response.get('turnId') == expected else 'uncertain'
             if self.persistent:
-                await asyncio.wait_for(self.write(self.user(message_id, prompt)), self.control.receipt_timeout)
+                try:
+                    await asyncio.wait_for(self._write_in_turn(message_id, prompt), self.control.receipt_timeout)
+                except asyncio.TimeoutError:
+                    if message_id in self.cut_off:
+                        self.cut_off.discard(message_id)
+                        return 'uncertain'
+                    return 'retry'
                 return 'received'
             wire_id = steer_wire(message_id)
             self.wires[wire_id] = message_id
@@ -435,8 +461,14 @@ class NativeProtocol:
                 self.finish_input()
         except RequestRejected:
             return 'closed' if self.terminal else 'unsupported'
+        except WriteRefused:
+            return 'closed'
         except (asyncio.TimeoutError, BrokenPipeError, ConnectionResetError, FileNotFoundError):
             return 'uncertain'
+
+    async def _write_in_turn(self, message_id, prompt):
+        await self.control.turn(message_id)
+        await self.write(self.user(message_id, prompt))
 
     async def _start_turn(self, message_id, prompt):
         response = await self.request('turn/start', {'threadId': self.session_id,
@@ -648,6 +680,8 @@ class NativeProtocol:
             scope = {'turn_id': turn['id']} if self.persistent else {}
             if turn.get('status') == 'completed':
                 return {'type': 'turn.completed', **scope}
+            if self.persistent and turn.get('status') == 'interrupted':
+                return {'type': 'turn.stopped', **scope}
             error = turn.get('error') or {}
             info = error.get('codexErrorInfo')
             name = next(iter(info), None) if isinstance(info, dict) else info
@@ -694,3 +728,7 @@ class NativeProtocol:
 
 class RequestRejected(Exception):
     pass
+
+
+class WriteRefused(BrokenPipeError):
+    """The protocol closed before this write handed any byte to the child, so the child never read it."""

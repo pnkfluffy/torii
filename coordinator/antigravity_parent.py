@@ -14,8 +14,9 @@ import re
 import time
 import uuid
 
-from . import antigravity_accounts, antigravity_runtime, native_ids, parent_replies, parent_state, problems, reactions
+from . import memory, antigravity_accounts, antigravity_runtime, native_ids, parent_replies, parent_state, parent_streams, problems, reactions, stream_stops
 from .acp_protocol import AcpProtocol
+from .claude_settings import PSTACK, plugin_switches, pstack_skills
 from .native_protocol import RunControl
 from .opencode_parent import AcpParentSession, mcp_servers as torii_servers, ready_path, wait_mcp_ready
 from .policy import chat_policy
@@ -137,10 +138,11 @@ class AntigravityParentSession(AcpParentSession):
         self._unread_reattach_events = self._sending = 0
         self.last_turn_at = 0
         self.error = {}
+        self.stream = parent_streams.Stream(self)
 
     @classmethod
     async def start(cls, store, runner, cwd, model, instructions, mcp_config=None,
-                    on_turn=None, receipt_timeout=30, topic=None):
+                    on_turn=None, receipt_timeout=30, topic=None, observer=None):
         from .parent import session_key
         runner = runner if isinstance(runner, ProviderRunner) else ProviderRunner(store.directory, binaries=runner)
         key = session_key(store, cwd, topic)
@@ -152,6 +154,7 @@ class AntigravityParentSession(AcpParentSession):
         if client_key in parent_state._active_clients:
             raise BlockingIOError('Coordinator already has an attached client')
         session = cls(store, runner, on_turn, receipt_timeout, key)
+        session.stream.observer = observer
         agent = parent_state.effective_agent(store, key, 'antigravity')
         recovery = store.get(key + '_antigravity_executor_retry') or {}
         if recovery.get('stage') == 'host' and not recovery.get('checked'):
@@ -160,8 +163,11 @@ class AntigravityParentSession(AcpParentSession):
                 store.put(key + '_antigravity_executor_retry', dict(recovery, checked=True))
         alias = account(store, key, agent['model'])
         binary = antigravity_accounts.binary(store)
-        prompt = instructions + '\nCurrent usage policy:\n' + chat_policy(store, key)
         session.usage_policy = chat_policy(store, key)
+        prompt = f'{instructions}\nCurrent usage policy:\n{session.usage_policy}' + memory.parent_instructions(store, topic)
+        skills = pstack_skills(store) if plugin_switches(store, topic).get(PSTACK) else None
+        if skills:
+            prompt += '\n' + antigravity_runtime.skills_pointer(skills)
         session.session_id = store.get(key + '_session')
         if session.session_id and not native_ids.valid('antigravity', session.session_id):
             raise ValueError('Invalid Antigravity parent session ID')
@@ -207,7 +213,6 @@ class AntigravityParentSession(AcpParentSession):
                     if session.session_id and saved.get('account') != alias:
                         session.session_id = None
                     session.account_alias, session.model = alias, agent['model']
-                    servers = torii_servers(store, topic, session.root / ('mcp-ready-' + uuid.uuid4().hex)) + shared
                     meta = {'antigravity': {'systemPrompt': {'append': prompt}}}
                     spec = {'argv': antigravity_runtime.argv(antigravity_accounts.check_binary(binary), cwd),
                             'cwd': str(cwd), 'env': antigravity_accounts.worker_environment(
@@ -215,8 +220,10 @@ class AntigravityParentSession(AcpParentSession):
                             'provider': 'antigravity', 'fresh': not session.session_id, 'account': alias,
                             'locks': ['coordinator-' + key] + (['antigravity-' + session.session_id]
                                                                if session.session_id else [])}
-                    if not await parent_state.launch(session, spec, digest, private={'scrub': scrub.forms}):
+                    authority = await parent_state.launch(session, spec, digest, private={'scrub': scrub.forms})
+                    if not authority:
                         return None
+                    servers = torii_servers(store, topic, session.root / ('mcp-ready-' + uuid.uuid4().hex), authority) + shared
                     fresh = not session.session_id
                     healthy = True
                 session.transcript_path = str(session.process.directory / 'writes.jsonl')
@@ -226,6 +233,7 @@ class AntigravityParentSession(AcpParentSession):
                                       steer_prompt=False, continue_prompt=None)
                     session.protocol = AcpProtocol(adapter, session.process, session.control, session.session_id,
                         session._observe_session, reattaching=bool(attached), persistent=True, mcp_servers=servers,
+                        on_written=session._prompt_written, stops=session._stops,
                         on_prompt=session._prompt_started, text_limit=None, separate_prompt=session._separate_prompt,
                         session_meta=meta)
                     if attached:
@@ -295,13 +303,13 @@ class AntigravityParentSession(AcpParentSession):
                 tokens[name] = tokens.get(name, 0) + value
         self.store.put(self.key + '_antigravity', dict(saved, tokens=tokens))
 
-    def _retry_executor(self, rows):
+    def _retry_executor(self, turn, rows):
         key = self.key + '_antigravity_executor_retry'
         saved = self.store.get(key) or {}
         same_model = (saved.get('account'), saved.get('model')) == (self.account_alias, self.model)
         stage = {'host': 'session', 'session': 'exhausted'}.get(saved.get('stage') if same_model else None, 'host')
         enabled = bool(rows) and parent_state.topic_enabled(self.store, self.key)
-        with self.store.db:
+        with self.store.transaction():
             problems.record(self.store, 'coordinator', 'antigravity-executor-error',
                             'model=%s recovery=%s' % (self.model, stage), every=300,
                             topic=parent_state.key_topic(self.store, self.key), scope=(self.key, stage))
@@ -314,6 +322,7 @@ class AntigravityParentSession(AcpParentSession):
             self._turn_rows -= rows
             self.store.put(self.key + '_turn', sorted(self._turn_rows))
             self.store.requeue_messages(rows)
+            parent_replies.abandoned(self, turn)
         self.stale = True
         return True
 
@@ -349,6 +358,11 @@ class AntigravityParentSession(AcpParentSession):
                 with self.store.db:
                     reactions.parent_tools(self.store, self._prompt_rows(),
                         [{'type': 'tool_use', 'name': 'mcp__torii__' + match[1]}])
+        elif kind == 'turn.stopped' and not replay or kind == 'turn.completed' and event.get('failure') and not replay and (
+                stream_stops.stopping(self.store, self.host_id, event['turn_id'])):
+            self._stopped(event)
+            if event.get('failure'):
+                self._apply_event(dict(event, messages=[]))
         elif kind == 'turn.completed':
             turn, wires = event['turn_id'], event['messages']
             rows = {row for wire in wires for row in self._rows.get(wire, ())}
@@ -361,7 +375,7 @@ class AntigravityParentSession(AcpParentSession):
             capacity = failure == 'overloaded'
             active = not replay and not self._stopping
             rerun = active and not event['used_tools']
-            retry = executor and rerun and self._retry_executor(rows)
+            retry = executor and rerun and self._retry_executor(turn, rows)
             capacity_retry = capacity and rerun and bool(rows) and self._retry_capacity(turn, rows)
             if capacity_retry:
                 for wire in wires:
@@ -386,6 +400,9 @@ class AntigravityParentSession(AcpParentSession):
                 if not replay:
                     self._count(event.get('usage'))
                 if not (retry or capacity_retry):
+                    if requeue and not replay:
+                        parent_replies.abandoned(self, turn)
+                        parent_state.refuse_turn(self, rows)
                     self._track(self._turn_rows - rows)
             self._rows = {wire: members for wire, members in self._rows.items() if members.isdisjoint(rows)}
             self.busy = self.turn_open = bool(self._turn_rows)
@@ -419,7 +436,7 @@ class AntigravityParentSession(AcpParentSession):
                     return
                 if self._unread_reattach_events:
                     self._unread_reattach_events -= 1
-                event = self.protocol.handle(json.loads(raw))
+                event = self.stream.acp(self.protocol, json.loads(raw))
                 if event is not None:
                     self._apply_event(event)
                 if self.idle() and self.movable():

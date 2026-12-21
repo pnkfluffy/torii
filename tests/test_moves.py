@@ -48,13 +48,13 @@ class MoveRuleTests(unittest.TestCase):
         return SimpleNamespace(default_model=lambda: provider + '-default',
                                capacity=lambda model: provider not in self.out)
 
-    def worker(self, provider='claude', model='claude-opus-5-5', fresh=1, session=None, routed_from=None):
+    def worker(self, provider='claude', model='claude-opus-5-5', fresh=1, session=None, routed_from=None, effort='medium'):
         now = time.time()
         with self.store.db:
             cursor = self.store.db.execute(
-                'INSERT INTO workers(task,topic,provider,prompt,model,fresh,session,routed_from,created,updated) '
-                'VALUES (?,?,?,?,?,?,?,?,?,?)', (self.task['id'], '1:2', provider, 'Brief', model, fresh, session,
-                                                 routed_from, now, now))
+                'INSERT INTO workers(task,topic,provider,prompt,model,effort,fresh,session,routed_from,created,updated) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?,?)', (self.task['id'], '1:2', provider, 'Brief', model, effort, fresh, session,
+                                                    routed_from, now, now))
         return self.row(cursor.lastrowid)
 
     def row(self, worker_id):
@@ -72,13 +72,13 @@ class MoveRuleTests(unittest.TestCase):
         self.assertIsNone(self.route(worker))
         self.out.add('claude')
         entry = moves.next_route(self.pool, worker, self.store.task_get(self.task['id']))
-        self.assertEqual(moves.text(entry), 'codex/gpt-6.2-sol')
+        self.assertEqual(moves.text(entry), 'codex/gpt-6.3-astra')
         self.assertTrue(moves.move(self.pool, worker, entry))
         moved = self.row(worker['id'])
         self.assertEqual((moved['provider'], moved['model'], moved['session'], moved['fresh'], moved['prompt'],
                           moved['status'], moved['routed_from']),
-                         ('codex', 'gpt-6.2-sol', None, 1, 'Brief', 'queued', 'claude/claude-opus-5-5'))
-        self.assertIn('Claude is out; worker %d runs on ChatGPT gpt-6.2-sol.' % worker['id'],
+                         ('codex', 'gpt-6.3-astra', None, 1, 'Brief', 'queued', 'claude/claude-opus-5-5'))
+        self.assertIn('Claude is out; worker %d runs on ChatGPT gpt-6.3-astra.' % worker['id'],
                       self.store.task_get(self.task['id'])['notes'])
         self.assertEqual(self.notices(), [])
         self.out.discard('claude')
@@ -98,7 +98,7 @@ class MoveRuleTests(unittest.TestCase):
         fresh = self.worker(provider=provider, model=None)
         started = self.worker(provider=provider, model=None, fresh=0, session='session-1')
         self.assertEqual([moves.text(entry) for entry in moves.chain(self.store, fresh)],
-                         [provider, 'claude/claude-opus-5-5', 'codex/gpt-6.2-sol'])
+                         [provider, 'claude/claude-opus-5-5', 'codex/gpt-6.3-astra'])
         self.assertIsNone(self.route(fresh))
         self.assertIsNone(self.route(started, failed=True))
         self.out.add(provider)
@@ -110,12 +110,35 @@ class MoveRuleTests(unittest.TestCase):
         self.assertEqual((moved['provider'], moved['session'], moved['fresh'], moved['prompt']),
                          ('claude', None, 1, moves.HANDOFF + 'Brief'))
         self.out.add('claude')
-        self.assertEqual(self.route(fresh), 'codex/gpt-6.2-sol')
+        self.assertEqual(self.route(fresh), 'codex/gpt-6.3-astra')
         self.store.put(provider + '_enabled', False)
         self.assertIsNone(self.route(fresh))
         self.out = {'claude', 'codex'}
         chains = [moves.chain(self.store, self.worker(provider=provider)) for provider in ('claude', 'codex')]
         self.assertEqual({entry['provider'] for entries in chains for entry in entries}, {'claude', 'codex'})
+
+    def test_persistent_codex_worker_never_leaks_persistent_on_fallback_moves(self):
+        from coordinator import routing
+        cases = (
+            ({'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high'}, 'high'),
+            ({'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'medium'}, 'medium'),
+            ({'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': None}, 'high'),
+            ({'provider': 'antigravity', 'model': 'model-a', 'effort': None}, 'high'),
+            ({'provider': 'codex', 'model': 'gpt-6-luna', 'effort': None}, 'high'),
+            ({'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': None}, 'persistent'),
+        )
+        for entry, expected_effort in cases:
+            with self.subTest(target=entry):
+                worker = self.worker(provider='codex', model='gpt-6.3-astra', effort='persistent')
+                self.assertTrue(moves.move(self.pool, worker, entry))
+                moved = self.row(worker['id'])
+                self.assertEqual(moved['effort'], expected_effort)
+        with patch('coordinator.routing.routes', lambda store, topic=None: {
+                'general': [routing.parse('codex/gpt-6.3-astra@persistent')]}):
+            entries = moves.chain(self.store, {'provider': 'codex', 'model': 'gpt-6.3-astra',
+                                               'kind': 'general', 'routed_from': 'codex/gpt-6.3-astra'})
+            claude_tail = next(item for item in entries if item['provider'] == 'claude')
+            self.assertEqual(claude_tail, {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high'})
 
     def test_a_started_worker_stays_on_its_provider_while_another_account_of_it_has_capacity(self):
         self.store.put('antigravity_enabled', True)
@@ -146,9 +169,11 @@ class MoveRuleTests(unittest.TestCase):
         returned = self.worker(provider='codex', model='gpt-6.2-sol', fresh=0, session='thread-1',
                                routed_from='claude/claude-opus-5-5')
         self.assertIsNone(self.route(returned))
-        self.out.add('claude')
-        self.assertEqual(self.route(started, failed=True), 'codex/gpt-6.2-sol')
-        self.assertEqual(self.route(started), 'codex/gpt-6.2-sol')
+        self.out.add('codex')
+        self.assertEqual(self.route(returned), 'claude/claude-opus-5-5')
+        self.out = {'claude'}
+        self.assertEqual(self.route(started, failed=True), 'codex/gpt-6.3-astra')
+        self.assertEqual(self.route(started), 'codex/gpt-6.3-astra')
 
     def test_a_handoff_with_no_handoff_file_keeps_the_text_from_the_spawn(self):
         worker = self.worker(fresh=0, session='session-1')
@@ -288,7 +313,7 @@ class RunningWorkerTests(unittest.IsolatedAsyncioTestCase):
             async def run(self, provider, prompt, cwd, session, **options):
                 test.launches.append({'provider': provider, 'prompt': prompt, 'session': session,
                                       'fresh': options['fresh'], 'model': options['model'],
-                                      'instructions': options['instructions']})
+                                      'effort': options['effort'], 'instructions': options['instructions']})
                 if provider in test.limited:
                     session = session or 'native-1'
                     options['on_session'](session)
@@ -316,14 +341,14 @@ class RunningWorkerTests(unittest.IsolatedAsyncioTestCase):
         first, second = self.launches
         self.assertEqual((first['provider'], first['prompt'], first['fresh']), ('claude', 'Brief', True))
         self.assertEqual((second['provider'], second['model'], second['session'], second['fresh']),
-                         ('codex', 'gpt-6.2-sol', None, True))
+                         ('codex', 'gpt-6.3-astra', None, True))
         self.assertEqual(second['prompt'], moves.HANDOFF + 'Brief' + STEER_SEPARATOR + 'Also update the docs.')
         self.assertIn('Job handoff at spawn:\ngoal: ship the fix\nnext step: run the tests\n', second['instructions'])
         self.assertIn(str(results), second['instructions'])
         moved = self.row()
         self.assertEqual((moved['provider'], moved['session'], moved['status'], moved['routed_from']),
                          ('codex', 'thread-1', 'done', 'claude/claude-opus-5-5'))
-        self.assertIn('Claude is out; worker %d runs on ChatGPT gpt-6.2-sol.' % self.worker,
+        self.assertIn('Claude is out; worker %d runs on ChatGPT gpt-6.3-astra.' % self.worker,
                       self.store.task_get(self.task['id'])['notes'])
 
     async def test_a_running_worker_on_a_provider_that_no_list_names_moves_out_from_a_handoff(self):
@@ -360,6 +385,22 @@ class RunningWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.service.workers.can_move(waiting))
         self.out.discard('codex')
         self.assertTrue(self.service.workers.can_move(waiting))
+
+    async def test_running_persistent_codex_worker_falls_back_to_claude_without_leaking_persistent(self):
+        with self.store.db:
+            worker = self.store.db.execute(
+                'INSERT INTO workers(task,topic,provider,prompt,cwd,model,effort,created,updated) '
+                'VALUES (?,?,?,?,?,?,?,?,?)',
+                (self.task['id'], '1:2', 'codex', 'Brief', str(self.root), 'gpt-6.3-astra', 'persistent', 1.0, 1.0)).lastrowid
+        self.service.workers.codex_accounts = SimpleNamespace(
+            managed=lambda: True, automatic=lambda: True,
+            run=lambda run, provider, prompt, cwd, session, notice_topic=None, **options: run(provider, prompt, cwd, session, **options))
+        self.limited, self.out = {'codex'}, set()
+        self.launches.clear()
+        await self.service.workers.run(self.service.workers.get(worker), self.store.topic('1:2'))
+        self.assertEqual([(item['provider'], item['model'], item['effort']) for item in self.launches],
+                         [('codex', 'gpt-6.3-astra', 'persistent'), ('claude', 'claude-opus-5-5', 'high')])
+        self.assertEqual(self.service.workers.get(worker)['effort'], 'high')
 
 
 if __name__ == '__main__':

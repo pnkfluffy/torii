@@ -496,6 +496,7 @@ sys.stdin.read()
             environment = patch.dict(os.environ, INVOCATION_ID='test', PATH=str(self.root) + ':' + os.environ['PATH'])
             environment.start()
             self.addCleanup(environment.stop)
+            os.environ.pop('PYTHON_CPU_COUNT', None)
         store = Store(self.state)
         self.add_named_account(store)
         with store.db:

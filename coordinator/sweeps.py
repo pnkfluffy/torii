@@ -121,10 +121,10 @@ def run(store, sweep, items, action, *, area='cleanup', key=str, refs=None, limi
     return ran
 
 
-async def arun(store, sweep, items, action, *, area='cleanup', key=str, refs=None, limit=None, deadline=None):
-    """`run` for an action that may be a coroutine function."""
+async def arun(store, sweep, items, action, *, area='cleanup', key=str, refs=None, deadline=None):
+    """`run` without a limit, for an action that may be a coroutine function."""
     ran = []
-    for item in _due(store, sweep, items, key, limit, deadline):
+    for item in _due(store, sweep, items, key, None, deadline):
         ran.append(item)
         error = None
         try:

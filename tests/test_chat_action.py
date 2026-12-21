@@ -113,6 +113,38 @@ class TypingIndicatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
         self.assertEqual(dict(self.store.db.execute('SELECT * FROM messages WHERE id=?', (message,)).fetchone()), before)
 
+    async def test_a_live_upload_replaces_typing_and_outlasts_the_turn(self):
+        message = self.start_turn(TOPIC)
+        self.start_turn(OTHER, telegram=502)
+        telegram = FakeTelegram()
+        telegram.uploads = {(-10042, 4): ['upload_video']}
+        changes = self.store.db.total_changes
+
+        def step(tick):
+            if tick == 1:
+                with self.store.db:
+                    finish_turn(self.store, [message])
+                changes_after_finish.append(self.store.db.total_changes)
+            if tick == 2:
+                telegram.uploads.clear()
+
+        changes_after_finish = []
+        await self.run_ticks(telegram, 3, step)
+        self.assertEqual([(params.get('message_thread_id'), params['action']) for _, params in telegram.calls],
+                         [(4, 'upload_video'), (5, 'typing'), (5, 'typing'), (4, 'upload_video'), (5, 'typing')])
+        self.assertEqual(self.store.db.total_changes, changes_after_finish[0])
+        self.assertGreater(changes_after_finish[0], changes)
+
+    async def test_an_upload_without_a_turn_is_shown_and_backs_off_on_a_flood_limit(self):
+        telegram = FakeTelegram({0: TelegramError(429, retry_after=9)})
+        telegram.uploads = {(-10042, 0): ['upload_photo'], (-10042, 5): ['upload_document']}
+        changes = self.store.db.total_changes
+        with self.assertLogs('coordinator.chat_action', 'INFO'):
+            await self.run_ticks(telegram, 2)
+        self.assertEqual(telegram.calls, [('sendChatAction', {'chat_id': -10042, 'action': 'upload_photo'})] * 2)
+        self.assertEqual(self.sleeps, [9, 9])
+        self.assertEqual(self.store.db.total_changes, changes)
+
     async def test_idle_topics_get_no_typing(self):
         telegram = FakeTelegram()
         await self.run_ticks(telegram, 2)

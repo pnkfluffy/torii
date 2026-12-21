@@ -631,10 +631,6 @@ class WorkerStorage:
                                              ((key,) for key in (repository_key, roots_key)))
                     self.store.host_logs_changed(worker=worker_id)
             sweeps.succeeded(self.store, SWEEP, worker_id)
-            worker = self.worker(worker_id)
-            if not pending and worker['status'] in FINAL:
-                from .scratch_worktrees import retire
-                await retire(self.store, worker['task'])
         except Exception as error:
             self.failed(worker_id, error)
 

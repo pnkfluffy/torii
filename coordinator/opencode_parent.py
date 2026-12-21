@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 
-from . import native_ids, opencode_accounts, opencode_subscription, opencode_recovery, opencode_runtime, parent_replies, parent_state, problems, reactions
+from . import memory, mcp_authority, native_ids, opencode_accounts, opencode_subscription, opencode_recovery, opencode_runtime, parent_replies, parent_state, parent_streams, problems, reactions, stream_stops
 from .acp_protocol import AcpProtocol
 from .native_protocol import RunControl
 from .policy import chat_policy
@@ -26,14 +26,15 @@ from .scrub import Scrubber
 MCP_READY_SECONDS = 30
 
 
-def mcp_servers(store, topic, ready):
+def mcp_servers(store, topic, ready, authority=None):
     defaults = {name: str(Path.home() / folder) if folder is not None else tempfile.gettempdir()
                 for name, (_, folder) in opencode_runtime.PRIVATE_FOLDERS.items()}
     return [{'name': 'torii', 'command': sys.executable,
              'args': [str(Path(__file__).resolve().parents[1] / 'scripts' / 'torii-cli.py'), '--state-dir', str(store.directory), 'mcp', '--topic=' + topic],
              'env': [{'name': 'PYTHONPATH', 'value': str(Path(__file__).resolve().parents[1])},
                      {'name': 'TORII_MCP_READY', 'value': str(ready)},
-                     *[{'name': name, 'value': os.environ.get(name) or value} for name, value in defaults.items()]]}]
+                     *[{'name': name, 'value': os.environ.get(name) or value} for name, value in defaults.items()],
+                     *([{'name': mcp_authority.NAME, 'value': authority}] if authority else [])]}]
 
 
 def ready_path(servers):
@@ -90,6 +91,36 @@ class AcpParentSession:
     def _prompt_started(self, turn, wires):
         parent_replies.started(self, turn, {row for wire in wires for row in self._rows.get(wire, ())})
 
+    def _prompt_written(self, turn, wires):
+        self.stream.bind(turn)
+        self.stream.confirm(turn, {row for wire in wires for row in self._rows.get(wire, ())})
+
+    def _stops(self, request):
+        return stream_stops.stopped_turn(self.store, self.host_id, request)
+
+    def interruptible(self, stop):
+        return not self.closed and self.protocol is not None and self.protocol.outstanding(stop.turn)
+
+    async def interrupt(self, stop):
+        return await self.protocol.interrupt(stop.turn, stop.interrupt)
+
+    def interrupt_written(self, stop):
+        return stream_stops.journaled(self.process, lambda event: event.get('method') == 'session/cancel' and (
+            (event.get('params') or {}).get('_meta') or {}).get('toriiStop') == stop.interrupt)
+
+    def _stopped(self, event):
+        """The prompt the owner stopped ended cancelled: settle it once, and keep the session for the next prompt."""
+        rows = {row for wire in event['messages'] for row in self._rows.get(wire, ())}
+        with self.store.db:
+            parent_replies.stopped(self.store, self.host_id, event['turn_id'])
+            parent_streams.drop(self, event['turn_id'])
+            reactions.finish_turn(self.store, rows)
+            self._track(self._turn_rows - rows)
+        self._rows = {wire: members for wire, members in self._rows.items() if members.isdisjoint(rows)}
+        self.busy = self.turn_open = bool(self._turn_rows)
+        self._recovery_uncertain = False
+        self.last_turn_at = time.monotonic()
+
     def _separate_prompt(self, wire):
         return self.store.db.execute('SELECT 1 FROM messages WHERE id=? AND batch_id IS NOT NULL',
                                      (wire,)).fetchone() is not None
@@ -132,7 +163,7 @@ class AcpParentSession:
             await parent_state.retire(self)
         await self._monitor_task
 
-    async def detach(self):
+    async def detach(self, deadline=None):
         self._stopping = True
         self.control.close()
         self._monitor_task.cancel()
@@ -171,10 +202,11 @@ class OpenCodeParentSession(AcpParentSession):
         self._unread_reattach_events = self._sending = 0
         self.last_turn_at = 0
         self.error = {}
+        self.stream = parent_streams.Stream(self)
 
     @classmethod
     async def start(cls, store, runner, cwd, model, instructions, mcp_config=None,
-                    on_turn=None, receipt_timeout=30, topic=None):
+                    on_turn=None, receipt_timeout=30, topic=None, observer=None):
         from .parent import session_key
         runner = runner if isinstance(runner, ProviderRunner) else ProviderRunner(store.directory, binaries=runner)
         key = session_key(store, cwd, topic)
@@ -186,6 +218,7 @@ class OpenCodeParentSession(AcpParentSession):
         if client_key in parent_state._active_clients:
             raise BlockingIOError('Coordinator already has an attached client')
         session = cls(store, runner, on_turn, receipt_timeout, key)
+        session.stream.observer = observer
         alias = opencode_accounts.active(store)
         unavailable = None
         try:
@@ -196,8 +229,8 @@ class OpenCodeParentSession(AcpParentSession):
                 raise
         account = opencode_accounts.accounts(store).get(alias) or {}
         binary = opencode_accounts.binary(store)
-        prompt = instructions + '\nCurrent usage policy:\n' + chat_policy(store, key)
         session.usage_policy = chat_policy(store, key)
+        prompt = f'{instructions}\nCurrent usage policy:\n{session.usage_policy}' + memory.parent_instructions(store, topic)
         session.session_id = store.get(key + '_session')
         if session.session_id and not native_ids.valid('opencode', session.session_id):
             raise ValueError('Invalid OpenCode parent session ID')
@@ -235,10 +268,7 @@ class OpenCodeParentSession(AcpParentSession):
                     session._turn_rows = set(store.get(key + '_turn') or [])
                     session._rows = {str(anchor): members for anchor, members in
                                      message_row_groups(store, session._turn_rows).items()}
-                    journaled = {int(row) for event in journal if event.get('method') == 'session/prompt'
-                                 for part in event['params'].get('prompt', [])
-                                 for row in re.findall(r'\bmessage=(\d+) kind=', part.get('text', ''))}
-                    queued = session._turn_rows - journaled
+                    queued = session._turn_rows - session._written_rows(journal)
                     store.requeue_messages(queued)
                     session._track(session._turn_rows - queued)
                     fresh = creation is not None and creation['method'] == 'session/new'
@@ -253,21 +283,23 @@ class OpenCodeParentSession(AcpParentSession):
                     opencode_runtime.write_private(session.root / 'instructions.md', prompt.encode())
                     opencode_runtime.write_parent_config(session.root, account, opencode_accounts.account_home(alias) / 'key',
                                                          cwd, session.root / 'instructions.md', entries)
-                    servers = mcp_servers(store, topic, session.root / ('mcp-ready-' + uuid.uuid4().hex))
                     spec = {'argv': opencode_runtime.argv(binary, cwd), 'cwd': str(cwd),
                             'env': opencode_runtime.parent_environment(session.root, os.environ), 'provider': 'opencode',
                             'fresh': not session.session_id,
                             'locks': ['coordinator-' + key] + (['opencode-' + session.session_id] if session.session_id else []),
                             'account': alias}
-                    if not await parent_state.launch(session, spec, digest, private={'scrub': scrub.forms}):
+                    authority = await parent_state.launch(session, spec, digest, private={'scrub': scrub.forms})
+                    if not authority:
                         return None
+                    servers = mcp_servers(store, topic, session.root / ('mcp-ready-' + uuid.uuid4().hex), authority)
                     fresh = not session.session_id
                     healthy = True
                 parent_state._active_clients.add(client_key)
                 if healthy:
                     session.protocol = AcpProtocol(opencode_runtime.parent_adapter(session._problem, session.error),
                         session.process, session.control, session.session_id, session._observe_session,
-                        reattaching=bool(attached), persistent=True, mcp_servers=servers,
+                        reattaching=bool(attached), persistent=True, mcp_servers=servers, on_written=session._prompt_written,
+                        stops=session._stops,
                         on_prompt=session._prompt_started, text_limit=None, separate_prompt=session._separate_prompt)
                     session.protocol.background = None
                     if attached:
@@ -312,6 +344,13 @@ class OpenCodeParentSession(AcpParentSession):
             parent_state._active_clients.discard(client_key)
             raise
 
+    @staticmethod
+    def _written_rows(journal):
+        """Rows whose prompt the host journal shows written. Each prompt write follows the provider-error reset."""
+        return {int(row) for event in journal if event.get('method') == 'session/prompt'
+                for part in event['params'].get('prompt', [])
+                for row in re.findall(r'\bmessage=(\d+) kind=', part.get('text', ''))}
+
     def _observe_session(self, sid):
         if not native_ids.valid('opencode', sid) or self.session_id and sid != self.session_id:
             raise RuntimeError('Provider changed the OpenCode parent session ID')
@@ -334,6 +373,8 @@ class OpenCodeParentSession(AcpParentSession):
                 with self.store.db:
                     reactions.parent_tools(self.store, self._prompt_rows(),
                         [{'type': 'tool_use', 'name': 'mcp__torii__' + name[len('torii_'):]}])
+        elif kind == 'turn.stopped' and not replay:
+            self._stopped(event)
         elif kind == 'turn.completed':
             rows = {row for wire in event['messages'] for row in self._rows.get(wire, ())}
             failure = event.get('failure')
@@ -372,7 +413,7 @@ class OpenCodeParentSession(AcpParentSession):
                     return
                 if self._unread_reattach_events:
                     self._unread_reattach_events -= 1
-                event = self.protocol.handle(json.loads(raw))
+                event = self.stream.acp(self.protocol, json.loads(raw))
                 if event is not None:
                     self._apply_event(event)
                 if self.idle() and self.movable():
@@ -385,8 +426,9 @@ class OpenCodeParentSession(AcpParentSession):
         finally:
             if not self._stopping and not self.rejected and not self.protocol.failure:
                 self._failure = self._failure or 'disconnected'
-            if self.protocol.failure not in (None, 'owner_stopped'):
-                self._failure = self.protocol.failure
+            if (self.protocol.failure not in (None, 'owner_stopped') or self._failure == 'disconnected' and
+                    self._turn_rows & self._written_rows([json.loads(line) for line in self.process.written_lines()])):
+                self._failure = self.protocol.failure or self._failure
                 self._provider_error = opencode_runtime.parent_error(self.root, self.session_id) or {}
                 self._failure = opencode_recovery.classify(self._provider_error, self._failure)
                 if self._provider_error:
@@ -465,7 +507,7 @@ class OpenCodeParentSession(AcpParentSession):
 
     def transcript_receipts(self, path, rows):
         return opencode_runtime.parent_receipts(Path(path).parents[2], self.session_id, rows,
-                                                all_sessions=not self.switched)
+                                                earlier=() if self.switched else opencode_recovery.written(self.store, rows))
 
     def _settle(self, rows):
         parent_state.settle(self.store, self.key, rows,

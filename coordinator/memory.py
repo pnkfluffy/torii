@@ -1,4 +1,4 @@
-"""Per-chat Claude memory and index maintenance."""
+"""Per-chat coordinator memory and index maintenance."""
 
 import re
 import os
@@ -7,25 +7,30 @@ import tempfile
 from urllib.parse import unquote, urlsplit
 
 from . import problems, sweeps
+from .memory_files import directory, exists_or_unknown, read_index
 
 
-def directory(store, topic):
-    if not topic or topic in ('.', '..') or Path(topic).name != topic:
-        raise ValueError('A valid topic is required for per-chat memory')
-    return store.directory / 'chats' / topic / 'memory'
+def parent_instructions(store, topic):
+    topic = topic or store.get('coordinator_session_topic') or store.get('coordinator_home_topic')
+    if not topic:
+        return ''
+    prompt = f'\nChat memory: {directory(store, topic)}\nKeep MEMORY.md at or below 40 lines.'
+    lines = read_index(store, topic, launch=True)
+    if lines is None:
+        return prompt
+    check(store, topic, lines)
+    text = '\n'.join(lines[:40]).strip()
+    return prompt + ('\nMEMORY.md:\n' + text if text else '')
 
 
-def check(store, topic):
+def check(store, topic, lines=None):
     if not topic:
         return False
-    path = directory(store, topic) / 'MEMORY.md'
-    try:
-        count = len(path.read_text(encoding='utf-8').splitlines())
-    except FileNotFoundError:
-        count = 0
-    except (OSError, UnicodeError) as error:
-        problems.record(store, 'memory', 'index-read-failed', type(error).__name__, topic=topic)
+    if lines is None:
+        lines = read_index(store, topic)
+    if lines is None:
         return False
+    count = len(lines)
     key = 'memory.over_cap:' + topic
     over = count > 40
     with store.db:
@@ -121,13 +126,6 @@ def local_links(line):
             links.append(unquote(parsed.path).replace('\\(', '(').replace('\\)', ')'))
         pos = end
     return links
-
-
-def exists_or_unknown(parent, link):
-    try:
-        return (parent / Path(link).expanduser()).exists()
-    except (OSError, RuntimeError, ValueError):
-        return True
 
 
 def prune_index(path):

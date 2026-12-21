@@ -188,7 +188,7 @@ class ControlTests(unittest.TestCase):
                         await subscription.stop()
                 chat.store.put(chat.session_key + '_host', {'provider': 'codex', 'model': 'gpt-6.1-sol',
                                                           'picked': False, 'effort': 'max'})
-                self.assertEqual(line(), 'Chat agent: ChatGPT gpt-6.1-sol · xhigh thinking · default · waiting to apply '
+                self.assertEqual(line(), 'Chat agent: ChatGPT gpt-6.1-sol · max thinking · default · waiting to apply '
                                  'OpenCode subscription synthetic-no-price · picked for this chat')
                 chat.store.put(chat.session_key + '_host', None)
             finally:
@@ -201,7 +201,7 @@ class ControlTests(unittest.TestCase):
         self.store.put('coordinator_home_topic', '1:2')
         for provider, model, effort, expected in (
                 ('claude', 'opus', 'max', 'Claude opus · max thinking · picked for this chat'),
-                ('codex', 'gpt-6.1-sol', 'max', 'ChatGPT gpt-6.1-sol · xhigh thinking · picked for this chat')):
+                ('codex', 'gpt-6.1-sol', 'max', 'ChatGPT gpt-6.1-sol · max thinking · picked for this chat')):
             with self.subTest(provider=provider):
                 self.store.put('coordinator:1:3_selection', {'provider': provider, 'model': model, 'effort': effort, 'revision': 1})
                 line = next(row for row in _status_card(self.store, '1:3').splitlines() if row.startswith('Chat agent:'))
@@ -257,7 +257,7 @@ class ControlTests(unittest.TestCase):
         self.store.put('opencode_active_account', 'oc')
         expected = {
             'claude': ('Claude %s · max thinking · default', 'unknown'),
-            'codex': ('ChatGPT %s · xhigh thinking · default', 'unknown'),
+            'codex': ('ChatGPT %s · max thinking · default', 'unknown'),
             'antigravity': ('Antigravity %s · max thinking · default', 'unknown'),
             'opencode': ('OpenCode oc %s · picked for this chat', 'host/m'),
             'kimi': ('Claude %s · max thinking · default', 'unknown'),
@@ -440,7 +440,7 @@ class ControlTests(unittest.TestCase):
             self.store, 'settings.show', {'topic': '1:2'}).text)
         for provider, label, setting, default, override in (
                 ('claude', 'Claude', 'coordinator_model', 'sonnet', 'claude-sonnet-4-6'),
-                ('codex', 'ChatGPT', 'codex_model', 'gpt-6.2-sol', 'gpt-6-luna')):
+                ('codex', 'ChatGPT', 'codex_model', 'gpt-6.3-astra', 'gpt-6-luna')):
             with self.subTest(provider=provider), self.store.db:
                 self.store.put('coordinator_provider', provider)
                 self.store.put(setting, None)
@@ -481,7 +481,7 @@ class ControlTests(unittest.TestCase):
             self.store.put('worker_model', None)
         text = control_api.call(self.store, 'settings.show', {'topic': '1:2'}).text
         self.assertIn('Chat agent: ChatGPT', text)
-        self.assertIn('Models: Claude workers native default · chat agent gpt-6.2-sol', text)
+        self.assertIn('Models: Claude workers native default · chat agent gpt-6.3-astra', text)
 
 
 
@@ -657,6 +657,39 @@ class ControlTests(unittest.TestCase):
         self.assertIn('/projects', self.command('/help'))
         self.assertIn('No accounts', self.command('/accounts'))
 
+    def test_new_asks_only_this_chat_for_a_fresh_conversation(self):
+        with self.store.db:
+            self.store.db.execute('UPDATE topics SET cwd=?,enabled=1', (self.temp.name,))
+            self.store.put('coordinator_home_topic', '1:3')
+        reply = 'This chat starts a new conversation after active turns and native background tasks finish. Earlier conversations stay on disk.'
+        for _ in range(2):
+            self.assertEqual(self.command('/new'), reply)
+            self.assertIs(self.store.get('coordinator:1:2_new'), True)
+            self.assertIsNone(self.store.get('coordinator_new'))
+        with self.store.db:
+            self.store.put('coordinator_home_topic', '1:2')
+        self.assertEqual(self.command('/new@torii_test_bot'), reply)
+        self.assertIs(self.store.get('coordinator_new'), True)
+
+    def test_new_refuses_extra_words_and_unlinked_or_disabled_chats_without_changes(self):
+        def settings():
+            return [tuple(row) for row in self.store.db.execute('SELECT * FROM settings ORDER BY key')]
+        with self.store.db:
+            self.store.put('coordinator_home_topic', '1:3')
+            self.store.db.execute("UPDATE topics SET cwd=?,enabled=1 WHERE id='1:3'", (self.temp.name,))
+        before = settings()
+        self.assertEqual(self.command('/new now'), 'Usage: /new (start a new conversation in this chat)')
+        self.assertEqual(self.command('/new'), 'This channel is not linked yet. Use /setup first.')
+        with self.store.db:
+            self.store.db.execute("UPDATE topics SET cwd=?,enabled=0 WHERE id='1:2'", (self.temp.name,))
+        self.assertEqual(self.command('/new'), 'This channel is disabled. Use the local controls to enable it first.')
+        with self.store.db:
+            self.store.put('topic_lifecycle:1:2', {'state': 'closing'})
+        self.assertEqual(self.command('/new'), 'This chat is closing or closed.')
+        with self.store.db:
+            self.store.put('topic_lifecycle:1:2', None)
+        self.assertEqual([row for row in settings() if not row[0].startswith(('topic_lifecycle:', 'control_ui:'))], before)
+
     def test_help_has_the_exact_approved_text(self):
         expected = """Torii runs Claude and ChatGPT agents on your projects. Send a normal message in a project's topic to give it work. Send another to continue.
 
@@ -672,6 +705,7 @@ class ControlTests(unittest.TestCase):
 /waiting - what is waiting on you
 /goal CONDITION - keep the agent working until CONDITION holds
 /keep - show or set this chat's keep destination
+/new - start a new conversation in this chat
 
 **Service**
 /health - running agents and system load
@@ -685,7 +719,8 @@ class ControlTests(unittest.TestCase):
 
     def test_usage_keeps_only_top_commands_and_hidden_aliases(self):
         self.assertEqual(set(_USAGE), {'/help', '/setup', '/start', '/accounts', '/login', '/projects', '/update',
-                                      '/project', '/health', '/tldr', '/waiting', '/secrets', '/service', '/keep', '/status'})
+                                      '/project', '/health', '/tldr', '/waiting', '/secrets', '/service', '/keep', '/status',
+                                      '/new'})
         for command in ('/accounts', '/projects', '/secrets', '/help', '/health', '/waiting'):
             self.assertEqual(_USAGE[command], command)
 

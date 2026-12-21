@@ -634,6 +634,7 @@ class PublicRuntimeSnapshotTests(unittest.TestCase):
         self.assertIn('Ran 2 tests', result.stderr)
         result = subprocess.run([
             sys.executable, '-m', 'unittest', '-v', 'tests.test_main', 'tests.test_mac_identity',
+            'tests.test_store_upgrade', 'tests.test_adapter_conformance.CapabilityTests',
             'tests.test_workers.WorkerTests.test_rule_file_layers_reach_new_worker'],
             cwd=self.output, env=dict(self.env, PYTHONPATH=str(self.output)),
             capture_output=True, text=True, timeout=60)

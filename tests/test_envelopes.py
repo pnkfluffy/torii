@@ -677,6 +677,57 @@ class IntakeTests(IntakeFixture):
         self.assertEqual(self.envelope()['state'], 'armed')
         self.assertFalse(self.store.db.in_transaction)
 
+    def die_after_the_vault_write(self, update):
+        with patch('coordinator.envelopes.accept_private', side_effect=SystemExit('service killed before the commit')):
+            with self.assertRaises(SystemExit):
+                self.store.accept(update)
+        self.store.close()
+        self.store = Store(self.root / 'state')
+        self.store.vault = self.vault
+
+    def redeliver_after_expiry(self, update):
+        with patch('time.time', return_value=time.time() + envelopes.LIFETIME + 1):
+            return self.store.accept(update)
+
+    @unittest.expectedFailure
+    def test_value_written_before_a_crash_does_not_outlive_an_expired_ask(self):
+        """Vault contents must match the recorded envelope state.
+
+        Shortest trace: the agent asks for GITHUB_TOKEN; the envelopes loop sends the prompt; the owner sends
+        the value; Store.accept writes the vault and the service dies before the commit; the service restarts;
+        a day passes; Telegram delivers the update again, _target finds no live ask, and Torii replies that it
+        stored nothing. The vault keeps the value and no envelope records it.
+        """
+        self.armed()
+        update = self.dated_private(2, VALUE)
+        self.die_after_the_vault_write(update)
+        self.assertEqual(self.vault.values, {'GITHUB_TOKEN': VALUE})
+        self.assertEqual(self.redeliver_after_expiry(update), 'envelope_reject')
+        self.assertEqual(self.events()[-1], ('reject', 'no_armed', 'intake'))
+        self.assertIsNone(self.envelope()['filled_at'])
+        self.assertEqual(self.vault.values, {})
+
+    @unittest.expectedFailure
+    def test_rotated_value_written_before_a_crash_does_not_replace_the_recorded_value(self):
+        """vault_matches_record, rotation form: workers would read a value the filled envelope does not record.
+
+        Trace: GITHUB_TOKEN is filled with V1; the agent rotates it; the owner sends V2; Store.accept writes V2
+        to the vault and the service dies before the commit; a day passes; Telegram delivers the update again
+        and Torii stores nothing. The filled envelope still records V1's fingerprint, the vault
+        holds V2, and load_for_worker hands V2 to every worker.
+        """
+        self.armed()
+        self.assertEqual(self.store.accept(self.dated_private(2, VALUE)), 'envelope_fill')
+        recorded = self.envelope()['fingerprint']
+        self.call('secret.rotate', name='GITHUB_TOKEN')
+        self.run_effects()
+        update = self.dated_private(3, VALUE + '-rotated')
+        self.die_after_the_vault_write(update)
+        self.assertEqual(self.redeliver_after_expiry(update), 'envelope_reject')
+        filled = self.store.db.execute("SELECT fingerprint FROM envelopes WHERE name='GITHUB_TOKEN' AND state='filled'").fetchone()
+        self.assertEqual(filled['fingerprint'], recorded)
+        self.assertEqual(self.vault.fingerprint(self.vault.values['GITHUB_TOKEN']), recorded)
+
     def test_integrity_error_is_handled_like_a_vault_error(self):
         self.ask()
         with patch('coordinator.envelopes._start', side_effect=sqlite3.IntegrityError('conflict')):
@@ -733,6 +784,26 @@ class EffectTests(IntakeFixture):
             "SELECT id FROM outbox WHERE kind='envelope' ORDER BY id LIMIT 1").fetchone()[0], 900)
         self.store.delivered(card, 900)
         self.store.accept(self.dated_private(2, VALUE))
+
+    def test_rate_limited_delete_runs_after_its_wait_when_the_clock_steps_back(self):
+        self.filled()
+        self.telegram.failures['deleteMessage'] = [TelegramError(429, retry_after=9)]
+        self.run_effects()
+        self.assertEqual(self.deletes(), [2 + 100])
+        self.assertEqual([row[4] for row in self.effects() if row[0] == 'delete'], ['pending'])
+        with patch('time.time', return_value=time.time() - 3600 + 10):
+            self.run_effects()
+        self.assertEqual([row[4] for row in self.effects() if row[0] == 'delete'], ['done'])
+
+    def test_delete_scheduled_before_the_upgrade_runs_after_the_clock_steps_back_a_day(self):
+        self.filled()
+        self.telegram.failures['deleteMessage'] = [TelegramError(429, retry_after=9)]
+        self.run_effects()
+        with self.store.db:
+            self.store.db.execute('UPDATE envelope_effects SET retry_scheduled=0')
+        with patch('time.time', return_value=time.time() - 86400 + 10):
+            self.run_effects()
+        self.assertEqual([row[4] for row in self.effects() if row[0] == 'delete'], ['done'])
 
     def test_delete_refused_with_400_fails_once_and_notifies(self):
         self.filled()
@@ -1392,7 +1463,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         task = self.call('tasks.create', message=asked, title='Release', secrets='GITHUB_TOKEN').data
         with self.store.db:
             self.store.task_update(task['id'], worktree=str(self.work))
-        worker = self.call('workers.spawn', task=task['id'], kind='design', prompt='release').data['worker']
+        worker = self.call('workers.spawn', task=task['id'], kind='design', reason='UI design', prompt='release').data['worker']
         row = dict(self.store.db.execute('SELECT * FROM workers WHERE id=?', (worker,)).fetchone())
         await asyncio.wait_for(self.service.workers.run(row, self.store.topic(TOPIC)), 30)
         self.assertEqual((self.work / 'worker-saw').read_text(), str(len(value)))
@@ -1451,7 +1522,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.call('secret.ask', name='GITHUB_TOKEN', reason='Release', consumer='release worker', task=other['id'])
         await self.service.envelopes_once()
         self.assertEqual(self.store.accept(private(2, VALUE, date=self.telegram.date + 1)), 'envelope_fill')
-        worker = self.call('workers.spawn', task=job['id'], kind='design', prompt='release').data['worker']
+        worker = self.call('workers.spawn', task=job['id'], kind='design', reason='UI design', prompt='release').data['worker']
         await self.service.workers_once()
         await asyncio.gather(*self.service.worker_tasks.values())
         finished = self.service.workers.get(worker)
@@ -1481,7 +1552,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             await self.service.envelopes_once()
             self.assertEqual(self.store.accept(private(index * 2 + 2, value, date=self.telegram.date + 1)), 'envelope_fill')
         await self.update(task=job['id'], secrets='GITHUB_TOKEN,GH_TOKEN=DEPLOY_KEY,NPM_TOKEN')
-        worker = self.call('workers.spawn', task=job['id'], kind='design', prompt='release').data['worker']
+        worker = self.call('workers.spawn', task=job['id'], kind='design', reason='UI design', prompt='release').data['worker']
         await self.service.workers_once()
         await asyncio.gather(*self.service.worker_tasks.values())
         finished = self.service.workers.get(worker)
@@ -1498,7 +1569,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         other = self.store.task_create(TOPIC, 'Ask')
         job = self.store.task_create(TOPIC, 'Use', worktree=str(self.work), secrets=['GITHUB_TOKEN'])
         self.call('secret.ask', name='GITHUB_TOKEN', reason='Release', consumer='release worker', task=other['id'])
-        worker = self.call('workers.spawn', task=job['id'], kind='design', prompt='release').data['worker']
+        worker = self.call('workers.spawn', task=job['id'], kind='design', reason='UI design', prompt='release').data['worker']
         await self.service.workers_once()
         await asyncio.gather(*self.service.worker_tasks.values())
         self.assertEqual(self.service.workers.get(worker)['status'], 'waiting_for_secret')

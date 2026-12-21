@@ -116,6 +116,7 @@ class BotServer:
         self.api = object.__new__(Telegram)
         self.api._token = '123:pool-test-token'
         self.api._api = self.base
+        self.api.uploads = {}
 
     def stop(self):
         pool = transport._pools.pop(self.base, None)
@@ -267,9 +268,9 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(description=description):
                 self.assertEqual(transport._reason({'description': description}, 'editForumTopic'), expected)
 
-    def test_administrator_permission_reason_is_scoped_to_edit_forum_topic(self):
+    def test_administrator_permission_reason_depends_on_method(self):
         detail = {'ok': False, 'error_code': 400, 'description': 'Bad Request: CHAT_ADMIN_REQUIRED'}
-        for method, expected in (('editForumTopic', 'topic_manage_required'), ('sendMessage', None)):
+        for method, expected in (('editForumTopic', 'topic_manage_required'), ('sendMessage', 'chat_error')):
             for http_error in (False, True):
                 with self.subTest(method=method, http_error=http_error):
                     api = object.__new__(Telegram)
@@ -279,6 +280,27 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaises(TelegramError) as caught:
                             api._call(method, {})
                     self.assertEqual(caught.exception.reason, expected)
+
+    def test_chat_errors_are_distinct_from_rejected_messages(self):
+        for text in ('not enough rights to send text messages to the chat', 'have no rights to send a message',
+                     'CHAT_WRITE_FORBIDDEN', 'chat not found', 'bot was kicked from the supergroup chat',
+                     'bot is not a member', 'need administrator rights', 'CHAT_ADMIN_REQUIRED',
+                     'group chat was upgraded to a supergroup chat', 'user is deactivated'):
+            with self.subTest(text=text):
+                self.assertEqual(transport._reason({'description': 'Bad Request: ' + text}, 'sendMessage'), 'chat_error')
+        for text in ('message text is empty', 'message to reply not found', 'unknown message error'):
+            with self.subTest(text=text):
+                self.assertIsNone(transport._reason({'description': 'Bad Request: ' + text}, 'sendMessage'))
+
+    async def test_chat_error_skips_plain_text_fallback(self):
+        api = object.__new__(Telegram)
+        for extras in ({}, {'edit_message': 12}, {'kind': 'local-note'}):
+            with self.subTest(extras=extras):
+                api.call = AsyncMock(side_effect=TelegramError(400, description='Bad Request: chat not found'))
+                with self.assertRaises(TelegramError) as caught:
+                    await api.send({'chat': -42, 'thread': 7, 'text': 'done', **extras})
+                self.assertEqual(caught.exception.reason, 'chat_error')
+                api.call.assert_awaited_once()
 
     async def test_general_omits_thread_and_create_topic(self):
         api = object.__new__(Telegram)
@@ -301,8 +323,8 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                  ('Bad Request: invalid forum topic identifier specified', None),
                  ('Bad Request: not enough rights to delete the topic', None),
                  ('Bad Request: not enough rights to close or open the topic', None),
-                 ('Bad Request: CHAT_ADMIN_REQUIRED', None),
-                 ('Bad Request: CHAT_WRITE_FORBIDDEN', None),
+                 ('Bad Request: CHAT_ADMIN_REQUIRED', 'chat_error'),
+                 ('Bad Request: CHAT_WRITE_FORBIDDEN', 'chat_error'),
                  ('Bad Request: the chat is not a forum', 'topics_off'),
                  ('Bad Request: the chat is not a supergroup forum', None),
                  ('Bad Request: CHANNEL_FORUM_MISSING', 'topics_off')]
@@ -318,7 +340,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 {'chat_id': -42, 'message_thread_id': 7, 'caption': 'A caption',
                  'reply_markup': {'inline_keyboard': []},
                  'reply_parameters': {'message_id': 9, 'allow_sending_without_reply': True}},
-                image, 'sendPhoto') as (chunks, content_type, size):
+                {'photo': (image, True)}) as (chunks, content_type, size):
                 body = b''.join(chunks)
             self.assertEqual(size, len(body))
             self.assertIn(b'\x00\xffimage-bytes', body)
@@ -443,6 +465,37 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(call.call_args.kwargs['text'], 'A &lt; B &amp; C')
                 self.assertEqual(call.call_args.kwargs['parse_mode'], 'HTML')
 
+    async def test_a_stream_final_edit_sets_its_keyboard_and_disables_link_previews(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'token'
+            path.write_text('test-token')
+            api = Telegram(path)
+            markup = {'inline_keyboard': [[{'text': 'Open', 'url': 'https://example.test'}]]}
+            for reply_markup, expected in ((json.dumps(markup), markup), (None, {'inline_keyboard': []})):
+                with patch.object(api, 'call', return_value={'message_id': 12}) as call:
+                    await api.send({'chat': -42, 'thread': 7, 'text': 'Done', 'edit_message': 12, 'stream': 'edit',
+                                    'reply_markup': reply_markup})
+                self.assertEqual(call.call_args.kwargs['reply_markup'], expected)
+                self.assertEqual(call.call_args.kwargs['link_preview_options'], {'is_disabled': True})
+                self.assertNotIn('message_thread_id', call.call_args.kwargs)
+            with patch.object(api, 'call', return_value={'message_id': 12}) as call:
+                await api.send({'chat': -42, 'thread': 7, 'text': 'Card', 'edit_message': 12})
+            self.assertNotIn('link_preview_options', call.call_args.kwargs)
+
+    async def test_a_missing_or_locked_edit_target_raises_without_a_plain_retry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'token'
+            path.write_text('test-token')
+            api = Telegram(path)
+            for description, reason in (('Bad Request: message to edit not found', 'message_not_found'),
+                                         ("Bad Request: message can't be edited", 'message_locked')):
+                error = TelegramError(400, description=description)
+                self.assertEqual(error.reason, reason)
+                with patch.object(api, 'call', side_effect=error) as call:
+                    with self.assertRaises(TelegramError):
+                        await api.send({'chat': -42, 'thread': 7, 'text': 'Done', 'edit_message': 12, 'stream': 'edit'})
+                self.assertEqual(call.call_count, 1)
+
     async def test_unchanged_card_edit_counts_as_delivered_in_place(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'token'
@@ -453,6 +506,20 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 result = await api.send({'chat': -42, 'thread': 7, 'text': 'Same', 'edit_message': 12})
             self.assertEqual(result, {'message_id': 12})
             self.assertEqual(call.call_count, 1)
+
+    async def test_an_unchanged_compatible_keyboard_edit_counts_as_delivered(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'token'
+            path.write_text('test-token')
+            api = Telegram(path)
+            markup = {'inline_keyboard': [[{'text': 'Open', 'style': 'primary', 'url': 'https://example.test'}]]}
+            answers = [TelegramError(400, reason='reply_markup_invalid'), TelegramError(400, reason='message_not_modified')]
+            with patch.object(api, 'call', side_effect=answers) as call:
+                result = await api.send({'chat': -42, 'thread': 7, 'text': 'Done', 'edit_message': 12, 'stream': 'edit',
+                                         'reply_markup': json.dumps(markup)})
+            self.assertEqual(result, {'message_id': 12})
+            self.assertEqual(call.call_count, 2)
+            self.assertNotIn('style', call.call_args.kwargs['reply_markup']['inline_keyboard'][0][0])
 
     async def test_inline_keyboard_transport_and_callback_subscription(self):
         with tempfile.TemporaryDirectory() as temp:

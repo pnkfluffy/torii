@@ -201,6 +201,22 @@ class WaitGithubTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.task_get(task['id'])['status'], 'done')
         self.assertEqual(self.store.wait_get(wait['id'])['outcome'], 'merged')
 
+    @unittest.expectedFailure
+    async def test_own_merge_closes_the_job_when_a_dependency_merges_in_the_same_poll(self):
+        """A job waiting on the merge of its own PR closes once
+        Torii sees that PR merged. Shortest trace: the job arms a merge wait on dependency PR 12, then one on its
+        own PR 13; both PRs merge; one waits loop sees both; the PR 12 wait fires first, wait_ready cancels the
+        PR 13 wait, and the job stays open at its finish stage."""
+        task = self.job()
+        self.store.task_update(task['id'], finish='merged')
+        task, dependency = self.arm_pr(task, until='merged')
+        task, own = self.arm_pr(task, number=13, until='merged')
+        self.responses[12] = dict(pull_request(state='MERGED'), headRefName='fix/dependency')
+        self.responses[13] = self.merged_pr(task, 13)
+        await self.poll()
+        self.assertEqual(self.store.wait_get(dependency['id'])['state'], 'fired')
+        self.assertEqual(self.store.task_get(task['id'])['status'], 'done')
+
     async def test_fork_branch_name_cannot_claim_a_job(self):
         task, wait = self.arm_pr(until='merged')
         self.responses[12] = dict(self.merged_pr(task), isCrossRepository=True)

@@ -33,6 +33,20 @@ from coordinator.vault import VaultError, fingerprint
 INTAKE_IDENTITY = re.compile(r'\[sender="(?:[^"\\]|\\.)*" job=(?:null|\d+) created=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ')
 
 
+def owner_request(store, task, text='Use this provider for the job.'):
+    """Save an answered owner message in the job's chat, so a test launch may name a provider."""
+    with store.db:
+        return store.db.execute("INSERT INTO messages(topic,kind,text,delivered,created,updated) "
+                                "VALUES (?,'owner',?,'received',0,0)", (store.task_get(task)['topic'], text)).lastrowid
+
+def left_open(store, key):
+    """The messages a settled turn left unanswered: a waiting lost-turn notice names them, or they wait to be sent
+    again."""
+    waiting = {row['id']: row['kind'] for row in store.messages_pending()}
+    named = {row for notice, rows in (store.get(key + '_lost_turns') or {}).items() if int(notice) in waiting for row in rows}
+    return named | {row for row, kind in waiting.items() if kind != 'callback'}
+
+
 def plain(text):
     return INTAKE_IDENTITY.sub('', text)
 

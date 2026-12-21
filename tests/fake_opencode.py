@@ -51,6 +51,7 @@ def main():
     pending = None
     threads = []
     stopping = threading.Event()
+    halted = set()
     servers = []
     registrations = set()
     worker_root = Path(os.environ['XDG_CONFIG_HOME']).parent
@@ -116,7 +117,7 @@ def main():
         sid = event['params']['sessionId']
         if scenario.get('release'):
             while not Path(scenario['release']).exists():
-                if stopping.wait(0.01):
+                if stopping.wait(0.01) or event['id'] in halted:
                     return
         if scenario.get('response_file'):
             scenario.update(json.loads(Path(scenario['response_file']).read_text()))
@@ -152,8 +153,13 @@ def main():
 
     for line in sys.stdin:
         event = json.loads(line)
+        logged = json.loads(json.dumps(event))
+        for server in (logged.get('params') or {}).get('mcpServers', []):
+            for item in server.get('env', []):
+                if item['name'] == 'TORII_MCP_AUTHORITY':
+                    item['value'] = '[redacted]'
         with (here / 'calls.jsonl').open('a') as calls:
-            calls.write(json.dumps({'message': event, 'argv': sys.argv[1:], 'pid': os.getpid(),
+            calls.write(json.dumps({'message': logged, 'argv': sys.argv[1:], 'pid': os.getpid(),
                                     'env_names': sorted(os.environ), 'config': config}) + '\n')
         method = event.get('method')
         if method == 'initialize':
@@ -253,23 +259,21 @@ for (const error of input.errors) {
             if mode == 'exit':
                 stopping.set()
                 break
-            if mode == 'close_then_exit':
-                sys.stdout.close()
+            if mode in ('close_stdout', 'close_then_exit'):
+                os.close(sys.stdout.fileno())
                 (here / 'stdout-closed').touch()
-                time.sleep(0.2)
-                os._exit(0)
-            if mode == 'ignore':
+                if mode == 'close_then_exit':
+                    time.sleep(0.2)
+                    os._exit(0)
                 continue
-            if mode == 'close_stdout':
-                sys.stdout.close()
-                (here / 'stdout-closed').touch()
+            if mode == 'ignore':
                 continue
             if mode == 'finish':
                 finish(pending)
-            else:
                 stopping.set()
+            else:
+                halted.add(pending['id'])
                 reply(pending, {'stopReason': 'cancelled'})
-            stopping.set()
             pending = None
         elif event.get('id') == 'permission-1' and pending:
             finish(pending)

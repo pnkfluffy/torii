@@ -84,7 +84,7 @@ async def codex_summary(store, prompt, broker, binary):
         await server.start(settings=['-c', 'mcp_servers={}', '-c', 'model_reasoning_effort="low"'],
                            cwd=str(store.directory))
         thread = (await server.request('thread/start', {
-            'model': store.get('codex_model') or 'gpt-6.2-sol', 'cwd': str(store.directory),
+            'model': store.get('codex_model') or 'gpt-6.3-astra', 'cwd': str(store.directory),
             'ephemeral': True, 'sandbox': 'read-only', 'approvalPolicy': 'never'}))['thread']['id']
         turn = (await server.request('turn/start', {
             'threadId': thread, 'input': [{'type': 'text', 'text': prompt}]}))['turn']['id']

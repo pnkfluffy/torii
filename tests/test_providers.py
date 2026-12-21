@@ -385,7 +385,7 @@ print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':
         self.binary.chmod(0o700)
         with patch.dict(os.environ, {'HOME': str(home)}):
             for fresh in (True, False):
-                result = await self.run_provider(fresh=fresh)
+                result = await self.run_provider(fresh=fresh, task=15240)
                 self.assertTrue(result.success, result.error)
                 self.assertNotIn(value, result.text)
                 host = Path(result.log_path).parent
@@ -397,8 +397,9 @@ print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':
                 for path in host.iterdir():
                     if path.is_file():
                         self.assertNotIn(value, path.read_text(errors='replace'), path.name)
-        self.assertEqual(json.loads(shared_mcp_path.read_text()),
-                         {'mcpServers': entries})
+        context = {'X-Torii-Topic': 'home', 'X-Torii-Task': '15240'}
+        self.assertEqual(json.loads(shared_mcp_path.read_text()), {'mcpServers': {
+            name: dict(entry, headers=dict(entry['headers'], **context)) for name, entry in entries.items()}})
         self.assertNotIn(value, json.dumps([tuple(row) for row in self.store.db.execute(
             'SELECT * FROM problems')]))
         self.assertNotIn(value, ''.join(self.store.db.iterdump()))

@@ -16,6 +16,7 @@ from coordinator.store import Store
 from coordinator.vault import FileVault
 from tests import test_envelopes as te
 from tests import test_group_setup as tg
+from tests.support import owner_request
 
 
 OLD = 'GITHUB_TOKEN'
@@ -277,7 +278,8 @@ class SecretRenameTests(unittest.IsolatedAsyncioTestCase):
         await self.fill()
         await self.fill(task=task['id'])
         old_use = envelopes.load_for_worker(self.store, vault, self.store.task_get(task['id']))[1]
-        worker = self.call('workers.spawn', task=task['id'], provider='claude', prompt='release').data['worker']
+        worker = self.call('workers.spawn', task=task['id'], provider='claude', prompt='release',
+                           kind='general', message=owner_request(self.store, task['id'])).data['worker']
         with self.store.db:
             envelopes.record_use(self.store, [(self.store.db.execute(
                 "SELECT id FROM envelopes WHERE name=? AND state='filled'", (OLD,)).fetchone()[0], OLD)], worker)
@@ -326,7 +328,8 @@ class SecretRenameTests(unittest.IsolatedAsyncioTestCase):
             "value=os.environ['GITHUB_TOKEN']", "value=os.environ['GITHUB_TOKEN']\nassert os.environ['GH_ALIAS']==value\n"
             "assert os.environ['GITHUB_PERSONAL_TOKEN']==value\n"
             "assert os.environ['FAKE_OTHER_ENV']=='FAKE-OTHER-VALUE'"))
-        worker = self.call('workers.spawn', task=tasks[0]['id'], provider='claude', prompt='before').data['worker']
+        worker = self.call('workers.spawn', task=tasks[0]['id'], provider='claude', prompt='before',
+                           kind='general', message=owner_request(self.store, tasks[0]['id'])).data['worker']
         await self.service.workers_once()
         await asyncio.gather(*self.service.worker_tasks.values())
         self.assertTrue(json.loads(self.service.workers.get(worker)['result'])['success'],
@@ -350,7 +353,8 @@ class SecretRenameTests(unittest.IsolatedAsyncioTestCase):
         resumed = self.service.workers.get(worker)
         self.assertTrue(json.loads(resumed['result'])['success'], resumed['result'])
         self.assertIn('resume-', resumed['host'])
-        spawned = self.call('workers.spawn', task=tasks[0]['id'], provider='claude', prompt='after').data['worker']
+        spawned = self.call('workers.spawn', task=tasks[0]['id'], provider='claude', prompt='after',
+                            kind='general', message=owner_request(self.store, tasks[0]['id'])).data['worker']
         await self.service.workers_once()
         await asyncio.gather(*self.service.worker_tasks.values())
         self.assertTrue(json.loads(self.service.workers.get(spawned)['result'])['success'])

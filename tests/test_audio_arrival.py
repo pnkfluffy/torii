@@ -85,8 +85,14 @@ class AudioArrivalTests(unittest.IsolatedAsyncioTestCase):
 
     async def drain(self):
         async def feed_pending():
-            while await self.service.feed_once() or self.service.feed_tasks:
-                await asyncio.gather(*set(self.service.feed_tasks.values()))
+            while True:
+                started = await self.service.feed_once()
+                tasks = set(self.service.feed_tasks.values()) | {
+                    task for task in self.service.audio_tasks.values() if not task.done()}
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                elif not started:
+                    break
 
         await settle(feed_pending())
 
@@ -106,6 +112,8 @@ class AudioArrivalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({await self.next_started(), await self.next_started()}, {2, 3})
         self.assertEqual(await self.service.accept_update(update(4, 'Other chat text', thread=5)), 'queued')
         self.gates[3].set()
+        row3 = self.store.db.execute('SELECT id FROM messages WHERE telegram_message=3').fetchone()['id']
+        await asyncio.wait_for(self.service.audio_tasks[row3], 2)
         await self.service.feed_once()
         tasks = [task for key, task in self.service.feed_tasks.items()
                  if self.store.db.execute('SELECT topic FROM messages WHERE id=?', (key,)).fetchone()[0] == '-10042:5']
@@ -134,23 +142,28 @@ class AudioArrivalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.peak, 4)
         self.assertEqual(sum(len(sent_parts(session)) for session in self.service.sessions.values()), 5)
 
-    async def test_long_then_short_then_text_deliver_in_send_order(self):
+    async def test_long_note_does_not_block_ready_short_note_or_later_text(self):
         await self.accept(2)
         self.assertEqual(await self.next_started(), 2)
         await self.service.feed_once()
         await self.accept(3)
         self.assertEqual(await self.next_started(), 3)
         self.gates[3].set()
+        row3 = self.store.db.execute('SELECT id FROM messages WHERE telegram_message=3').fetchone()['id']
+        await asyncio.wait_for(self.service.audio_tasks[row3], 2)
         await self.service.accept_update(update(4, 'Text after notes'))
         await self.service.feed_once()
-        await asyncio.sleep(0)
-        self.assertEqual(self.service.sessions['-10042:4'].sent, [])
+        if self.service.feed_tasks:
+            await asyncio.wait_for(asyncio.gather(*set(self.service.feed_tasks.values())), 2)
+        prompts = sent_parts(self.service.sessions['-10042:4'])
+        self.assertEqual(len(prompts), 2)
+        self.assertIn('Transcript 3', prompts[0])
+        self.assertIn('Text after notes', prompts[1])
         self.gates[2].set()
         await self.drain()
         prompts = sent_parts(self.service.sessions['-10042:4'])
-        self.assertIn('Transcript 2', prompts[0])
-        self.assertIn('Transcript 3', prompts[1])
-        self.assertIn('Text after notes', prompts[2])
+        self.assertEqual(len(prompts), 3)
+        self.assertIn('Transcript 2', prompts[2])
 
     async def test_restart_resumes_interrupted_note_once_and_reuses_finished_transcript(self):
         await self.accept(2)
@@ -185,6 +198,7 @@ class AudioArrivalTests(unittest.IsolatedAsyncioTestCase):
         await self.accept(20, forwarded=True)
         self.assertEqual(await self.next_started(), 20)
         self.gates[20].set()
+        await asyncio.gather(*self.service.audio_tasks.values())
         self.api.files['plain'] = b'plain document'
         await self.service.accept_update(update(21, '', document={
             'file_id': 'plain', 'file_name': 'plain.txt', 'mime_type': 'text/plain'}))

@@ -259,6 +259,23 @@ class CodexCreditTests(CodexFixture):
             await parent.retry_paused(self.store, 'pause')
         self.assertIsNone(self.broker.parent_account())
 
+    async def test_an_owner_retry_lets_the_chat_try_a_model_limit_but_workers_keep_waiting_for_its_reset(self):
+        model_limit = {'limitId': 'gpt-6.2-sol', 'primary': {'usedPercent': 100, 'windowDurationMins': 300,
+                                                             'resetsAt': time.time() + 3600}}
+        for automatic in (True, False):
+            with self.subTest(automatic=automatic):
+                self.automatic(automatic)
+                self.register({'codex': (self.default, 10, 24)})
+                with self.store.db:
+                    self.store.put('codex_account_blocks', {})
+                    self.broker.record_rate_limit('codex', model_limit, rejected=True, parent=True)
+                    self.store.put('pause_notice', {'key': ['codex']})
+                with patch('coordinator.codex_accounts.refresh_codex_accounts', AsyncMock()):
+                    await parent.retry_paused(self.store, 'pause')
+                self.assertEqual(self.broker.parent_account(), 'codex')
+                self.assertFalse(await self.broker.ready(self.worker()))
+                self.assertIsNotNone(self.broker.reset(self.worker()))
+
     async def test_health_shows_formatted_balances_including_zero_and_unlimited(self):
         self.assertIn(' · 22k credits', _codex(self.store))
         self.assertNotIn('🔴', _codex(self.store))
@@ -381,6 +398,26 @@ class CodexCreditRecoveryTests(CodexFixture):
             self.assertEqual(self.broker.select(), 'codex')
             self.assertEqual(self.broker.parent_account(), 'codex')
             self.assertEqual(self.broker.blocks(), {})
+
+    async def test_g_a_meterless_refusal_from_an_older_run_keeps_the_model_limit_hold(self):
+        self.register({'codex': (self.default, 10, 24)})
+        self.fund('100', allowed=True)
+
+        async def run(provider, prompt, cwd, session, **options):
+            with self.store.db:
+                self.broker.record_rate_limit('codex', meter(100, self.now + 3600, True, '100', limit='gpt-6-sol'),
+                                              rejected=True)
+            return RunResult('thread-1', success=False, quota_limited=True, failure_code='quota_limited',
+                             rate_limit_info={'status': 'rejected'})
+
+        await self.broker.run(run, 'codex', 'work', self.root, None)
+        with patch('coordinator.codex_accounts.time.time', return_value=self.now + 5):
+            await self.refresh({'ordinaryUsageAllowed': True, 'rateLimits': meter(
+                10, self.now + 86400, True, '100', spendControlReached=False, rateLimitReachedType=None)})
+            self.assertIsNone(self.broker.select())
+            self.assertIsNone(self.broker.parent_account())
+        with patch('coordinator.codex_accounts.time.time', return_value=self.now + 3601):
+            self.assertEqual(self.broker.select(), 'codex')
 
     async def test_f_credits_null_update_keeps_the_funded_account(self):
         self.fund('39485')

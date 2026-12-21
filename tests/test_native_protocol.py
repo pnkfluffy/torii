@@ -10,11 +10,56 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
+from coordinator.host import HostClient
 from coordinator.native_protocol import NativeProtocol, RunControl
 from coordinator.accounts import AccountBroker
 from coordinator.providers import ProviderRunner, retry_locked
 from coordinator.store import Store
 from tests.support import SCALE, SETTLE, isolate_shared_mcp_home, settle, until_exists, stop_test_hosts
+
+
+class HostSockets:
+    """Stands in for the host sockets: `plan` names how each successive connection behaves."""
+
+    def __init__(self, plan):
+        self.plan = list(plan)
+        self.lines = []
+        self.release = asyncio.Event()
+
+    async def open(self, path):
+        step = self.plan.pop(0) if self.plan else 'ok'
+        if step == 'stall':
+            await asyncio.sleep(.3)
+        connection = HostConnection(self, frozen=step == 'frozen', held=step == 'held')
+        return connection, connection
+
+
+class HostConnection:
+    def __init__(self, sockets, frozen, held=False):
+        self.sockets = sockets
+        self.frozen = frozen
+        self.held = held
+
+    def write(self, data):
+        line = json.loads(json.loads(data)['line'])
+        if 'uuid' in line:
+            self.sockets.lines.append(line['uuid'])
+
+    async def drain(self):
+        pass
+
+    async def readline(self):
+        if self.frozen:
+            await asyncio.Event().wait()
+        if self.held:
+            await self.sockets.release.wait()
+        return b'{"ok": true}\n'
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
 
 
 class NativeProtocolTestsSupport:
@@ -110,6 +155,18 @@ class NativeProtocolTests(NativeProtocolTestsSupport, unittest.IsolatedAsyncioTe
         self.assertNotIn('wire-1', protocol.wires)
         self.assertNotIn('wire-1', protocol.unstarted)
 
+    async def test_claude_stream_events_pass_through_unchanged(self):
+        protocol = NativeProtocol('claude', SimpleNamespace(stdin=Mock(wait_closed=AsyncMock())), RunControl(), None, lambda sid: sid)
+        events = [{'type': 'stream_event', 'session_id': 'sid', 'event': {'type': 'content_block_delta',
+                   'delta': {'type': 'text_delta', 'text': 'hi'}}},
+                  {'type': 'assistant', 'parent_tool_use_id': 'agent-1', 'session_id': 'sid',
+                   'message': {'content': [{'type': 'text', 'text': 'sidechain'}]}}]
+        for event in events:
+            expected = json.loads(json.dumps(event))
+            self.assertIs(protocol.handle(event), event)
+            self.assertEqual(event, expected)
+        self.assertEqual((protocol.pending, protocol.unstarted), (set(), set()))
+
     async def test_codex_reattach_preserves_journaled_resume_options(self):
         for excluded in (None, True):
             with self.subTest(excluded=excluded):
@@ -135,6 +192,96 @@ class NativeProtocolTests(NativeProtocolTestsSupport, unittest.IsolatedAsyncioTe
                 finally:
                     protocol.disconnect()
                     await asyncio.gather(protocol.input_closed, return_exceptions=True)
+
+    async def test_a_follow_up_reaches_the_host_when_its_receipt_times_out_before_the_host_socket_opens(self):
+        host = HostSockets(['stall'])
+        control = RunControl(receipt_timeout=.05)
+        protocol = NativeProtocol('claude', HostClient(self.root / 'host'), control, self.sid,
+                                  lambda sid: sid, persistent=True)
+        control.bind(protocol.steer)
+        with patch('coordinator.host.backend', host):
+            self.assertEqual(await control.steer('message', 'follow-up'), 'received')
+        self.assertEqual(host.lines, ['message'])
+
+    async def test_a_follow_up_queued_behind_a_frozen_host_write_goes_back_for_redelivery(self):
+        host = HostSockets(['frozen'])
+        control = RunControl(receipt_timeout=.05)
+        protocol = NativeProtocol('claude', HostClient(self.root / 'host'), control, self.sid,
+                                  lambda sid: sid, persistent=True)
+        control.bind(protocol.steer)
+        with patch('coordinator.host.backend', host):
+            rejection = asyncio.create_task(protocol._reject_host_request(9))
+            await asyncio.sleep(0)
+            steer = asyncio.create_task(control.steer('message', 'follow-up'))
+            await asyncio.sleep(.3)
+            control.close()
+            self.assertEqual(await asyncio.wait_for(steer, 1), 'closed')
+            rejection.cancel()
+        self.assertEqual(host.lines, [])
+
+    async def test_follow_ups_reach_the_host_in_order_when_the_first_receipt_times_out_before_its_socket_opens(self):
+        host = HostSockets(['stall'])
+        control = RunControl(receipt_timeout=.2)
+        protocol = NativeProtocol('claude', HostClient(self.root / 'host'), control, self.sid,
+                                  lambda sid: sid, persistent=True)
+        control.bind(protocol.steer)
+        with patch('coordinator.host.backend', host):
+            steers = []
+            for message in ('owner-1', 'owner-2', 'owner-3'):
+                steers.append(asyncio.create_task(control.steer(message, message)))
+                await asyncio.sleep(.05)
+            receipts = await asyncio.wait_for(asyncio.gather(*steers), 5)
+        self.assertEqual(receipts, ['received'] * 3)
+        self.assertEqual(host.lines, ['owner-1', 'owner-2', 'owner-3'])
+
+    async def test_follow_ups_reach_the_host_in_order_when_the_first_receipt_times_out_behind_a_slow_host_write(self):
+        host = HostSockets(['held'])
+        control = RunControl(receipt_timeout=.2)
+        protocol = NativeProtocol('claude', HostClient(self.root / 'host'), control, self.sid,
+                                  lambda sid: sid, persistent=True)
+        control.bind(protocol.steer)
+        with patch('coordinator.host.backend', host):
+            rejection = asyncio.create_task(protocol._reject_host_request(9))
+            await asyncio.sleep(0)
+            first = asyncio.create_task(control.steer('owner-A', 'first'))
+            await asyncio.sleep(.1)
+            second = asyncio.create_task(control.steer('owner-B', 'second'))
+            await asyncio.sleep(.15)
+            host.release.set()
+            receipts = await asyncio.wait_for(asyncio.gather(first, second), 5)
+            await rejection
+        self.assertEqual(receipts, ['received', 'received'])
+        self.assertEqual(host.lines, ['owner-A', 'owner-B'])
+
+    async def test_a_follow_up_behind_one_cut_off_by_a_frozen_host_still_reaches_the_host(self):
+        host = HostSockets(['frozen'])
+        control = RunControl(receipt_timeout=.2)
+        protocol = NativeProtocol('claude', HostClient(self.root / 'host'), control, self.sid,
+                                  lambda sid: sid, persistent=True)
+        control.bind(protocol.steer)
+        with patch('coordinator.host.backend', host):
+            first = asyncio.create_task(control.steer('owner-A', 'first'))
+            await asyncio.sleep(.05)
+            second = asyncio.create_task(control.steer('owner-B', 'second'))
+            receipts = await asyncio.wait_for(asyncio.gather(first, second), 5)
+        self.assertEqual(receipts, ['uncertain', 'received'])
+        self.assertEqual(host.lines, ['owner-A', 'owner-B'])
+
+    async def test_a_follow_up_is_not_held_behind_one_abandoned_when_the_control_closed(self):
+        host = HostSockets(['stall'] * 3)
+        control = RunControl(receipt_timeout=.1)
+        protocol = NativeProtocol('claude', HostClient(self.root / 'host'), control, self.sid,
+                                  lambda sid: sid, persistent=True)
+        control.bind(protocol.steer)
+        with patch('coordinator.host.backend', host):
+            first = asyncio.create_task(control.steer('owner-A', 'first'))
+            await asyncio.sleep(.25)
+            control.close()
+            self.assertEqual(await asyncio.wait_for(first, 1), 'closed')
+            control.bind(protocol.steer)
+            host.plan.clear()
+            self.assertEqual(await asyncio.wait_for(control.steer('owner-B', 'second'), 1), 'received')
+        self.assertEqual(host.lines, ['owner-B'])
 
     async def test_steer_reports_uncertain_when_the_host_socket_disappears(self):
         class Stdin:
@@ -1044,3 +1191,25 @@ class NativeControlTests(unittest.IsolatedAsyncioTestCase):
         self.protocol.disconnect()
         await asyncio.gather(task, return_exceptions=True)
         self.assertTrue(task.cancelled())
+
+    async def test_a_refused_guard_writes_nothing(self):
+        self.process.stdin.write = Mock()
+        self.process.stdin.drain = AsyncMock()
+        event = {'type': 'control_request', 'request_id': 'stop-1', 'request': {'subtype': 'interrupt'}}
+        self.assertIs(await self.protocol.write(event, guard=lambda: False), False)
+        self.process.stdin.write.assert_not_called()
+        self.assertIsNone(await self.protocol.write(event, guard=lambda: True))
+        self.process.stdin.write.assert_called_once_with((json.dumps(event) + '\n').encode())
+
+    async def test_the_guard_is_checked_after_an_earlier_write_finishes(self):
+        self.process.stdin.write = Mock()
+        self.process.stdin.drain = AsyncMock()
+        running = [True]
+        async with self.protocol.write_lock:
+            writer = asyncio.create_task(self.protocol.write({'type': 'control_request', 'request_id': 'stop-1',
+                                                              'request': {'subtype': 'interrupt'}},
+                                                             guard=lambda: running[0]))
+            await asyncio.sleep(0)
+            running[0] = False
+        self.assertIs(await writer, False)
+        self.process.stdin.write.assert_not_called()

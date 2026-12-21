@@ -31,24 +31,43 @@ def _plugin_json(path):
     return value if isinstance(value, dict) else {}
 
 
-def _claude_versions(root):
+def _claude_installs(root):
     registry = _plugin_json(root / 'plugins/installed_plugins.json').get('plugins')
     entries = registry.get(PSTACK) if isinstance(registry, dict) else None
-    return sorted({entry['version'] for entry in (entries if isinstance(entries, list) else [])
-                   if isinstance(entry, dict) and entry.get('scope') == 'user' and isinstance(entry.get('version'), str)
-                   and isinstance(entry.get('installPath'), str) and Path(entry['installPath']).is_absolute()
-                   and (Path(entry['installPath']) / 'skills/poteto-mode/SKILL.md').is_file()})
+    return {entry['version']: Path(entry['installPath']) for entry in (entries if isinstance(entries, list) else [])
+            if isinstance(entry, dict) and entry.get('scope') == 'user' and isinstance(entry.get('version'), str)
+            and isinstance(entry.get('installPath'), str) and Path(entry['installPath']).is_absolute()
+            and (Path(entry['installPath']) / 'skills/poteto-mode/SKILL.md').is_file()}
 
 
-def _codex_versions(root):
-    return sorted({path.name for path in (root / 'plugins/cache/pstack-claude/pstack').glob('*')
-                   if (path / 'skills/poteto-mode/SKILL.md').is_file()
-                   and _plugin_json(path / '.codex-plugin/plugin.json').get('version') == path.name})
+def _codex_installs(root):
+    return {path.name: path for path in (root / 'plugins/cache/pstack-claude/pstack').glob('*')
+            if (path / 'skills/poteto-mode/SKILL.md').is_file()
+            and _plugin_json(path / '.codex-plugin/plugin.json').get('version') == path.name}
 
 
-PSTACK_LAYOUT = {'claude': _claude_versions, 'codex': _codex_versions}
+PSTACK_LAYOUT = {'claude': _claude_installs, 'codex': _codex_installs}
 
 
 def pstack_versions(provider, home):
     """List usable pstack versions from the native home without reading login files."""
-    return PSTACK_LAYOUT.get(provider, lambda root: [])(Path(home))
+    return sorted(PSTACK_LAYOUT.get(provider, lambda root: {})(Path(home)))
+
+
+def pstack_homes(store):
+    """Yield provider, alias and home for each registered account of a provider with a pstack home."""
+    from .adapters import PSTACK_ACCOUNTS
+    for provider, (setting, default_home) in PSTACK_ACCOUNTS.items():
+        saved = store.get(setting, {})
+        for alias, profile in sorted((saved if isinstance(saved, dict) else {}).items()):
+            if isinstance(profile, dict):
+                yield provider, alias, profile.get('config_dir') or default_home()
+
+
+def pstack_skills(store):
+    """The skills folder of the pinned pstack in the first registered account home that has it, or None."""
+    for provider, alias, home in pstack_homes(store):
+        install = PSTACK_LAYOUT[provider](Path(home)).get(PSTACK_VERSION)
+        if install:
+            return install / 'skills'
+    return None

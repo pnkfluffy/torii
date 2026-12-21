@@ -5,11 +5,13 @@ from pathlib import Path
 import asyncio
 import hashlib
 import json
+import math
 import re
 import time
 import uuid
 
-from . import pr_waits, problems, sweeps
+from . import polls, pr_waits, problems, sweeps
+from .buttons import check as check_buttons, completion, finished, wait_keyboard
 from .control_api import WAIT_KINDS
 
 
@@ -21,6 +23,10 @@ FIXED_SIGNALS = frozenset(('topic.closed', 'worker.reattached', 'service.started
 
 
 WAIT_BUTTON = re.compile(r'wait:([0-9]{1,18}):([0-9]{1,18})\Z')
+EVERY_MIN = 5 * 60
+EVERY_MAX = 30 * 24 * 3600
+EVERY_UNITS = {'': 1, 's': 1, 'm': 60, 'h': 3600, 'd': 86400}
+EVERY = re.compile(r'([1-9][0-9]{0,7})([smhd]?)\Z')
 
 
 def install_schema(store):
@@ -77,19 +83,85 @@ def _at(value):
         raise ValueError('at must be an ISO 8601 date with a timezone.') from None
 
 
+def parse_every(text, minimum=EVERY_MIN, maximum=EVERY_MAX):
+    """Seconds for a period such as 300, 90m, 1h or 1d, between `minimum` and `maximum`."""
+    if type(text) is int:
+        seconds = text
+    elif isinstance(text, str):
+        match = EVERY.fullmatch(text.strip().lower())
+        if not match:
+            raise ValueError('every must be a whole number of seconds or a number with s, m, h or d, such as 1h or 1d.')
+        seconds = int(match.group(1)) * EVERY_UNITS[match.group(2)]
+    else:
+        raise ValueError('every must be a whole number of seconds or a number with s, m, h or d, such as 1h or 1d.')
+    if seconds < minimum:
+        raise ValueError('every must be at least %d minutes.' % (minimum // 60))
+    if seconds > maximum:
+        raise ValueError('every must be at most %d days.' % (maximum // 86400))
+    return seconds
+
+
+def next_occurrence(at, every, now):
+    """The first time `at + k * every` (k >= 0) strictly after `now`."""
+    if every <= 0 or not all(map(math.isfinite, (at, every, now))):
+        raise ValueError('at, every and now must be finite and every positive.')
+    if at > now:
+        return at
+    steps = math.floor((now - at) / every) + 1
+    candidate = at + steps * every
+    while candidate <= now:
+        candidate += every
+    while candidate - every > now and candidate - every >= at:
+        candidate -= every
+    return candidate
+
+
+def _format_every(seconds):
+    for unit, size in (('d', 86400), ('h', 3600), ('m', 60), ('s', 1)):
+        if seconds % size == 0:
+            return '%d%s' % (seconds // size, unit)
+    return '%ds' % seconds
+
+
+def _repeat_suffix(item):
+    detail = item.get('detail') or {}
+    every = detail.get('every')
+    if type(every) is not int or every <= 0:
+        return ''
+    return ' Repeats every %s, next %s.' % (_format_every(every), detail.get('at') or '')
+
+
 def _short(text, limit):
     text = ' '.join(text.split())
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
-def _keyboard(wait, buttons):
-    keyboard = []
-    index = 0
-    for row in buttons:
-        keyboard.append([{'text': button['text'], 'callback_data': 'wait:%d:%d' % (wait, index + offset)}
-                         for offset, button in enumerate(row)])
-        index += len(row)
-    return {'inline_keyboard': keyboard} if keyboard else None
+LOST_TIMER_LIMIT = 5
+
+
+def _future_time_at(detail, now):
+    at = detail.get('at')
+    if not isinstance(at, str):
+        return None
+    try:
+        return at if _at(at) > now else None
+    except ValueError:
+        return None
+
+
+def _lost_timer_notice(job, lost):
+    from .control_api import job_number
+    noun = 'timer that was' if len(lost) == 1 else 'timers that were'
+    lines = ['Job %s reopened. This cancelled %d %s still due:' % (
+        job_number(job['number'], job['iteration']), len(lost), noun)]
+    for wait_id, at, ask in lost[:LOST_TIMER_LIMIT]:
+        lines.append('wait %d, %s: "%s"' % (wait_id, at, _short(ask, 200)))
+    remaining = len(lost) - LOST_TIMER_LIMIT
+    if remaining > 0:
+        lines.append('and %d more: pending.list' % remaining)
+    lines.append('Re-arm it on its own job if it is still needed.' if len(lost) == 1
+                 else 'Re-arm each on its own job if it is still needed.')
+    return '\n'.join(lines)
 
 
 def _wait_status(store, item):
@@ -124,7 +196,8 @@ class WaitStore:
             (time.time(),)).fetchall()]
 
     def task_wait(self, topic, kind, ask, task=None, key=None, at=None, job=None, on=None,
-                  buttons=None, watch=False, pr=None, until=None, commit=None, signal=None, next=None, worker=None):
+                  buttons=None, watch=False, pr=None, until=None, commit=None, signal=None, next=None, worker=None, force_reply=None,
+                  poll=None, every=None):
         if kind not in WAIT_KINDS:
             raise ValueError('Wait kind must be ' + ', '.join(WAIT_KINDS) + '.')
         if not isinstance(ask, str) or not ask.strip():
@@ -135,9 +208,9 @@ class WaitStore:
         linked = self.task_get(task) if task is not None else None
         if task is not None and (not linked or linked['topic'] != topic):
             raise ValueError('Unknown job in this chat.')
-        supplied = {'at': at, 'job': job, 'on': on, 'buttons': buttons, 'pr': pr,
-                    'until': until, 'commit': commit, 'signal': signal, 'next': next}
-        allowed = {'owner': {'buttons'}, 'time': {'at'}, 'job': {'job', 'on'},
+        supplied = {'at': at, 'every': every, 'job': job, 'on': on, 'buttons': buttons, 'pr': pr, 'force_reply': force_reply or None,
+                    'until': until, 'commit': commit, 'signal': signal, 'next': next, 'poll': poll}
+        allowed = {'owner': {'buttons', 'force_reply', 'poll'}, 'time': {'at', 'every'}, 'job': {'job', 'on'},
                    'pr': {'pr', 'until', 'next'}, 'torii_update': {'commit'}, 'signal': {'signal'}}
         if any(value is not None and name not in allowed[kind] for name, value in supplied.items()):
             raise ValueError('Unexpected fields for a %s wait.' % kind)
@@ -148,9 +221,22 @@ class WaitStore:
         if kind == 'time':
             if any(value is not None for value in (job, on, buttons)):
                 raise ValueError('A time wait takes at, not job, on or buttons.')
+            seconds = None
+            if every is not None:
+                if worker is not None:
+                    raise ValueError('Workers cannot arm recurring waits.')
+                if task is not None:
+                    raise ValueError('A recurring wait is chat-level: give topic, not task.')
+                seconds = parse_every(every)
             next_check = _at(at)
-            detail = {'at': datetime.fromtimestamp(next_check, timezone.utc).isoformat()}
-            default_key = 'time:%s:%s:%s' % (waiter, detail['at'], ask_hash)
+            at_iso = datetime.fromtimestamp(next_check, timezone.utc).isoformat()
+            detail = {'at': at_iso}
+            if seconds is not None:
+                detail['every'] = seconds
+                detail['anchor'] = at_iso
+                default_key = 'time:%s:every:%d:%s:%s' % (waiter, seconds, at_iso, ask_hash)
+            else:
+                default_key = 'time:%s:%s:%s' % (waiter, detail['at'], ask_hash)
         elif kind == 'job':
             target = self.task_get(job) if job is not None else None
             if not target or job == task:
@@ -194,7 +280,15 @@ class WaitStore:
             from .formatting import markdown_to_html
             if len(ask) > 4096 or len(markdown_to_html(ask)) > 4096:
                 raise ValueError('The owner ask must fit in one Telegram message.')
-            detail = {'buttons': buttons or []}
+            if poll is not None and (buttons or force_reply):
+                raise ValueError('A poll wait takes no buttons or force_reply.')
+            if force_reply and not buttons:
+                raise ValueError('force_reply needs buttons.')
+            check_buttons(self, buttons or [])
+            if poll is not None:
+                polls.check(self, ask, poll)
+            detail = dict({'buttons': buttons or []}, **({'force_reply': True} if force_reply else {}),
+                          **({'poll': poll} if poll is not None else {}))
             default_key = 'owner:%s:%s' % (topic, uuid.uuid4().hex)
         with self.transaction():
             if self.get('topic_lifecycle:' + topic):
@@ -216,12 +310,18 @@ class WaitStore:
                 if pr_owner:
                     raise ValueError('PR #%s belongs to job %d; wait on that job with kind=job or use a chat-level PR wait.'
                                      % (match[2], pr_owner['id']))
-            existing = self.db.execute("""SELECT id,kind,detail FROM waits
+            existing = self.db.execute("""SELECT id,kind,ask,detail FROM waits
                 WHERE key=? AND source_worker IS ? AND state='armed'""", (key or default_key, worker)).fetchone()
             trigger = json.loads(existing['detail']) if existing else {}
             for name in ('head_sha', 'pending_since', 'not_found', 'arm_checked'):
                 trigger.pop(name, None)
-            if existing and (existing['kind'] != kind or kind != 'owner' and trigger != detail):
+            expected = dict(detail)
+            if existing and 'every' in trigger and 'every' in expected:
+                for name in ('at', 'series'):
+                    trigger.pop(name, None)
+                    expected.pop(name, None)
+            if existing and (existing['kind'] != kind or kind != 'owner' and trigger != expected or (trigger.get('poll') or poll)
+                             and (trigger.get('poll'), existing['ask']) != (poll, ask)):
                 raise ValueError('That key already names a different trigger.')
             if linked and kind == 'owner' and not watch:
                 self._replace_owner_waits(task, existing['id'] if existing else None)
@@ -236,14 +336,19 @@ class WaitStore:
                 wait = self.db.execute('''INSERT INTO waits(kind,key,topic,ask,detail,next_check,created,updated,source_worker)
                     VALUES (?,?,?,?,?,?,?,?,?)''', (kind, key or default_key, topic,
                     ask, json.dumps(detail), next_check, now, now, worker)).lastrowid
+                if 'every' in detail:
+                    detail['series'] = wait
+                    self.db.execute('UPDATE waits SET detail=? WHERE id=?', (json.dumps(detail), wait))
                 if kind in ('time', 'pr', 'torii_update'):
                     self.db.execute('''INSERT INTO service_requests(op,params,created,updated)
                         SELECT 'waits.changed','{}',?,? WHERE NOT EXISTS (SELECT 1 FROM service_requests
                             WHERE op='waits.changed' AND state='queued')''', (now, now))
-                markup = _keyboard(wait, buttons) if kind == 'owner' and buttons else None
+                markup = wait_keyboard(wait, buttons, force_reply) if kind == 'owner' and buttons else None
                 if markup:
                     outbox = self.enqueue_report(topic, ask, kind='wait-ask', reply_markup=markup)
                     self.db.execute('UPDATE waits SET ask_outbox=? WHERE id=?', (outbox, wait))
+                elif kind == 'owner' and poll:
+                    polls.prompt(self, wait, topic, ask, poll)
             if linked:
                 nonblocking = watch or kind == 'job' and target['topic'] != topic
                 self.db.execute('INSERT OR IGNORE INTO wait_jobs(wait,task,blocking,created) VALUES (?,?,?,?)',
@@ -272,16 +377,26 @@ class WaitStore:
             else:
                 self.wait_cancel(row['id'], 'replaced by a new ask', resume=False)
 
-    def wait_end_blocking(self, task, reason):
+    def wait_end_blocking(self, task, reason, *, notify=False):
         with self.transaction():
-            rows = self.db.execute('''SELECT w.id FROM waits w JOIN wait_jobs j ON j.wait=w.id
+            rows = self.db.execute('''SELECT w.id,w.kind,w.ask,w.detail FROM waits w JOIN wait_jobs j ON j.wait=w.id
                 WHERE j.task=? AND j.blocking=1 AND w.state='armed' ORDER BY w.id''', (task,)).fetchall()
+            now = time.time()
+            lost = []
             for row in rows:
                 count = self.db.execute('SELECT COUNT(*) FROM wait_jobs WHERE wait=?', (row['id'],)).fetchone()[0]
                 if count > 1:
                     self.db.execute('DELETE FROM wait_jobs WHERE wait=? AND task=?', (row['id'], task))
                 else:
                     self.wait_cancel(row['id'], reason, resume=False)
+                    if notify and row['kind'] == 'time':
+                        at = _future_time_at(json.loads(row['detail']), now)
+                        if at is not None:
+                            lost.append((row['id'], at, row['ask']))
+            if lost:
+                job = self.task_get(task)
+                if job and not self.get('topic_lifecycle:' + job['topic']):
+                    self.message_event(job['topic'], _lost_timer_notice(job, lost), from_name='Torii', preview=False)
             self.refresh_owner_waiting()
 
     def wait_resume_unblocked(self, reason='The wait ended without another trigger.'):
@@ -321,8 +436,13 @@ class WaitStore:
             if row['edit_message'] is None:
                 self.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (row['id'],))
             return
-        if row['reply_markup']:
-            outbox = self.enqueue_report(item['topic'], row['text'], kind='wait-ask', edit=row['telegram_message'])
+        if item['detail'].get('poll') and not item['detail'].get('poll_plain'):
+            return polls.close(self, item, dict(row))
+        if row['reply_markup'] and not finished(row['reply_markup']):
+            labels = [[button['text'] for button in line] for line in item['detail']['buttons']]
+            markup = completion(labels, item['detail'].get('chosen')) if item['state'] == 'fired' else None
+            outbox = self.enqueue_report(item['topic'], row['text'], kind='wait-ask', edit=row['telegram_message'],
+                                         reply_markup=markup)
             self.db.execute('UPDATE waits SET ask_outbox=? WHERE id=?', (outbox, item['id']))
 
     def wait_ready(self, task, message, wait=None, reason=None):
@@ -330,7 +450,7 @@ class WaitStore:
             job = self.task_get(task)
             if job['status'] != 'waiting':
                 return job
-            self.wait_end_blocking(task, reason or 'job ready')
+            self.wait_end_blocking(task, reason or 'job ready', notify=True)
             self.db.execute('INSERT INTO task_wait_wakes(task,message,wait,reason) VALUES (?,?,?,?)',
                             (task, message, wait, reason))
             self.task_row_write(task, {'status': 'open', 'reason': None, 'updated': time.time()})
@@ -339,7 +459,7 @@ class WaitStore:
     def wait_open_round(self, task, message, wait=None, opened_by='wait', reason=None):
         with self.transaction():
             job = self.task_get(task)
-            self.wait_end_blocking(task, reason or 'job round reopened')
+            self.wait_end_blocking(task, reason or 'job round reopened', notify=True)
             if job['status'] == 'open':
                 return job
             now = time.time()
@@ -352,7 +472,7 @@ class WaitStore:
         return self.task_get(task)
 
     def wait_fire(self, wait, message=None, choice=None, outcome=None, reuse_callback=False, proof=None, check=None,
-                  shared=None):
+                  shared=None, index=None):
         """Fire one wait. Waits fired with one `shared` dict add their lines to one callback per chat."""
         with self.transaction():
             item = self.wait_get(wait)
@@ -365,7 +485,7 @@ class WaitStore:
                 arguments = json.loads(pending['arguments'])
                 message, choice, outcome = arguments['message'], arguments['choice'], arguments['outcome']
                 reuse_callback = arguments['reuse_callback']
-                proof, check = arguments['proof'], arguments['check']
+                proof, check, index = arguments['proof'], arguments['check'], arguments.get('index')
             origin = None
             if message is not None:
                 origin = self.db.execute('SELECT * FROM messages WHERE id=?', (message,)).fetchone()
@@ -383,20 +503,33 @@ class WaitStore:
                         spawn_guard(self, link['task'])
                     except Refused:
                         arguments = dict(message=message, choice=choice, outcome=outcome,
-                                         reuse_callback=reuse_callback, proof=proof, check=check)
+                                         reuse_callback=reuse_callback, proof=proof, check=check, index=index)
                         self.db.execute('INSERT OR IGNORE INTO wait_pending_fires(wait,arguments) VALUES (?,?)',
                                         (wait, json.dumps(arguments)))
                         self.db.execute('UPDATE waits SET next_check=? WHERE id=?', (time.time() + 5, wait))
                         return item
             outcome = outcome or ('choice:' + choice if choice is not None else
                                   {'owner': 'answered', 'time': 'due', 'job': 'done', 'signal': 'seen'}.get(item['kind'], 'manual'))
+            now = time.time()
             self.db.execute("UPDATE waits SET state='fired',outcome=?,fired_by=?,updated=?,next_check=NULL WHERE id=?",
-                            (outcome, str(message) if message is not None else None, time.time(), wait))
+                            (outcome, str(message) if message is not None else None, now, wait))
             self.db.execute('DELETE FROM wait_pending_fires WHERE wait=?', (wait,))
+            if item['kind'] == 'time' and 'every' in item['detail'] and not self.get('topic_lifecycle:' + item['topic']):
+                anchor = item['detail']['anchor']
+                every = item['detail']['every']
+                next_check = next_occurrence(_at(anchor), every, now)
+                next_detail = {'at': datetime.fromtimestamp(next_check, timezone.utc).isoformat(),
+                               'every': every, 'anchor': anchor, 'series': item['detail'].get('series', item['id'])}
+                self.db.execute('''INSERT INTO waits(kind,key,topic,ask,detail,next_check,created,updated,source_worker)
+                    VALUES (?,?,?,?,?,?,?,?,?)''', (item['kind'], item['key'], item['topic'],
+                    item['ask'], json.dumps(next_detail), next_check, now, now, item['source_worker']))
+            labels = [button['text'] for row in item['detail'].get('buttons') or [] for button in row]
+            if choice in labels:
+                item['detail']['chosen'] = index if index is not None and labels[index:index + 1] == [choice] else labels.index(choice)
             if proof is not None:
                 item['detail']['proof'] = proof
-                self.db.execute('UPDATE waits SET detail=? WHERE id=?', (json.dumps(item['detail']), wait))
-            self._clear_owner_buttons(item)
+            self.db.execute('UPDATE waits SET detail=? WHERE id=?', (json.dumps(item['detail']), wait))
+            self._clear_owner_buttons(dict(item, state='fired'))
             reason = 'dependency was dropped' if item['kind'] == 'job' and outcome == 'dropped' else outcome
             cause = {'answered': 'The question was answered.', 'due': 'The scheduled time arrived.',
                      'done': 'The dependency is done.', 'dropped': 'The dependency was dropped.',
@@ -582,8 +715,9 @@ class WaitStore:
                     if item['kind'] == 'owner' and item['ask_outbox'] is not None:
                         self._clear_owner_buttons(item)
                         self.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (item['ask_outbox'],))
-                        outbox = self.enqueue_report(destination, item['ask'], kind='wait-ask',
-                            reply_markup=_keyboard(item['id'], item['detail']['buttons']))
+                        outbox = (polls.prompt(self, item['id'], destination, item['ask'], item['detail']['poll'])
+                                  if item['detail'].get('poll') else self.enqueue_report(destination, item['ask'], kind='wait-ask',
+                            reply_markup=wait_keyboard(item['id'], item['detail']['buttons'], item['detail'].get('force_reply'))))
                         self.db.execute('UPDATE waits SET ask_outbox=? WHERE id=?', (outbox, item['id']))
                     self.db.execute('UPDATE waits SET topic=?,updated=? WHERE id=?',
                                     (destination, time.time(), item['id']))
@@ -605,8 +739,7 @@ class WaitStore:
                 self.wait_fire(item['id'], message)
 
     def refresh_owner_waiting(self):
-        rows = self.db.execute("SELECT id FROM waits WHERE kind='owner' AND state!='armed'").fetchall()
-        for row in rows:
+        for row in self.db.execute("SELECT id FROM waits WHERE kind='owner' AND state!='armed'"):
             self._clear_owner_buttons(self.wait_get(row['id']))
         home = self.get('coordinator_home_topic')
         if not home or not self.topic(home) or self.get('topic_lifecycle:' + home):
@@ -615,23 +748,24 @@ class WaitStore:
         previous = self.get('owner_waiting_card')
         if not previous and not data['waits']:
             return
-        text = pending_text(self, data, limit=4096)
-        old = self.db.execute('SELECT * FROM outbox WHERE id=? AND topic=?',
-                              (previous, home)).fetchone() if previous else None
-        if old and old['text'] == text and not old['retired']:
-            return
+        text = pending_text(self, data, limit=4096).replace('\x00', '')
+        signature = hashlib.sha256(text.encode()).hexdigest()
+        old = self.db.execute('SELECT * FROM outbox WHERE id=? AND topic=?', (previous, home)).fetchone()
+        if old and (not old['retired'] or self.get('owner_waiting_rejected') == previous):
+            if old['text'] == text or self.get('owner_waiting_signature') == signature:
+                return
         edit = (old['telegram_message'] or old['edit_message']) if old else None
-        if old and self.get('wait_sending:' + str(old['id']), False):
-            self.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (old['id'],))
+        sending = old and self.get('wait_sending:' + str(previous))
+        if sending:
+            self.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (previous,))
             if edit is None:
                 return
-        elif old and not old['delivered'] and not old['retired']:
-            self.db.execute('UPDATE outbox SET text=? WHERE id=?', (text, old['id']))
-            return
-        if old and not old['delivered']:
-            self.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (old['id'],))
-        outbox = self.enqueue_report(home, text, kind='owner-waiting', edit=edit)
-        self.put('owner_waiting_card', outbox)
+        if old and not old['delivered'] and not old['retired'] and not sending:
+            redacted, _ = self._redact_report(text)
+            self.db.execute('UPDATE outbox SET text=? WHERE id=?', (redacted, previous))
+        else:
+            self.put('owner_waiting_card', self.enqueue_report(home, text, kind='owner-waiting', edit=edit))
+        self.put('owner_waiting_signature', signature)
 
 
 def pending_data(store, topic=None, owner=False):
@@ -641,7 +775,7 @@ def pending_data(store, topic=None, owner=False):
 def pending_text(store, data, limit=None):
     lines = []
     for item in data['waits']:
-        ask = _short(item['ask'], 400)
+        ask = _short(item['ask'], 400) + _repeat_suffix(item)
         if item['jobs']:
             for job in item['jobs']:
                 lines.append('%s · %s: %s' % (_short(store.topic(job['topic'])['name'], 80),
@@ -675,6 +809,8 @@ def owner_header(store, topic):
 def op_tasks_wait(store, ctx, kind, ask, task=None, topic=None, **params):
     from .control_api import Refused, Result
     if ctx.source_worker is not None:
+        if params.get('every') is not None:
+            raise Refused('Workers cannot arm recurring waits.')
         if not store.db.execute('SELECT 1 FROM workers WHERE id=? AND task=?', (ctx.source_worker, task)).fetchone():
             raise Refused('A worker can only arm waits on its own job.')
         if kind == 'owner':
@@ -709,7 +845,8 @@ def op_pending_list(store, ctx, topic=None, owner=False):
     from .control_api import Result
     data = pending_data(store, topic, owner)
     return Result(True, pending_text(store, data) if owner else
-                  '\n'.join(_wait_status(store, item) + ' ' + item['ask'] for item in data['waits']) or 'No waits.', data)
+                  '\n'.join(_wait_status(store, item) + ' ' + item['ask'] + _repeat_suffix(item)
+                            for item in data['waits']) or 'No waits.', data)
 
 
 def op_pending_fire(store, ctx, wait, message, choice=None):
@@ -764,6 +901,10 @@ def accept_reply(store, topic, reply, message, text=None):
 def accept_button(store, topic, message, data):
     if not isinstance(data, str):
         return 'stale_callback'
+    done = polls.DONE.fullmatch(data)
+    if done:
+        with store.transaction():
+            return polls.accept_done(store, topic, message, int(done.group(1)))
     match = WAIT_BUTTON.fullmatch(data)
     if match is None:
         return 'stale_callback'
@@ -783,7 +924,7 @@ def accept_button(store, topic, message, data):
             return 'stale_callback'
         choice = buttons[index]['text']
         origin = _callback(store, topic, 'Owner chose %s.' % choice)
-        store.wait_fire(item['id'], origin, choice, reuse_callback=True)
+        store.wait_fire(item['id'], origin, choice, reuse_callback=True, index=index)
     return 'wait_choice_received'
 
 

@@ -60,7 +60,7 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
 
     def close_round(self, outcome='done'):
         with self.store.db:
-            self.store.db.execute('UPDATE tasks SET status=? WHERE id=?', (outcome, self.job['id']))
+            self.store.db.execute('UPDATE tasks SET status=?,updated=2 WHERE id=?', (outcome, self.job['id']))
             self.store.db.execute('UPDATE task_iterations SET closed=2,outcome=? WHERE task=? AND k=0',
                                   (outcome, self.job['id']))
 
@@ -96,7 +96,7 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.ok, result)
         self.assertIs(self.store.get('session_delete'), True)
 
-    async def test_closed_worker_files_trashed_for_claude_and_codex(self):
+    async def test_closed_worker_files_deleted_for_claude_and_codex(self):
         for provider in ('claude', 'codex'):
             with self.subTest(provider=provider):
                 path = self.file(provider)
@@ -105,8 +105,144 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
                 self.close_round()
                 await self.sweep()
                 self.assertFalse(path.exists())
-                self.assertEqual(next(self.trash.glob('*' + path.name)).read_bytes(), b'fixture session data')
+                self.assertFalse(self.trash.exists())
+                self.assertEqual(self.store.db.execute('SELECT state FROM session_deletions WHERE provider=?',
+                                                       (provider,)).fetchone()[0], 'deleted')
                 self.assertTrue(self.store.db.execute('SELECT result FROM workers WHERE id=?', (worker,)).fetchone()[0])
+
+    async def test_closed_job_whose_round_ended_waiting_is_deleted_after_retention(self):
+        path = self.file()
+        self.remember(self.worker())
+        with self.store.db:
+            self.store.db.execute("UPDATE task_iterations SET closed=2,outcome='waiting' WHERE task=?", (self.job['id'],))
+        for status in ('open', 'waiting', 'interrupted'):
+            with self.store.db:
+                self.store.db.execute('UPDATE tasks SET status=?,updated=2 WHERE id=?', (status, self.job['id']))
+            await self.sweep()
+            self.assertTrue(path.exists(), status)
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET status='done',updated=? WHERE id=?", (time.time(), self.job['id']))
+        await self.sweep()
+        self.assertTrue(path.exists(), 'a job closed inside retention keeps its session')
+        with self.store.db:
+            self.store.db.execute('UPDATE tasks SET updated=2 WHERE id=?', (self.job['id'],))
+        await self.sweep()
+        self.assertFalse(path.exists())
+
+    def session_folder(self, path):
+        folder = path.with_name(path.name[:-len('.jsonl')])
+        for name in ('subagents/agent-1.jsonl', 'tool-results/result.txt'):
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text('fixture')
+        return folder
+
+    async def test_session_folder_is_deleted_with_its_transcript(self):
+        path = self.file()
+        folder = self.session_folder(path)
+        outside = self.root / 'outside.txt'
+        outside.write_text('kept')
+        (folder / 'subagents' / 'link').symlink_to(outside)
+        (folder / 'tool-results' / 'linked-folder').symlink_to(self.root, target_is_directory=True)
+        self.remember(self.worker())
+        self.close_round()
+        await self.sweep()
+        self.assertFalse(path.exists())
+        self.assertFalse(os.path.lexists(folder))
+        self.assertEqual(outside.read_text(), 'kept')
+        self.assertFalse(self.trash.exists())
+        self.assertEqual([row[0] for row in self.store.db.execute('SELECT state FROM session_deletions')], ['deleted'])
+
+    async def test_linked_or_mismatched_session_folder_is_left_alone(self):
+        linked, mismatched = self.file(), self.file(sid=OTHER)
+        target = self.session_folder(self.root / 'elsewhere' / (SID + '.jsonl'))
+        linked.with_name(SID).symlink_to(target, target_is_directory=True)
+        other = self.session_folder(mismatched.with_name(OTHER + '-copy.jsonl'))
+        self.remember(self.worker())
+        self.remember(self.worker(sid=OTHER), sid=OTHER)
+        self.close_round()
+        await self.sweep()
+        self.assertFalse(linked.exists())
+        self.assertFalse(mismatched.exists())
+        self.assertTrue(linked.with_name(SID).is_symlink())
+        self.assertTrue((target / 'subagents/agent-1.jsonl').exists())
+        self.assertTrue((other / 'tool-results/result.txt').exists())
+
+    async def test_open_session_folder_keeps_the_session(self):
+        path = self.file()
+        folder = self.session_folder(path)
+        self.remember(self.worker())
+        self.close_round()
+        with patch('coordinator.host_os.user_lsof_paths', return_value=[folder / 'subagents/agent-1.jsonl']):
+            await self.sweep()
+        self.assertTrue(path.exists())
+        self.assertTrue(folder.is_dir())
+
+    async def test_compressed_codex_rollout_is_deleted_and_a_double_match_kept(self):
+        compressed = self.file('codex')
+        compressed = compressed.rename(compressed.with_name(compressed.name + '.zst'))
+        both = self.file('codex', sid=OTHER)
+        both.with_name(both.name + '.zst').write_bytes(b'compressed copy')
+        self.remember(self.worker('codex'), 'codex')
+        self.remember(self.worker('codex', sid=OTHER), 'codex', sid=OTHER)
+        self.close_round()
+        await self.sweep()
+        self.assertFalse(compressed.exists())
+        self.assertTrue(both.exists())
+        self.assertTrue(both.with_name(both.name + '.zst').exists())
+
+    async def test_change_between_inspection_and_unlink_keeps_the_session(self):
+        path = self.file()
+        folder = self.session_folder(path)
+        self.remember(self.worker())
+        self.close_round()
+        real_eligible = session_storage.SessionStorage.eligible
+        calls = []
+
+        def eligible(storage, record, cutoff):
+            calls.append(record['session'])
+            if len(calls) == 2:
+                with path.open('ab') as stream:
+                    stream.write(b'late write')
+            return real_eligible(storage, record, cutoff)
+        with patch.object(session_storage.SessionStorage, 'eligible', eligible):
+            await self.sweep()
+        self.assertEqual(calls, [SID, SID])
+        self.assertTrue(path.read_bytes().endswith(b'late write'))
+        self.assertTrue((folder / 'subagents/agent-1.jsonl').exists())
+        self.assertIsNone(self.store.db.execute('SELECT 1 FROM session_deletions').fetchone())
+        self.assertIsNotNone(self.store.db.execute("SELECT 1 FROM sweep_failures WHERE sweep='session-trash'").fetchone())
+
+    async def test_crash_after_unlink_settles_the_plan_as_deleted(self):
+        path = self.file()
+        self.remember(self.worker())
+        self.close_round()
+        real_delete = session_storage.delete_file
+
+        def delete_then_crash(root, plan):
+            real_delete(root, plan)
+            raise SimulatedCrash('simulated crash')
+        with patch.object(session_storage, 'delete_file', delete_then_crash):
+            with self.assertRaisesRegex(SimulatedCrash, 'simulated crash'):
+                await self.sweep()
+        self.assertFalse(path.exists())
+        self.store.close()
+        self.store = Store(self.root / 'state')
+        self.assertEqual(self.store.db.execute('SELECT state FROM session_deletions').fetchone()[0], 'pending')
+        await self.sweep()
+        self.assertEqual(self.store.db.execute('SELECT state FROM session_deletions').fetchone()[0], 'deleted')
+
+    async def test_old_trash_plan_for_an_unchanged_file_is_dropped_then_deleted(self):
+        path = self.file()
+        self.remember(self.worker())
+        self.close_round()
+        with patch.object(session_storage, 'delete_file', side_effect=SimulatedCrash('simulated crash')):
+            with self.assertRaisesRegex(SimulatedCrash, 'simulated crash'):
+                await self.sweep()
+        with self.store.db:
+            self.store.db.execute("UPDATE session_deletions SET state='trash_pending'")
+        await self.sweep()
+        self.assertFalse(path.exists())
+        self.assertEqual([row[0] for row in self.store.db.execute('SELECT state FROM session_deletions')], ['deleted'])
 
     def second_closed_job(self):
         job = self.store.task_create('1:2', 'Other')
@@ -114,10 +250,11 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         self.remember(worker, sid=OTHER)
         with self.store.db:
             self.store.db.execute("UPDATE tasks SET status='done' WHERE id=?", (job['id'],))
+            self.store.db.execute("UPDATE tasks SET updated=2 WHERE id=?", (job['id'],))
             self.store.db.execute("UPDATE task_iterations SET closed=2,outcome='done' WHERE task=?", (job['id'],))
         return job, worker, self.file(sid=OTHER)
 
-    async def test_session_file_is_not_trashed_after_its_job_reopens(self):
+    async def test_session_file_is_not_deleted_after_its_job_reopens(self):
         path = self.file()
         worker = self.worker()
         self.remember(worker)
@@ -133,28 +270,30 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
             return result
         with patch.object(session_storage.SessionStorage, 'settled', settled):
             await self.sweep()
-        self.assertTrue(path.exists(), 'a session was trashed after its job reopened')
+        self.assertTrue(path.exists(), 'a session was deleted after its job reopened')
         self.assertFalse(other_path.exists())
 
-    async def test_one_failed_trash_backs_off_and_the_next_session_moves(self):
+    async def test_one_refused_unlink_backs_off_and_the_next_session_goes(self):
         path = self.file()
         self.remember(self.worker())
         self.close_round()
         _, _, other_path = self.second_closed_job()
-        real_trash = session_storage.trash_file
+        real_unlink = os.unlink
 
-        def trash(root, plan, folder):
-            if Path(plan['path']).name == path.name:
-                raise PermissionError('fixture trash refusal')
-            return real_trash(root, plan, folder)
-        with patch.object(session_storage, 'trash_file', trash):
+        def unlink(name, *, dir_fd=None):
+            if name == path.name:
+                raise PermissionError('fixture unlink refusal')
+            return real_unlink(name, dir_fd=dir_fd)
+        with patch.object(session_storage.os, 'unlink', unlink):
             await self.sweep()
         self.assertTrue(path.exists())
         self.assertFalse(other_path.exists())
         [detail] = [row[0] for row in self.store.db.execute(
             "SELECT detail FROM problems WHERE area='cleanup' AND code='session-trash-failed'")]
-        self.assertRegex(detail, r'^item=claude:%s failures=1 PermissionError: fixture trash refusal at '
-                                 r'test_session_storage\.py:\d+ trash' % SID)
+        self.assertRegex(detail, r'^item=claude:%s failures=1 PermissionError: fixture unlink refusal at '
+                                 r'test_session_storage\.py:\d+ unlink' % SID)
+        self.assertIsNone(self.store.db.execute('SELECT 1 FROM session_deletions WHERE path LIKE ?',
+                                                ('%' + path.name,)).fetchone())
         with patch('coordinator.sweeps.time.time', return_value=time.time() + 61):
             await self.sweep()
         self.assertFalse(path.exists())
@@ -318,14 +457,14 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.sweep()
         self.assertTrue(target.exists())
         with self.assertRaises((ValueError, OSError)):
-            session_storage.trash_file(self.home / 'projects', {'path': '../outside'}, self.trash)
+            session_storage.delete_file(self.home / 'projects', {'path': '../outside'})
 
     async def test_crash_after_record_before_delete_resumes_and_does_not_delete_replacement(self):
         from coordinator import session_storage
         path = self.file()
         self.remember(self.worker())
         self.close_round()
-        with patch.object(session_storage, 'trash_file', side_effect=SimulatedCrash('simulated crash')):
+        with patch.object(session_storage, 'delete_file', side_effect=SimulatedCrash('simulated crash')):
             with self.assertRaisesRegex(SimulatedCrash, 'simulated crash'):
                 await self.sweep()
         planned = self.store.db.execute('SELECT * FROM session_deletions').fetchone()
@@ -344,7 +483,7 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         path = self.file()
         self.remember(self.worker())
         self.close_round()
-        with patch.object(session_storage, 'trash_file', side_effect=SimulatedCrash('simulated crash')):
+        with patch.object(session_storage, 'delete_file', side_effect=SimulatedCrash('simulated crash')):
             with self.assertRaisesRegex(SimulatedCrash, 'simulated crash'):
                 await self.sweep()
         saved = path.with_suffix('.saved')
@@ -359,7 +498,7 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         path = self.file()
         self.remember(self.worker())
         self.close_round()
-        with patch.object(session_storage, 'trash_file', side_effect=SimulatedCrash('simulated crash')):
+        with patch.object(session_storage, 'delete_file', side_effect=SimulatedCrash('simulated crash')):
             with self.assertRaisesRegex(SimulatedCrash, 'simulated crash'):
                 await self.sweep()
         outside = self.root / 'outside'
@@ -538,7 +677,7 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.sweep()
         self.assertFalse(path.exists())
 
-    async def test_archived_codex_rollout_is_moved(self):
+    async def test_archived_codex_rollout_is_deleted(self):
         path = self.file('codex')
         archived = self.home / 'archived_sessions' / path.name
         archived.parent.mkdir()
@@ -547,9 +686,9 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         self.close_round()
         await self.sweep()
         self.assertFalse(archived.exists())
-        self.assertEqual(next(self.trash.iterdir()).read_bytes(), b'fixture session data')
+        self.assertFalse(self.trash.exists())
 
-    async def test_antigravity_trashes_conversation_and_keeps_the_profile(self):
+    async def test_antigravity_deletes_conversation_and_keeps_the_profile(self):
         root = self.home / 'provider-data'
         path = root / 'conversations' / (SID + '.db')
         path.parent.mkdir(parents=True)
@@ -563,7 +702,7 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.sweep()
         self.assertFalse(path.exists())
         self.assertTrue(setting.exists())
-        self.assertEqual(next(self.trash.iterdir()).read_bytes(), b'fixture conversation')
+        self.assertFalse(self.trash.exists())
 
     async def test_claude_ignores_an_archived_copy_and_codex_treats_it_as_ambiguous(self):
         claude = self.file()
@@ -588,7 +727,7 @@ class SessionStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.sweep()
         self.assertFalse(path.exists())
         self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT provider,state FROM session_deletions')],
-                         [('claude', 'trashed')])
+                         [('claude', 'deleted')])
 
     async def test_live_parent_launch_on_the_home_does_not_keep_a_conversation_file(self):
         root = self.home / 'provider-data'

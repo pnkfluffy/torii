@@ -1,15 +1,18 @@
 """Offline parent reply forwarding across native providers and restarts."""
 
+import asyncio
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from coordinator import control_api, control_ui, mcp, parent_replies, reactions
+from coordinator import control_api, control_ui, mcp, parent_replies, parent_state, reactions, service as service_module
 from coordinator.formatting import markdown_to_html
 from coordinator.providers import ProviderRunner
 from coordinator.reactions import deliver_reaction, parent_tools
@@ -17,12 +20,30 @@ from coordinator.service import Service
 from coordinator.session import CoordinatorSession
 from coordinator.store import Store
 from coordinator.telegram import Telegram, TelegramError
-from tests import test_codex_parent, test_opencode_parent, test_parent_turns
+from tests import test_antigravity_parent, test_codex_parent, test_opencode_parent, test_parent_turns
 from tests.support import telegram_text, until
 from tests.test_service import FakeTelegram
 
 
 PROVIDERS = ('opencode', 'claude', 'codex')
+
+
+class AntigravityReplyTests(test_antigravity_parent.ParentCase):
+    async def test_nul_only_reply_retries_once_then_reports_an_empty_answer(self):
+        self.assertTrue(self.pick(model='model-b-low').ok)
+        self.scenario(upstream_error='\n\x00\n')
+        session = await self.start()
+        owner = self.row()
+        await self.send(session, owner)
+        self.assertEqual([row['id'] for row in self.store.messages_pending()], [owner['id']])
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM outbox WHERE topic='chat'").fetchone())
+        await self.send(session, owner)
+        self.assertEqual(self.store.messages_pending(), [])
+        replies = self.store.db.execute("SELECT text FROM outbox WHERE topic='chat'")
+        self.assertEqual([row[0] for row in replies],
+                         ['Antigravity returned an empty answer. Resend your message or rephrase it.'])
+        failure = self.store.db.execute("SELECT detail FROM problems WHERE code='parent-turn-failed'").fetchone()
+        self.assertEqual(failure[0], 'provider=antigravity code=empty_reply')
 
 
 class ParentCase:
@@ -143,6 +164,11 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     "    while not (root/'forward-release').exists():",
                     "        time.sleep(.01)",
                     "    answer=json.loads((root/'forward-response.json').read_text())",
+                    "    for tool in answer.get('tools',[]):",
+                    "        hold=tool.pop('hold',False)",
+                    "        emit({'type':'assistant','parent_tool_use_id':tool.pop('parent',None),'message':{'role':'assistant','content':[dict(tool,type='tool_use')]}})",
+                    "        while hold and not (root/'result-release').exists():",
+                    "            time.sleep(.01)",
                     "    emit({'type':'assistant','message':{'role':'assistant','content':[{'type':'thinking','thinking':'PRIVATE THINKING'},{'type':'text','text':answer['text']}]}})",
                     "    emit({'type':'result','subtype':'error' if answer.get('error') else 'success','is_error':answer.get('error',False),'result':answer['text']})"])
                 binary.write_text(test_parent_turns.FAKE.replace(old, new).replace(
@@ -195,6 +221,51 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     await case.send(owner)
                     await case.finish()
                     self.assertIsNone(case.store.get(pause_key + '_notice'))
+
+    async def test_a_paused_chat_tries_its_account_again_only_for_an_owner_message_no_turn_carried(self):
+        from coordinator.session import AccountsUnavailable
+        for provider in ('claude', 'codex'):
+            with self.subTest(provider=provider):
+                async with self.case(provider) as case:
+                    service, alias = case.service, case.session.account_alias
+                    refusal = AccountsUnavailable(time.time() + 3600, provider=provider, alias=alias)
+                    service.pause_parent(case.topic, refusal)
+                    await case.send(case.row())
+                    service.pause_parent(case.topic, refusal)
+                    service.sessions.pop(case.topic)
+                    tries = AsyncMock(side_effect=refusal)
+                    service.session_factory = tries
+                    with patch('coordinator.parent.retry_paused', AsyncMock()), \
+                            patch.object(service, 'parent_available', return_value=False):
+                        await service.start_session(case.topic)
+                        self.assertEqual(tries.await_count, 0)
+                        case.row('Owner asks again')
+                        await service.start_session(case.topic)
+                        self.assertEqual(tries.await_count, 1)
+
+    async def test_a_paused_chat_counts_the_owner_message_a_lost_turn_notice_carried(self):
+        from coordinator.session import AccountsUnavailable
+        for provider in ('claude', 'codex'):
+            with self.subTest(provider=provider):
+                async with self.case(provider) as case:
+                    service, store, key = case.service, case.store, case.session.key
+                    refusal = AccountsUnavailable(time.time() + 3600, provider=provider,
+                                                  alias=case.session.account_alias)
+                    service.pause_parent(case.topic, refusal)
+                    owner = case.row('Owner asks')
+                    with store.db:
+                        store.db.execute("UPDATE messages SET delivered='uncertain' WHERE id=?", (owner['id'],))
+                    parent_state.settle(store, key, {owner['id']}, lambda rows: set())
+                    notice = store.db.execute("SELECT * FROM messages WHERE kind='callback' ORDER BY id DESC").fetchone()
+                    await case.send(dict(notice))
+                    service.pause_parent(case.topic, refusal)
+                    service.sessions.pop(case.topic)
+                    tries = AsyncMock(side_effect=refusal)
+                    service.session_factory = tries
+                    with patch('coordinator.parent.retry_paused', AsyncMock()), \
+                            patch.object(service, 'parent_available', return_value=False):
+                        await service.start_session(case.topic)
+                    self.assertEqual(tries.await_count, 0)
 
     async def test_plain_owner_answer_forwards_for_every_provider(self):
         for provider in PROVIDERS:
@@ -435,7 +506,7 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                     name = {'opencode': 'OpenCode', 'claude': 'Claude', 'codex': 'Codex'}[provider]
                     notice = '%s returned an empty answer. Resend your message or rephrase it.' % name
                     expected = ['Final answer']
-                    for text in ('', ' \n\t '):
+                    for text in ('\n\x00\n', '', ' \n\t '):
                         question = case.row('Empty result')
                         await case.next_turn()
                         await case.send(question)
@@ -527,6 +598,132 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 store.close()
 
+    def test_a_finished_turn_forgets_its_lost_turn_notice_and_keeps_one_that_waits_again(self):
+        from coordinator import parent_state
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            try:
+                with store.db:
+                    store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('chat',1,1,'Chat',?,1)",
+                                     (directory,))
+                session = SimpleNamespace(store=store, key='coordinator:chat', provider='claude', account_alias='team',
+                                          host_id='host')
+                rows = [store.message_save('chat', 'owner', text)['id'] for text in ('first', 'second')]
+                for row in rows:
+                    store.message_sending(row)
+                    parent_state.settle(store, 'coordinator:chat', [row], lambda found: set())
+                finished, waiting = [row['id'] for row in store.messages_pending()]
+                store.message_sending(finished)
+                store.messages_confirm([finished], 'replayed')
+                parent_replies.completed(session, 'turn', [finished, waiting], 'Done.')
+                self.assertEqual(store.get('coordinator:chat_lost_turns'), {str(waiting): [rows[1]]})
+            finally:
+                store.close()
+
+    def lost_turn_notice(self, store, directory):
+        from coordinator import parent_state
+        with store.db:
+            store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('chat',1,1,'Chat',?,1)",
+                             (directory,))
+        row = store.message_save('chat', 'owner', 'rotate the prod keys', telegram_message=101)['id']
+        store.message_sending(row)
+        store.messages_confirm([row], 'replayed')
+        parent_state.settle(store, 'coordinator:chat', [row], lambda found: set())
+        notice, = [item['id'] for item in store.messages_pending()]
+        store.message_sending(notice)
+        store.messages_confirm([notice], 'replayed')
+        session = SimpleNamespace(store=store, key='coordinator:chat', provider='claude', account_alias='team',
+                                  host_id='host', retries_in_place=False, _rows={})
+        return session, row, notice
+
+    def test_a_failed_lost_turn_notice_tells_the_owner_about_the_messages_it_names(self):
+        from coordinator import parent_state
+        for recorded in (True, False):
+            with self.subTest(turn_start_recorded=recorded), tempfile.TemporaryDirectory() as directory:
+                store = Store(Path(directory))
+                try:
+                    session, row, notice = self.lost_turn_notice(store, directory)
+                    if recorded:
+                        parent_replies.started(session, 'turn', set(), initial=[notice])
+                    parent_replies.failed(session, 'turn', [notice], 'provider_error', 'boom')
+                    told = [tuple(item) for item in store.db.execute('SELECT text,reply_to FROM outbox')]
+                    self.assertEqual(told, [(parent_replies.notice('claude', 'provider_error'), 101)])
+                    self.assertIsNone(store.get('coordinator:chat_lost_turns'))
+                    self.assertTrue(parent_state.owner_replied(store, 'chat', {'id': row, 'telegram_message': 101}))
+                    parent_state.hand_over(store, 'coordinator:chat')
+                    self.assertEqual(store.messages_pending(), [])
+                finally:
+                    store.close()
+
+    def test_a_lost_turn_answer_sent_before_reattach_is_not_forwarded_again(self):
+        for case in ('pending', 'delivered', 'other owner', 'unquoted', 'other sender', 'retired', 'old', 'no cursor'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                store = Store(Path(directory))
+                try:
+                    session, row, notice = self.lost_turn_notice(store, directory)
+                    with store.db:
+                        if case not in ('old', 'no cursor'):
+                            reactions.handed_off(store, row)
+                        target = {'other owner': 102, 'unquoted': None}.get(case, 101)
+                        sender = 'other' if case == 'other sender' else 'chat'
+                        report = store.enqueue_report('chat', 'Tool answer', sender=sender, reply_to=target)
+                        if case == 'old':
+                            reactions.handed_off(store, row)
+                        if case == 'retired':
+                            store.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (report,))
+                    if case == 'delivered':
+                        store.delivered(report, 201)
+                    parent_replies.started(session, 'turn', set(), initial=[notice])
+                    attempted = {row} if case == 'pending' else set()
+                    parent_replies.completed(session, 'turn', [notice], 'Final answer', replied=attempted)
+                    replies = [tuple(item) for item in store.db.execute(
+                        "SELECT text,reply_to FROM outbox WHERE kind='parent-reply'")]
+                    answered = case in ('pending', 'delivered', 'no cursor')
+                    self.assertEqual(replies, [] if answered else [('Final answer', 101)])
+                finally:
+                    store.close()
+
+    def test_a_partly_answered_lost_turn_settles_only_the_unanswered_owner_without_retry(self):
+        for case in ('failed quote', 'retryable error', 'plain answer'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                store = Store(Path(directory))
+                try:
+                    session, row, notice = self.lost_turn_notice(store, directory)
+                    session.retries_in_place = True
+                    second = store.message_save('chat', 'owner', 'Second question', telegram_message=102)['id']
+                    store.message_sending(second)
+                    store.messages_confirm([second], 'replayed')
+                    with store.db:
+                        store.put(session.key + '_lost_turns', {str(notice): [row, second]})
+                        reactions.handed_off(store, row)
+                        reactions.handed_off(store, second)
+                        store.enqueue_report('chat', 'Second answer', sender='chat', reply_to=102)
+                    parent_replies.started(session, 'turn', set(), initial=[notice])
+                    if case == 'retryable error':
+                        parent_replies.failed(session, 'turn', [notice], 'provider_error', retryable=True)
+                        expected = parent_replies.notice('claude', 'provider_error')
+                    else:
+                        attempted = {row, second} if case == 'failed quote' else {second}
+                        parent_replies.completed(session, 'turn', [notice], 'Final answer', replied=attempted)
+                        expected = parent_replies.notice('claude', 'reply_failed') if row in attempted else 'Final answer'
+                    self.assertEqual(store.messages_pending(), [])
+                    replies = [tuple(item) for item in store.db.execute('SELECT text,reply_to FROM outbox ORDER BY id')]
+                    self.assertEqual(replies, [('Second answer', 102), (expected, 101)])
+                finally:
+                    store.close()
+
+    def test_a_plain_answer_to_a_lost_turn_notice_reaches_the_owner_as_a_reply_to_the_message_it_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            try:
+                session, row, notice = self.lost_turn_notice(store, directory)
+                parent_replies.started(session, 'turn', set(), initial=[notice])
+                parent_replies.completed(session, 'turn', [notice], 'The keys are rotated.')
+                told = [tuple(item) for item in store.db.execute('SELECT text,reply_to FROM outbox')]
+                self.assertEqual(told, [('The keys are rotated.', 101)])
+            finally:
+                store.close()
+
     async def test_local_notes_and_other_topics_do_not_suppress_forwarding(self):
         async with self.case('opencode') as case:
             owner = case.row()
@@ -580,10 +777,118 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
             with case.store.db:
                 reactions.worker_started(case.store, {'task': task['id'], 'work': 'dev'})
             await case.finish('Started a worker on X.')
+            await self.assert_forward(case, owner, 'Started a worker on X.')
             while await case.service.deliver_once():
                 pass
             self.assertEqual(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
                                                    (owner['id'],)).fetchone()[0], '👨\u200d💻')
+
+    async def test_quiet_job_keeps_reaction_and_delivers_the_later_result(self):
+        async with self.case('opencode') as case:
+            case.store.put('delegation_acks', False)
+            owner = case.row()
+            await case.send(owner)
+            task = case.store.task_create(case.topic, 'Build X', origin=owner['id'])
+            with case.store.db:
+                reactions.worker_started(case.store, {'task': task['id'], 'work': 'dev'})
+            await case.finish('Checking now.\nI will check the build and inspect the logs.')
+            self.assertEqual((case.output(), case.store.messages_pending()), ([], []))
+            self.assertEqual(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
+                                                   (owner['id'],)).fetchone()[0], '👨\u200d💻')
+            await case.next_turn()
+            await case.send(case.row('Finished', 'worker_result'))
+            await case.finish('X is built.')
+            await self.assert_forward(case, text='X is built.')
+
+    def spawn_worker(self, store, task):
+        spawn = control_api.call(store, 'workers.spawn', {
+            'task': task['id'], 'provider': 'codex', 'message': task['origin'], 'kind': 'general', 'prompt': 'Build'},
+            source='mcp', caller=task['topic'])
+        self.assertTrue(spawn.ok, spawn.text)
+        return spawn.data['worker']
+
+    async def test_quiet_spawn_and_steer_apply_only_to_the_delegating_turn(self):
+        async with self.case('opencode') as case:
+            store = case.store
+            store.put('delegation_acks', False)
+            origin = case.row()
+            await case.send(origin)
+            task = store.task_create(case.topic, 'Build X', origin=origin['id'])
+            await case.finish('')
+            await case.next_turn()
+            await case.send(case.row('Start a worker'))
+            worker = self.spawn_worker(store, task)
+            with store.db:
+                reactions.worker_started(store, {'task': task['id'], 'work': 'research'})
+            await case.finish('Started.')
+            self.assertEqual(case.output(), [])
+            for text in ('Checking now.', ''):
+                await case.next_turn()
+                await case.send(case.row('Also check Y'))
+                steer = control_api.call(store, 'workers.steer', {'worker': worker, 'prompt': 'Check Y'})
+                self.assertTrue(steer.ok, steer.text)
+                if text:
+                    store.service_request_settle(steer.data['request'], 'done')
+                await case.finish(text)
+                self.assertEqual((case.output(), store.messages_pending(), self.failures(case)), ([], [], []))
+                self.assertEqual(store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
+                                                  (origin['id'],)).fetchone()[0], '🤔')
+            await case.next_turn()
+            question = case.row('What is X?')
+            await case.send(question)
+            with store.db:
+                store.db.execute('UPDATE workers SET updated=? WHERE id=?', (time.time(), worker))
+            await case.finish('X is a library.')
+            await self.assert_forward(case, question, 'X is a library.')
+
+    async def test_quiet_mode_keeps_an_answer_when_only_one_request_has_a_job(self):
+        async with self.case('opencode') as case:
+            case.store.put('delegation_acks', False)
+            request, question = case.row('Build X'), case.row('What is Y?')
+            await case.service._deliver_batch([request, question], case.session, case.topic)
+            case.store.task_create(case.topic, 'Build X', origin=request['id'])
+            await case.finish('Y is a library.')
+            await self.assert_forward(case, question, 'Y is a library.')
+
+    async def test_quiet_mode_ignores_delegation_in_another_topic(self):
+        async with self.case('opencode') as case:
+            store = case.store
+            store.put('delegation_acks', False)
+            question = case.row()
+            await case.send(question)
+            origin = store.message_save('home', 'owner', 'Build X')
+            task = store.task_create('home', 'Build X', origin=origin['id'])
+            worker = self.spawn_worker(store, task)
+            steer = control_api.call(store, 'workers.steer', {'worker': worker, 'prompt': 'Check Y'})
+            self.assertTrue(steer.ok, steer.text)
+            await case.finish()
+            self.assertEqual([row['text'] for row in case.output()], ['Final answer'])
+
+    async def test_enabled_delegation_acks_forward_closing_text(self):
+        async with self.case('claude') as case:
+            case.store.put('delegation_acks', True)
+            owner = case.row()
+            await case.send(owner)
+            case.store.task_create(case.topic, 'Build X', origin=owner['id'])
+            await case.finish('Checking now.')
+            await self.assert_forward(case, owner, 'Checking now.')
+
+    async def test_quiet_delegation_keeps_explicit_reports_and_failure_notices(self):
+        async with self.case('claude') as case:
+            case.store.put('delegation_acks', False)
+            owner = case.row()
+            await case.send(owner)
+            case.store.task_create(case.topic, 'Build X', origin=owner['id'])
+            case.coordinator_send('Which version?', owner['id'])
+            await case.finish('Checking now.')
+            await case.next_turn()
+            failed = case.row()
+            await case.send(failed)
+            case.store.task_create(case.topic, 'Build Y', origin=failed['id'])
+            await case.finish('Failure details', error=True)
+            self.assertEqual([(row['kind'], row['text'], row['reply_to']) for row in case.output()], [
+                ('report', 'Which version?', owner['telegram_message']),
+                ('parent-reply', parent_replies.notice('claude', 'provider_error'), failed['telegram_message'])])
 
     async def test_job_origin_reaction_survives_empty_turn(self):
         async with self.case('opencode') as case:
@@ -639,6 +944,115 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                         pass
                     self.assertIsNone(case.store.db.execute('SELECT reaction_desired FROM messages WHERE id=?',
                                                             (owner['id'],)).fetchone()[0])
+
+    async def test_a_stop_while_another_process_holds_the_database_ends_within_the_shutdown_bound(self):
+        for provider, locked in [(provider, locked) for provider in ('claude', 'codex')
+                                 for locked in ('before the stop', 'once the exit is recorded')]:
+            with self.subTest(provider=provider, locked=locked):
+                async with self.case(provider) as case:
+                    with case.store.db:
+                        case.store.put('parent_reply_initial:%s:1' % case.session.host_id, [1])
+                    looping = asyncio.Event()
+
+                    async def loop():
+                        looping.set()
+                        await asyncio.Event().wait()
+                    with patch.object(case.service, 'supervised', lambda: [('loop', loop)]):
+                        run = asyncio.create_task(case.service.run())
+                        await asyncio.wait_for(looping.wait(), 30)
+                    case.store.consumed_flush(wait=True)
+                    other = sqlite3.connect(str(case.store.directory / 'state.sqlite'), isolation_level=None)
+
+                    def record_exit(cause, record=case.service.record_exit):
+                        record(cause)
+                        if not other.in_transaction:
+                            other.execute('BEGIN IMMEDIATE')
+                    if locked == 'before the stop':
+                        other.execute('BEGIN IMMEDIATE')
+                    started = time.monotonic()
+                    with patch.object(case.service, 'record_exit', record_exit):
+                        run.cancel()
+                        try:
+                            stopped = (await asyncio.gather(run, return_exceptions=True))[0]
+                        finally:
+                            elapsed = time.monotonic() - started
+                            if other.in_transaction:
+                                other.execute('COMMIT')
+                            other.close()
+                    self.assertIsInstance(stopped, asyncio.CancelledError)
+                    self.assertLess(elapsed, service_module.SHUTDOWN_SECONDS)
+                    await case.restart()
+
+    async def test_a_stop_during_a_summary_under_another_process_lock_still_shuts_down_within_the_bound(self):
+        async with self.case('claude') as case:
+            summarizing = asyncio.Event()
+
+            async def summarize(*args, **kwargs):
+                summarizing.set()
+                await asyncio.sleep(3600)
+
+            case.store.service_request('tldr', {'topic': case.topic, 'message': 1})
+            with patch('coordinator.tldr.summarize', summarize), \
+                    patch.object(case.service, 'supervised', lambda: [('tldr', case.service.tldr)]):
+                run = asyncio.create_task(case.service.run())
+                await asyncio.wait_for(summarizing.wait(), 30)
+                other = sqlite3.connect(str(case.store.directory / 'state.sqlite'), isolation_level=None,
+                                        check_same_thread=False)
+                self.addCleanup(other.close)
+                other.execute('BEGIN IMMEDIATE')
+                release = threading.Timer(2, other.execute, ('COMMIT',))
+                release.start()
+                started = time.monotonic()
+                case.service.stop(run)
+                await asyncio.wait({run}, timeout=service_module.SHUTDOWN_SECONDS + 5)
+                elapsed = time.monotonic() - started
+                release.join()
+                if not run.done():
+                    run.cancel()
+                    await asyncio.wait({run}, timeout=30)
+            self.assertLess(elapsed, service_module.SHUTDOWN_SECONDS)
+            self.assertEqual(case.store.get('service_run')['state'], 'exited')
+            self.assertEqual(case.store.db.execute('PRAGMA busy_timeout').fetchone()[0], 30000)
+            await case.restart()
+
+    async def test_a_reply_that_lands_while_the_stop_unwinds_under_another_process_lock_ends_within_the_bound(self):
+        for provider in ('claude', 'codex'):
+            with self.subTest(provider=provider):
+                async with self.case(provider) as case:
+                    owner = case.row()
+                    await case.send(owner)
+                    other = sqlite3.connect(str(case.store.directory / 'state.sqlite'), isolation_level=None,
+                                            check_same_thread=False)
+                    release = threading.Timer(service_module.SHUTDOWN_SECONDS + 5, other.execute, ('COMMIT',))
+                    looping = asyncio.Event()
+
+                    async def loop():
+                        looping.set()
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            await asyncio.wait({asyncio.ensure_future(case.finish('Answer during the stop'))},
+                                               timeout=service_module.SHUTDOWN_SECONDS)
+                    with patch.object(case.service, 'supervised', lambda: [('loop', loop)]):
+                        run = asyncio.create_task(case.service.run())
+                        await asyncio.wait_for(looping.wait(), 30)
+                    case.store.consumed_flush(wait=True)
+                    other.execute('BEGIN IMMEDIATE')
+                    release.start()
+                    started = time.monotonic()
+                    case.service.stop(run)
+                    try:
+                        stopped = (await asyncio.gather(run, return_exceptions=True))[0]
+                    finally:
+                        elapsed = time.monotonic() - started
+                        release.cancel()
+                        release.join()
+                        if other.in_transaction:
+                            other.execute('COMMIT')
+                        other.close()
+                    self.assertIsInstance(stopped, asyncio.CancelledError)
+                    self.assertLess(elapsed, service_module.SHUTDOWN_SECONDS)
+                    await case.restart()
 
     async def test_codex_reply_during_restart_window_is_not_duplicated(self):
         async with self.case('codex', codex_hold_started=True) as case:
@@ -697,6 +1111,73 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
                 pass
             states = case.store.db.execute("SELECT reaction_desired FROM messages WHERE kind='owner' ORDER BY id").fetchall()
             self.assertEqual([row[0] for row in states], [None, None])
+
+    async def test_an_owner_message_whose_reply_failed_is_answered_when_its_batch_mate_was(self):
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                async with self.case('claude') as case:
+                    first, second = case.row('First question'), case.row('Second question')
+                    await case.service._deliver_batch([first, second], case.session, case.topic)
+                    await until(lambda: case.store.db.execute(
+                        'SELECT count(*) FROM messages WHERE turn_started IS NOT NULL').fetchone()[0] == 2)
+                    case.coordinator_send('Second answer', reply_to=second['id'])
+                    tools = [{'id': 'send-%d' % row['id'], 'name': reactions.REPLY_TOOL,
+                              'input': {'topic': case.topic, 'text': 'Answer', 'reply_to': row['id']}}
+                             for row in ([first, second] if failed else [second])]
+                    case.response.write_text(json.dumps({'text': 'ok', 'chunks': ['ok'], 'tools': tools}))
+                    case.release.touch()
+                    await until(lambda: case.session.idle() and case.store.db.execute(
+                        'SELECT count(*) FROM parent_reply_turns WHERE checked=0').fetchone()[0] == 0)
+                    replies = [(row['reply_to'], row['kind']) for row in case.output()]
+                    self.assertEqual(replies, [(second['telegram_message'], 'report')] +
+                                     ([(first['telegram_message'], 'parent-reply')] if failed else []))
+                    self.assertEqual(case.store.messages_pending(), [])
+
+    async def reply_failed_outbox(self, case, attempts, restart=False):
+        """Run a turn on `first` and `second` whose reply to `second` lands, with the telegram_send
+        attempts `attempts(first, second)` returns, and return the owner rows and the outbox."""
+        first, second = case.row('First question'), case.row('Second question')
+        await case.service._deliver_batch([first, second], case.session, case.topic)
+        await until(lambda: case.store.db.execute(
+            'SELECT count(*) FROM messages WHERE turn_started IS NOT NULL').fetchone()[0] == 2)
+        case.coordinator_send('Second answer', reply_to=second['id'])
+        tools = [dict({'id': 'send-%d' % row['id'], 'name': reactions.REPLY_TOOL,
+                       'input': {'topic': case.topic, 'text': 'Answer', 'reply_to': reply_to}}, **extra)
+                 for row, reply_to, extra in attempts(first, second)]
+        tools[-1]['hold'] = restart
+        case.response.write_text(json.dumps({'text': 'ok', 'chunks': ['ok'], 'tools': tools}))
+        case.release.touch()
+        if restart:
+            def journal():
+                return list(case.session.process.history(1 << 62))
+            await until(lambda: any(tools[-1]['id'] in line for line in journal()))
+            await case.restart(len(journal()))
+            (case.fixture.root / 'result-release').touch()
+        await until(lambda: case.session.idle() and case.store.db.execute(
+            'SELECT count(*) FROM parent_reply_turns WHERE checked=0').fetchone()[0] == 0 and case.store.db.execute(
+            'SELECT count(*) FROM parent_reply_turns').fetchone()[0] > 0)
+        return first, second, [(row['reply_to'], row['kind'], row['text']) for row in case.output()]
+
+    def assert_reply_failed_notice(self, first, second, outbox):
+        self.assertEqual(outbox, [(second['telegram_message'], 'report', 'Second answer'),
+                                  (first['telegram_message'], 'parent-reply',
+                                   parent_replies.notice('claude', 'reply_failed'))])
+
+    async def test_an_owner_message_whose_reply_failed_before_a_restart_is_answered(self):
+        async with self.case('claude') as case:
+            self.assert_reply_failed_notice(*await self.reply_failed_outbox(
+                case, lambda first, second: [(first, first['id'], {}), (second, second['id'], {})], restart=True))
+
+    async def test_an_owner_message_whose_reply_to_was_a_string_is_answered(self):
+        async with self.case('claude') as case:
+            self.assert_reply_failed_notice(*await self.reply_failed_outbox(
+                case, lambda first, second: [(first, str(first['id']), {}), (second, second['id'], {})]))
+
+    async def test_an_owner_message_whose_reply_from_a_subagent_failed_is_answered(self):
+        async with self.case('claude') as case:
+            self.assert_reply_failed_notice(*await self.reply_failed_outbox(
+                case, lambda first, second: [(second, second['id'], {}),
+                                             (first, first['id'], {'parent': 'toolu_task_1'})]))
 
     async def test_owner_joins_event_turn_and_receives_final_answer(self):
         for provider in ('claude', 'codex'):
@@ -785,3 +1266,90 @@ class ParentReplyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(case.output(), [])
             await case.finish('Owner answer')
             await self.assert_forward(case, owner, 'Owner answer')
+
+
+class StreamPlanTests(unittest.TestCase):
+    """The close hands stream_delivery the exact rows it queued, inside its own transaction."""
+
+    def setUp(self):
+        from types import SimpleNamespace
+        from coordinator import parent_streams
+        from coordinator.store import Store
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store = store = Store(Path(temp.name) / 'state')
+        self.addCleanup(store.close)
+        with store.db:
+            store.put('owner', 1)
+            store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('home',1,1,'Home',?,1)",
+                             (temp.name,))
+            store.put('coordinator_home_topic', 'home')
+        self.owner = store.message_save('home', 'owner', 'go', telegram_message=70)['id']
+        with store.db:
+            store.db.execute("UPDATE messages SET delivered='received',turn_started=1")
+        self.session = SimpleNamespace(store=store, key='coordinator', host_id='h1', provider='codex', session_id='s1',
+                                       account_alias=None, retries_in_place=True, _rows={})
+        parent_replies.started(self.session, 't1', {self.owner})
+        parent_streams.register(self.session, 't1', {self.owner}, True)
+
+    def close(self, text, **kwargs):
+        from unittest.mock import patch
+        from coordinator import stream_delivery
+        with patch.object(stream_delivery, 'plan', wraps=stream_delivery.plan) as plan:
+            with patch.object(parent_replies, 'clear_unknown_limit_notice'):
+                if text is None:
+                    parent_replies.failed(self.session, 't1', {self.owner}, 'overloaded', retryable=True)
+                else:
+                    parent_replies.completed(self.session, 't1', {self.owner}, text)
+        return plan
+
+    def test_the_close_plans_the_exact_rows_and_keeps_the_last_reply_cursor(self):
+        plan = self.close('\n\n'.join('x' * 3000 for _ in range(2)))
+        rows = [row[0] for row in self.store.db.execute('SELECT id FROM outbox ORDER BY id')]
+        self.assertEqual(plan.call_args.args, (self.store, 'h1', 't1', rows, False))
+        self.assertEqual(self.store.db.execute('SELECT outbox FROM parent_reply_turns').fetchone()[0], rows[-1])
+        self.assertEqual({row[0] for row in self.store.db.execute('SELECT stream FROM outbox')}, {None})
+        self.assertEqual(self.store.db.execute('SELECT action FROM parent_streams').fetchone()[0], None)
+
+    def test_a_retried_turn_plans_no_rows(self):
+        plan = self.close(None)
+        self.assertEqual(plan.call_args.args, (self.store, 'h1', 't1', []))
+
+
+class StoppedReplyTests(unittest.TestCase):
+    """A stop receipt is neither a reply nor a report, so the next turn still answers."""
+
+    def test_the_turn_after_a_stop_still_forwards_its_answer(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from coordinator import parent_replies, stream_stops
+        from coordinator.store import Store
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = Store(Path(temp.name) / 'state')
+        self.addCleanup(store.close)
+        with store.db:
+            store.put('owner', 1)
+            store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('home',1,1,'Home',?,1)",
+                             (temp.name,))
+            store.put('coordinator_home_topic', 'home')
+            store.put('coordinator_host', {'id': 'h1'})
+        first, second = (store.message_save('home', 'owner', text, telegram_message=number)['id']
+                         for text, number in (('stop', 70), ('next', 71)))
+        with store.db:
+            store.db.execute("UPDATE messages SET delivered='received',turn_started=1")
+        session = SimpleNamespace(store=store, key='coordinator', host_id='h1', provider='claude', session_id='s1',
+                                  account_alias=None, retries_in_place=False, _rows={})
+        parent_replies.started(session, 't1', {first})
+        parent_replies.started(session, 't2', {second})
+        with store.db:
+            store.db.execute("INSERT INTO parent_streams(turn_id,host,turn,session_key,provider,topic,chat,thread,members,"
+                             "created,updated) VALUES (?,'h1','t1','coordinator','claude','home',1,1,?,1,1)",
+                             ('a' * 32, json.dumps([first])))
+        stream_stops.request(store, 'a' * 32, 'driver')
+        parent_replies.failed(session, 't1', {first}, 'provider_error')
+        with patch.object(parent_replies, 'clear_unknown_limit_notice'):
+            parent_replies.completed(session, 't2', {second}, 'The answer')
+        self.assertEqual([tuple(row) for row in store.db.execute('SELECT kind,text,reply_to FROM outbox ORDER BY id')],
+                         [('stream-stop', 'Stopped.', None), ('parent-reply', 'The answer', 71)])
+        self.assertEqual(store.db.execute("SELECT COUNT(*) FROM problems WHERE code='parent-turn-failed'").fetchone()[0], 0)

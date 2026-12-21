@@ -192,7 +192,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
                                   at='2030-01-02T00:00:00Z', watch=True)
                 origin = self.store.message_save(TOPIC, 'owner', 'Continue the job')
                 spawned = self.ok('workers.spawn', task=task['id'], provider='codex',
-                                  prompt='Continue', message=origin['id'])
+                                  prompt='Continue', message=origin['id'], kind='general')
                 with self.store.db:
                     self.store.db.execute("UPDATE workers SET status='done' WHERE id=?", (spawned.data['worker'],))
                 owner = self.wait(task, ask='Approve this round?')
@@ -219,7 +219,8 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.task_get(task['id'])['status'], 'open')
         old_timer = self.wait(task, kind='time', ask='Check later', at='1970-01-01T00:33:20Z')
         go = self.store.message_save(TOPIC, 'owner', 'Do it now', telegram_message=990)
-        spawned = self.ok('workers.spawn', task=task['id'], provider='codex', prompt='Do it', message=go['id'])
+        spawned = self.ok('workers.spawn', task=task['id'], provider='codex', prompt='Do it', message=go['id'],
+                          kind='general')
         with self.store.db:
             self.store.db.execute("UPDATE workers SET status='done' WHERE id=?", (spawned.data['worker'],))
         current = self.wait(task, ask='Ship this result?')
@@ -475,7 +476,8 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         wait = self.wait(first, key='owner:shared-account', ask='Choose the account')
         self.wait(second, key='owner:shared-account', ask='Choose the account')
         unrelated = self.store.message_save(TOPIC, 'owner', 'Go ahead with the docs fix', telegram_message=940)
-        self.ok('workers.spawn', task=first['id'], provider='codex', prompt='Fix the docs', message=unrelated['id'])
+        self.ok('workers.spawn', task=first['id'], provider='codex', prompt='Fix the docs', message=unrelated['id'],
+                kind='general')
         self.assertEqual((self.store.task_get(first['id'])['status'],
                           self.store.task_get(first['id'])['iteration']), ('open', 1))
         self.assertEqual((self.store.task_get(second['id'])['status'],
@@ -554,6 +556,7 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
 
     async def test_n10_button_clears_keyboard_and_explains_repeat(self):
         self.use_telegram_sender()
+        self.store.vault = SimpleNamespace(scrub_values=lambda: ())
         task = self.job()
         wait = self.wait(task, buttons=[[{'text': 'Ship', 'callback_data': 'x'},
                                         {'text': 'Hold', 'callback_data': 'y'}]])
@@ -570,7 +573,8 @@ class WaitReviewTests(WaitReviewSupport, unittest.IsolatedAsyncioTestCase):
         edits = [params for method, params in self.telegram.calls
                  if method == 'editMessageText' and params['message_id'] == ask]
         self.assertEqual(len(edits), 1)
-        self.assertEqual(edits[0]['reply_markup'], {'inline_keyboard': []})
+        self.assertEqual(edits[0]['reply_markup'], {'inline_keyboard': [[{'text': 'Ship', 'disabled': {}},
+                                                                         {'text': '✓ Hold', 'disabled': {}}]]})
         self.assertEqual(self.store.wait_get(wait['id'])['outcome'], 'choice:Hold')
         self.assertEqual(len(self.store.task_iterations(task['id'])), 2)
 

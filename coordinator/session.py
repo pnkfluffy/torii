@@ -9,9 +9,9 @@ import sys
 import time
 import uuid
 
-from . import problems, parent_state
-from .parent_replies import abandoned, completed, failed, started
-from .reactions import finish_turn, handed_off, parent_tools
+from . import problems, parent_state, parent_streams, stream_stops
+from .parent_replies import abandoned, completed, detached, failed, started
+from .reactions import REPLY_TOOL, finish_turn, handed_off, parent_tools, reply_targets
 from .parent_state import _active_clients
 from .accounts import AccountBroker, DEFAULT_ACCOUNTS, account_label, account_pick
 from .claude_settings import claude_md_excludes, plugin_switches
@@ -73,9 +73,39 @@ def transcript_receipts(path, message_ids):
     return found
 
 
+def transcript_entries(path, wires):
+    with open(path, errors='replace') as stream:
+        for line in stream:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get('isSidechain') is True:
+                continue
+            attachment = entry.get('attachment') if isinstance(entry.get('attachment'), dict) else {}
+            message = entry.get('message') if isinstance(entry.get('message'), dict) else {}
+            content = message.get('content')
+            blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+            if entry.get('type') == 'user':
+                if entry.get('uuid') in wires:
+                    yield wires[entry['uuid']]
+                for block in blocks:
+                    if block.get('type') == 'tool_result':
+                        result = None if block.get('is_error') else block.get('content')
+                        yield parent_state.ToolResult(block.get('tool_use_id'), result)
+            elif (entry.get('type') == 'attachment' and attachment.get('type') == 'queued_command'
+                  and attachment.get('source_uuid') in wires):
+                yield wires[attachment['source_uuid']]
+            elif entry.get('type') == 'assistant' and message.get('model') != '<synthetic>':
+                yield None
+                for block in blocks:
+                    if block.get('type') == 'tool_use' and block.get('name') == REPLY_TOOL:
+                        yield parent_state.Send(block.get('id'), block.get('input'))
+
+
 class AccountsUnavailable(Exception):
-    def __init__(self, reset_at, provider='claude', alias=None):
-        self.reset_at, self.provider, self.alias = reset_at, provider, alias
+    def __init__(self, reset_at, provider='claude', alias=None, model=None):
+        self.reset_at, self.provider, self.alias, self.model = reset_at, provider, alias, model
         super().__init__('No agent account is available')
 
 
@@ -105,6 +135,13 @@ class CoordinatorSession:
         found = transcript_receipts(path, [message_uuid(anchor) for anchor in set(batches.values())])
         return {row for row, anchor in batches.items() if message_uuid(anchor) in found}
 
+    @staticmethod
+    def transcript_followups(path, rows, batch_ids=None):
+        wires = {}
+        for row in rows:
+            wires.setdefault(message_uuid((batch_ids or {}).get(row, row)), set()).add(row)
+        return parent_state.followups(transcript_entries(path, wires) if path and wires else ())
+
     def receipt_rows(self, path, rows):
         rows = set(rows)
         return self.transcript_receipts(path, rows, self.store.message_batch_ids(rows))
@@ -129,7 +166,7 @@ class CoordinatorSession:
         self._failure = None
         self._observed = False
         self._sent_ids = set()
-        self._turn_rows = set()
+        self._turn_rows, self._replied = set(), set()
         self._unread_reattach_events = 0
         self._sending = 0
         self._rows = {}
@@ -153,10 +190,12 @@ class CoordinatorSession:
         self.closed = False
         self.last_turn_at = 0
         self.resume_failed = False
+        self.stream = parent_streams.Stream(self)
+        self._acked = set()
 
     @classmethod
     async def start(cls, store, runner_or_binaries, cwd, model, instructions, mcp_config=None,
-                    on_turn=None, receipt_timeout=30, topic=None):
+                    on_turn=None, receipt_timeout=30, topic=None, observer=None):
         runner = (runner_or_binaries if isinstance(runner_or_binaries, ProviderRunner)
                   else ProviderRunner(store.directory, binaries=runner_or_binaries))
         home = next((item['id'] for item in store.topics()
@@ -167,6 +206,7 @@ class CoordinatorSession:
         if reattach_only and not store.get(key + '_host'):
             return None
         session = cls(store, runner, None, on_turn, receipt_timeout, key)
+        session.stream.observer = observer
         session.topic = topic or main
         runner.account_broker = session.router
         client_registered = False
@@ -270,8 +310,7 @@ class CoordinatorSession:
             lost = store.get(key + '_lost')
             background_lost = store.get(key + '_background_lost')
             if (lost or background_lost) and saved_state == 'running':
-                session.stale = True
-                session._lost = set(lost or [])
+                session.stale, session._lost = True, set(lost or [])
             elif lost or background_lost:
                 session._settle(lost or [])
             _active_clients.add(client_key)
@@ -286,7 +325,7 @@ class CoordinatorSession:
             session.control.bind(session.protocol.steer)
             session.tasks = [asyncio.create_task(session._read_stream()), session.protocol.input_closed]
             session._monitor_task = asyncio.create_task(session._monitor())
-            if session.outdated and not later and session.idle():
+            if (session.outdated or session.stale) and not later and session.idle():
                 session.relaunch()
             return session
         except BaseException:
@@ -378,6 +417,14 @@ class CoordinatorSession:
                     self._recovery_uncertain = True
         except (OSError, ValueError, KeyError, TypeError):
             self._recovery_uncertain = True
+        trusted = not self._recovery_uncertain and not getattr(self.process, 'history_damaged', False)
+        unwritten = turn_rows - self._unreplayed if trusted else set()
+        if unwritten:
+            turn_rows -= unwritten
+            self._track(self._turn_rows - unwritten)
+            self.store.requeue_messages([row for (row,) in self.store.db.execute(
+                "SELECT id FROM messages WHERE delivered='uncertain' AND id IN (%s)" % ','.join('?' * len(unwritten)),
+                sorted(unwritten))])
         for raw in past:
             try:
                 event = json.loads(raw)
@@ -387,19 +434,24 @@ class CoordinatorSession:
                 event = self.protocol.handle(event, replay=True)
                 if event is not None:
                     self._apply_event_state(event, replay=True)
+                    if event.get('type') == 'result':
+                        self._replied = set()
             except (ValueError, KeyError, TypeError):
                 self._recovery_uncertain = True
         self._turn_rows |= turn_rows
         if self._turn_rows:
             self.turn_open = True
 
-    def _apply_event_state(self, event, replay=False):
-        if (not replay and self.protocol.provider == 'claude' and event.get('type') == 'assistant'
-                and event.get('parent_tool_use_id') is None):
-            with self.store.db:
-                message = event.get('message')
-                parent_tools(self.store, self._turn_rows,
-                             message.get('content') if isinstance(message, dict) else None)
+    def _apply_event_state(self, event, replay=False, recorded=False):
+        if event.get('type') == 'control_response' and (event.get('response') or {}).get('subtype') == 'success':
+            self._acked.add(event['response'].get('request_id'))
+        if self.protocol.provider == 'claude' and event.get('type') == 'assistant':
+            message = event.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            self._replied |= reply_targets(content)
+            if not replay and event.get('parent_tool_use_id') is None:
+                with self.store.db:
+                    parent_tools(self.store, self._turn_rows, content)
         if (self.launch_state in ('native', 'managed') and event.get('type') == 'system'
                 and event.get('subtype') == 'background_tasks_changed' and self.protocol.background_completion):
             self.turn_open = True
@@ -416,7 +468,7 @@ class CoordinatorSession:
                     self._turn_rows.update(rows)
                 else:
                     self._track(self._turn_rows | rows)
-                    self._handed_off(event['uuid'])
+                    self._handed_off(event['uuid'], echoed=True, recorded=recorded)
                     self.store.messages_confirm(rows, 'replayed')
                 self._rows.pop(event.get('uuid'), None)
         elif event.get('type') == 'result':
@@ -439,7 +491,8 @@ class CoordinatorSession:
                     continue
                 if raw is None:
                     break
-                if self._unread_reattach_events:
+                recorded = self._unread_reattach_events > 0
+                if recorded:
                     self._unread_reattach_events -= 1
                 try:
                     event = json.loads(raw)
@@ -463,7 +516,9 @@ class CoordinatorSession:
                     self.process.ack()
                     continue
                 if event is not None:
-                    self._apply_event_state(event)
+                    self._apply_event_state(event, recorded=recorded)
+                    if not (recorded or self._recovery_uncertain):
+                        self.stream.claude(event)
                 if self._recovery_uncertain and self._recovery_result_seen and self.idle(ignore_recovery=True):
                     self._recovery_uncertain = False
                 if event is None:
@@ -478,10 +533,12 @@ class CoordinatorSession:
                                                               info.get('status') == 'rejected')
                             self.router.activate(model=self.model)
                         if info.get('status') == 'rejected':
+                            parent_state.refuse_turn(self, self._turn_rows - self._unreplayed)
                             self.relaunch(self._turn_rows | self._unreplayed)
                     self.process.ack()
                     continue
                 if event.get('type') == 'result':
+                    replied, self._replied = self._replied, set()
                     if self.rejected:
                         self.process.ack()
                         continue
@@ -507,12 +564,16 @@ class CoordinatorSession:
                     with self.store.db:
                         turn = self.store.get(self.key + '_reply_turn') or {}
                         identity = turn['turn'] if turn.get('host') == self.host_id else self.process.event_sequence
+                        interrupted = self._interrupted(identity)
                         if self._stopping or lost or quota:
-                            abandoned(self, identity)
-                        elif code:
-                            failed(self, identity, self._turn_rows - self._unreplayed, code, text[:200])
+                            abandoned(self, identity, proved=quota and not interrupted)
+                        elif code or interrupted:
+                            if not interrupted:
+                                parent_streams.seal(self, identity, proved=True)
+                            failed(self, identity, self._turn_rows - self._unreplayed, code or 'provider_error', text[:200],
+                                   replied=replied)
                         else:
-                            completed(self, identity, self._turn_rows - self._unreplayed, text)
+                            completed(self, identity, self._turn_rows - self._unreplayed, text, replied=replied)
                         self.store.put(self.key + '_reply_turn', None)
                         if quota:
                             if self.launch_state != 'managed':
@@ -521,10 +582,11 @@ class CoordinatorSession:
                         else:
                             finish_turn(self.store, self._turn_rows)
                     if quota:
+                        parent_state.refuse_turn(self, self._turn_rows - self._unreplayed)
                         self.relaunch(self._turn_rows | self._unreplayed)
                         self.process.ack()
                         continue
-                    self._track(set())
+                    self._track(self._turn_rows & self._unreplayed)
                 if self.idle() and self.movable():
                     self.relaunch(refresh=self._account_move() is not None)
                 self.process.ack()
@@ -536,7 +598,7 @@ class CoordinatorSession:
 
     _monitor = parent_state.monitor
 
-    def _handed_off(self, message_id):
+    def _handed_off(self, message_id, echoed=False, recorded=False):
         rows = self._rows.get(message_id, set()) & self._turn_rows
         if rows:
             with self.store.db:
@@ -547,7 +609,11 @@ class CoordinatorSession:
                     if turn.get('host') != self.host_id:
                         turn = {'host': self.host_id, 'turn': str(uuid.uuid4())}
                         self.store.put(self.key + '_reply_turn', turn)
+                        if not (recorded or self._recovery_uncertain):
+                            self.stream.bind(turn['turn'])
                     started(self, turn['turn'], set(), initial=rows)
+                    if echoed and not (recorded or self._recovery_uncertain):
+                        self.stream.confirm(turn['turn'], rows)
 
     async def send(self, message_id, text, row_id=None):
         if self.closed or self._stopping or self.rejected or self.process.returncode is not None:
@@ -579,6 +645,26 @@ class CoordinatorSession:
             if notice and receipt != 'received':
                 memory.release_notice(self.store, self.topic)
             self._sending -= 1
+
+    def _interrupted(self, turn):
+        """Whether Claude acknowledged the interrupt of this turn by its own request ID, so its result ends the
+        owner's Stop. An error result without that acknowledgment is the turn's proved failure."""
+        stop = stream_stops.stopping(self.store, self.host_id, turn)
+        return stop is not None and stop.interrupt in self._acked
+
+    def interruptible(self, stop):
+        """Only the running reply turn, with no queued command an interrupt could reach next."""
+        turn = self.store.get(self.key + '_reply_turn') or {}
+        return (not self.closed and self.busy and not self.protocol.unstarted and turn.get('host') == self.host_id
+                and turn.get('turn') == stop.turn)
+
+    async def interrupt(self, stop):
+        return await self.protocol.write({'type': 'control_request', 'request_id': stop.interrupt,
+                                          'request': {'subtype': 'interrupt'}}, guard=lambda: self.interruptible(stop)) is None
+
+    def interrupt_written(self, stop):
+        return stream_stops.journaled(self.process, lambda event: event.get('type') == 'control_request'
+                                      and event.get('request_id') == stop.interrupt)
 
     def idle(self, *, ignore_recovery=False):
         turn_open = self.turn_open and (bool(self._sent_ids or self._turn_rows) or
@@ -638,12 +724,13 @@ class CoordinatorSession:
         asyncio.create_task(parent_state.retire(self) if selected else self.process.stop())
 
     def _settle(self, rows):
-        try:
-            path = self.transcript_path or self.router.transcript(self.session_id)
-        except Exception:
-            path = None
-        parent_state.settle(self.store, self.key, rows,
-                            lambda rows: self.receipt_rows(path, rows) if rows and path else set())
+        if rows:
+            try:
+                path = self.transcript_path or self.router.transcript(self.session_id)
+            except Exception:
+                path = None
+            parent_state.settle(self.store, self.key, rows, followed=lambda rows: self.transcript_followups(
+                path, rows, self.store.message_batch_ids(rows)))
 
         background = self.store.get(self.key + '_background_lost')
         if background:
@@ -672,10 +759,9 @@ class CoordinatorSession:
         with self.store.db:
             abandoned(self)
 
-    async def detach(self):
+    async def detach(self, deadline=None):
         self._stopping = True
-        with self.store.db:
-            abandoned(self)
+        detached(self, deadline)
         self.control.close()
         self._monitor_task.cancel()
         self.tasks[0].cancel()

@@ -304,6 +304,130 @@ class WatchdogRecoveryTests(TemporaryStore):
         self.assertEqual(facts['phase'], 'failed')
         self.assertIn('A healthy poll after this update step is unverified.', facts['restored'])
 
+    @unittest.expectedFailure
+    def test_stale_phase_read_does_not_roll_back_the_owned_restart(self):
+        """A rollback must have a real failure cause; shortest trace in code words:
+        1. the watchdog reads the record in phase tools (update-watchdog.py:429);
+        2. the service saves phase restart and restart_once writes restart_started, then exits for its
+           own restart (updates.py:662, service.py:1793-1797);
+        3. the watchdog, still holding the tools record, finds the old pid gone, takes the
+           not-restart branch and writes rolling_back with no expected phase
+           (update-watchdog.py:472-479), so a restart the service started itself, whose new
+           service then polls healthy at the target, is rolled back."""
+        record = self.pending('tools')
+        self.store.put(updates.KEY, record)
+        clock = [0]
+        head = [record['target']]
+        phases = []
+        original = updates.watch.write
+        def write(db, update_id, **fields):
+            if 'phase' in fields:
+                phases.append(fields['phase'])
+            return original(db, update_id, **fields)
+        def identity(pid):
+            if pid == 111:
+                if self.store.get(updates.KEY)['phase'] == 'tools':
+                    original(self.store.db, 'test', expected='tools', phase='restart')
+                    original(self.store.db, 'test', expected='restart', restart_pending=True, restart_started=1000.0,
+                             restart_from=dict(pid=111, process='old'))
+                return None
+            return {222: 'new', os.getpid(): 'watchdog'}.get(pid)
+        def sleep(seconds):
+            clock[0] += 1
+            current = self.store.get(updates.KEY)
+            if current.get('restart_started') and not current.get('health'):
+                original(self.store.db, 'test', health=dict(pid=222, process='new', commit=head[0],
+                                                             restart_started=current['restart_started']))
+            if clock[0] > 600:
+                self.fail('Watchdog did not settle')
+        def command(argv, *args, **kwargs):
+            return head[0] if argv[0] == 'git' else ''
+        def rollback(current):
+            head[0] = current['old']
+            return 'Torii restored.'
+        with patch.object(updates.watch.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(updates.watch.time, 'time', side_effect=lambda: 1000 + clock[0]), \
+                patch.object(updates.watch.time, 'sleep', side_effect=sleep), \
+                patch.object(updates.watch, 'process_identity', side_effect=identity), \
+                patch.object(updates.watch, 'command', side_effect=command), \
+                patch.object(updates.watch, 'rollback_code', side_effect=rollback), \
+                patch.object(updates.watch, 'write', side_effect=write), \
+                contextlib.redirect_stdout(self.watchdog_log):
+            updates.watch.watchdog(self.store.db, 'test', restart_timeout=240)
+        self.assertNotIn('rolling_back', phases)
+        self.assertEqual(head[0], record['target'])
+        self.assertEqual(self.store.get(updates.KEY)['phase'], 'updated')
+
+    @unittest.expectedFailure
+    def test_health_recorded_at_the_deadline_is_not_rolled_back(self):
+        """A service that polls healthy must not be rolled back; shortest trace:
+        1. the old service has exited for its own restart and the watchdog's health window runs out;
+        2. the watchdog reads the restart record with no health (update-watchdog.py:429);
+        3. the new service's first Telegram poll saves its health (service.py:1642-1644, updates.py:500-504);
+        4. the watchdog, still holding the record without health, finds the window expired and
+           writes rolling_back with no expected phase (update-watchdog.py:469-479), then resets
+           the checkout of a service that polls healthy at the target."""
+        record = self.pending('restart', restart_started=1000.0, restart_from=dict(pid=111, process='old'))
+        self.store.put(updates.KEY, record)
+        clock = [0]
+        head = [record['target']]
+        phases = []
+        original = updates.watch.write
+        def write(db, update_id, **fields):
+            if 'phase' in fields:
+                phases.append(fields['phase'])
+            return original(db, update_id, **fields)
+        def identity(pid):
+            if pid == 111:
+                current = self.store.get(updates.KEY)
+                if clock[0] >= 2 and current['phase'] == 'restart' and not current.get('health'):
+                    original(self.store.db, 'test', health=dict(pid=222, process='new', commit=record['target'],
+                                                                 restart_started=1000.0))
+                return None
+            return {222: 'new', os.getpid(): 'watchdog'}.get(pid)
+        def sleep(seconds):
+            clock[0] += 1
+            if clock[0] > 600:
+                self.fail('Watchdog did not settle')
+        def command(argv, *args, **kwargs):
+            return head[0] if argv[0] == 'git' else ''
+        def rollback(current):
+            head[0] = current['old']
+            return 'Torii restored.'
+        with patch.object(updates.watch.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(updates.watch.time, 'time', side_effect=lambda: 1000 + clock[0]), \
+                patch.object(updates.watch.time, 'sleep', side_effect=sleep), \
+                patch.object(updates.watch, 'process_identity', side_effect=identity), \
+                patch.object(updates.watch, 'command', side_effect=command), \
+                patch.object(updates.watch, 'rollback_code', side_effect=rollback), \
+                patch.object(updates.watch, 'write', side_effect=write), \
+                contextlib.redirect_stdout(self.watchdog_log):
+            updates.watch.watchdog(self.store.db, 'test', restart_timeout=2)
+        self.assertNotIn('rolling_back', phases)
+        self.assertEqual(head[0], record['target'])
+        self.assertEqual(self.store.get(updates.KEY)['phase'], 'updated')
+
+    @unittest.expectedFailure
+    def test_lost_watchdog_before_restart_does_not_leave_new_code_in_the_checkout(self):
+        """Failed update recovery must leave the checkout on good code; shortest trace in code words:
+        1. the update is in phase restart: the checkout is fast-forwarded to the target and the old
+           service still runs the old commit (updates.py:616-662);
+        2. the watchdog process dies (killed, or crashes at a commit) before the service restarts;
+        3. the service's next update step sees the dead watchdog and settles the record as failed
+           from facts (updates.py:523-535, 332-403); recovery restores tools but never the checkout,
+           so the target commit stays checked out and the next start of Torii loads it with no
+           watchdog to roll it back. test_dead_record_card_names_code_and_each_remaining_cli_change
+           shows the card says the code remains changed; this test asks for the rollback."""
+        stamp = updates.watch.process_identity(os.getpid())
+        self.record('restart', old_pid=os.getpid(), old_process=stamp, watchdog_pid=999999,
+                    watchdog_process='gone', attempted=[], tools=[])
+        self.updater.commit = 'a' * 40
+        with patch.object(updates, 'git', return_value='b' * 40), \
+                patch.object(updates.watch, 'rollback_code', return_value='Torii restored to aaaaaaa.') as rollback:
+            self.assertTrue(self.once())
+        self.assertEqual(self.store.get(updates.KEY)['phase'], 'failed')
+        rollback.assert_called_once()
+
     def test_dead_record_card_names_code_and_each_remaining_cli_change(self):
         self.record('tools', attempted=[tool(), tool('Codex')], watchdog_pid=999999, watchdog_process='dead')
         with patch.object(updates, 'git', return_value='b' * 40):

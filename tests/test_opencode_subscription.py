@@ -21,7 +21,7 @@ from coordinator.service import Service
 from coordinator.store import Store
 from coordinator.workers import WorkerPool
 from tests.fake_opencode import SESSION_ID, install_fake_opencode
-from tests.support import SETTLE, read_jsonl, settle, stop_test_hosts, until
+from tests.support import SETTLE, read_jsonl, settle, stop_test_hosts, until, owner_request
 
 
 GENERIC = {'base_url': 'https://api.example.test/v1', 'model': 'example-model', 'small_model': 'other-title-model',
@@ -142,7 +142,8 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         return read_jsonl(self.binary.parent / 'calls.jsonl')
 
     def spawn(self):
-        result = self.call('workers.spawn', task=self.task['id'], provider='opencode', prompt='Build this')
+        result = self.call('workers.spawn', task=self.task['id'], provider='opencode', prompt='Build this',
+                           kind='general', message=owner_request(self.store, self.task['id']))
         self.assertTrue(result.ok, result.text)
         return result.data['worker']
 
@@ -525,7 +526,8 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
                      self.call('account.show', alias='go').text, control_ui._accounts_view(self.store, 0)[0]):
             self.assertNotIn('**OpenCode**', text)
             self.assertNotIn('OpenCode subscription', text)
-        self.assertFalse(self.call('workers.spawn', task=self.task['id'], provider='opencode', prompt='test').ok)
+        self.assertFalse(self.call('workers.spawn', task=self.task['id'], provider='opencode', prompt='test',
+                                   kind='general', message=owner_request(self.store, self.task['id'])).ok)
         result = await self.runner.run('opencode', 'test', self.cwd, None, fresh=True, worker_id=31)
         self.assertFalse(result.success)
         self.assertEqual(self.calls(), [])
@@ -619,7 +621,8 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         blocks['go']['until'] = time.time() - 1
         self.store.put('opencode_account_blocks', blocks)
         self.store.put('accounts', {'claude': {'config_dir': str(self.root / 'claude-home'), 'enabled': True}})
-        other = self.call('workers.spawn', task=self.task['id'], provider='claude', prompt='Inspect independently')
+        other = self.call('workers.spawn', task=self.task['id'], provider='claude', prompt='Inspect independently',
+                          kind='general', message=owner_request(self.store, self.task['id']))
         self.assertTrue(other.ok, other.text)
         started_workers = []
 
@@ -650,7 +653,8 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
                                                                          message='offline-go-placeholder'))
                 await opencode_subscription.refresh_accounts(self.store)
                 worker_id = self.call('workers.spawn', task=self.task['id'], provider='opencode',
-                                      prompt='Check status %d' % status).data['worker']
+                                      prompt='Check status %d' % status,
+                                          kind='general', message=owner_request(self.store, self.task['id'])).data['worker']
                 requests = len(self.requests)
                 worker = await self.pool.run(self.pool.get(worker_id), self.store.topic('1:2'))
                 result = json.loads(worker['result'])
@@ -676,7 +680,8 @@ class OpenCodeSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.http_delay = 0.4
         with patch.object(opencode_subscription, 'HTTP_TIMEOUT', 0.1):
             self.assertTrue(await opencode_subscription.refresh_accounts(self.store))
-        result = self.call('workers.spawn', task=self.task['id'], provider='opencode', prompt='Check timeout')
+        result = self.call('workers.spawn', task=self.task['id'], provider='opencode', prompt='Check timeout',
+                           kind='general', message=owner_request(self.store, self.task['id']))
         worker = await self.pool.run(self.pool.get(result.data['worker']), self.store.topic('1:2'))
         self.assertEqual(worker['status'], 'waiting_for_quota')
         notice = self.store.db.execute('SELECT text FROM outbox ORDER BY id DESC LIMIT 1').fetchone()[0]

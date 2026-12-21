@@ -392,6 +392,28 @@ else:
         self.assertIn('native process detached', logs.output[0])
         self.assertRegex(logs.output[-1], 'native process finished after detach pid=[0-9]+ role=auth-status exit=0 ')
 
+    async def test_usage_probe_timeout_detaches_without_waiting_for_settle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'claude'
+            release = Path(directory) / 'release'
+            binary.write_text('#!/usr/bin/env python3\nimport time\nfrom pathlib import Path\n'
+                              'while not Path(__file__).with_name("release").exists(): time.sleep(.02)\n')
+            binary.chmod(0o700)
+            env = {'CLAUDE_CONFIG_DIR': directory, 'PATH': os.environ['PATH']}
+            started = time.monotonic()
+            with patch('coordinator.account_status.SETTLE_SECONDS', 10), \
+                 self.assertLogs('coordinator.account_status', 'INFO') as logs:
+                try:
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await account_status.usage_probe(str(binary), env, .1)
+                    self.assertLess(time.monotonic() - started, 2)
+                    self.assertTrue(account_status.detached_profile(directory))
+                finally:
+                    release.touch()
+                    await asyncio.wait_for(asyncio.gather(*list(account_status._detached)), 10)
+            self.assertFalse(account_status.detached_profile(directory))
+        self.assertIn('role=print', logs.output[0])
+
     def detach_fixture(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

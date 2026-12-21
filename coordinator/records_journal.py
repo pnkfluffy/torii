@@ -11,9 +11,7 @@ import stat
 import time
 
 from .control_api import Refused, Result, job_number
-from . import problems, sweeps
-from . import records_format
-from . import records_redact
+from . import land_requests, problems, records_format, records_redact, sweeps
 
 
 logger = logging.getLogger('coordinator.records')
@@ -40,13 +38,15 @@ def journal_path(directory, task):
 
 
 def journal_add(store, task_id, entries):
-    """Insert entries as rows of the job journal and return the id of the last one."""
+    """Return the last journal id and attach any stop transitions to the triggering entry."""
     row = None
     with store.transaction():
         for entry in entries:
             extra = {key: value for key, value in entry.items() if key not in ('at', 'by', 'kind', 'text')}
             row = store.db.execute(JOURNAL_INSERT, (task_id, entry.get('at'), entry.get('by'), entry['kind'], entry['text'],
                                                     json.dumps(extra, ensure_ascii=False) if extra else None)).lastrowid
+            if stops := land_requests.journal_stops(store.db, row, entry):
+                entry['land_stops'] = stops
     return row
 
 
@@ -269,11 +269,11 @@ def text_refs(root, since, skip=None, *, markdown=True):
     return found
 
 
-def add_refs(store, task_id, values):
-    """Add refs to a job as a set. The caller holds the write transaction."""
-    now = time.time()
+def add_refs(store, task_id, values, renew=False):
+    """Add refs to a job as a set. With renew a ref named again counts from now. The caller holds the write transaction."""
+    now, conflict = time.time(), 'UPDATE SET added=max(added,excluded.added)' if renew else 'NOTHING'
     for value in values:
-        store.db.execute('INSERT OR IGNORE INTO task_refs(task,ref,added) VALUES (?,?,?)', (task_id, value, now))
+        store.db.execute('INSERT INTO task_refs(task,ref,added) VALUES (?,?,?) ON CONFLICT(task,ref) DO ' + conflict, (task_id, value, now))
 
 
 def log_command(store, task):

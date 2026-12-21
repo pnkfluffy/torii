@@ -9,6 +9,7 @@ from unittest.mock import patch
 from coordinator import control_api, loadout, mcp, parent_state
 from coordinator.policy import chat_policy
 from coordinator.store import Store
+from tests.support import owner_request
 
 
 class LoadoutTests(unittest.TestCase):
@@ -45,7 +46,8 @@ class LoadoutTests(unittest.TestCase):
         self.assertEqual(loadout.effective(self.store, '1:2')[0]['workers']['codex']['effort'], 'max')
         self.assertEqual(loadout.effective(self.store, '1:3')[0]['workers']['codex']['effort'], 'xhigh')
         self.assertEqual(loadout.effective(self.store, '1:2', {'workers.codex.effort': 'high'})[0]['workers']['codex']['effort'], 'high')
-        result = self.call('workers.spawn', task=self.task['id'], provider='codex', prompt='Explicit', effort='high')
+        result = self.call('workers.spawn', task=self.task['id'], provider='codex', prompt='Explicit', effort='high',
+                           kind='general', message=owner_request(self.store, self.task['id']))
         self.assertTrue(result.ok, result.text)
         self.assertEqual(self.store.db.execute('SELECT effort FROM workers WHERE id=?', (result.data['worker'],)).fetchone()[0], 'high')
         self.assertTrue(self.swap(key='coordinators.codex.effort', value='low', topic='1:2').ok)
@@ -93,9 +95,10 @@ class LoadoutTests(unittest.TestCase):
     def test_tools_prompt_and_spawn_defaults(self):
         names = {tool['name'] for tool in mcp.tools_list(self.store)}
         self.assertTrue({'loadout_swap', 'loadout_unswap', 'loadout_show'} <= names)
-        new = self.call('workers.spawn', task=self.task['id'], provider='codex', prompt='New')
+        new = self.call('workers.spawn', task=self.task['id'], provider='codex', prompt='New',
+                        kind='general', message=owner_request(self.store, self.task['id']))
         self.assertTrue(new.ok, new.text)
-        self.assertEqual(tuple(self.store.db.execute('SELECT model,effort FROM workers WHERE id=?', (new.data['worker'],)).fetchone()), ('gpt-6.2-sol', 'high'))
+        self.assertEqual(tuple(self.store.db.execute('SELECT model,effort FROM workers WHERE id=?', (new.data['worker'],)).fetchone()), ('gpt-6.3-astra', 'high'))
         self.assertTrue(self.swap(key='workers.claude.model', value='claude-sonnet-5-5').ok)
         self.assertIn('set workers.claude.model to "claude-sonnet-5-5"', chat_policy(self.store, 'coordinator'))
 
@@ -184,9 +187,9 @@ class LoadoutTests(unittest.TestCase):
         values = self.call('loadout.show').data['values']
         self.assertEqual(values, {
             'coordinators': {'claude': {'model': 'sonnet', 'effort': 'medium'},
-                             'codex': {'model': 'gpt-6.2-sol', 'effort': 'medium'}},
+                             'codex': {'model': 'gpt-6.3-astra', 'effort': 'medium'}},
             'workers': {'claude': {'model': 'opus', 'effort': 'medium'},
-                        'codex': {'model': 'gpt-6.2-sol', 'effort': 'high'}}})
+                        'codex': {'model': 'gpt-6.3-astra', 'effort': 'high'}}})
         self.assertEqual(parent_state.effective_agent(self.store, provider='claude')['model'], 'sonnet')
         self.assertEqual(parent_state.effective_agent(self.store, provider='claude', model='service-model')['model'], 'service-model')
 
@@ -228,3 +231,29 @@ class LoadoutTests(unittest.TestCase):
             os.utime(template, ns=(mtime + 1000000000, mtime + 1000000000))
             self.assertEqual(loadout.effective(self.store)[0]['workers']['claude']['model'], 'changed-template')
             self.assertEqual(len(reads), 2)
+
+    def test_persistent_effort_controls_and_swaps_enforce_codex_gpt_6_3_astra(self):
+        self.assertTrue(self.call('effort.worker', provider='codex', effort='persistent').ok)
+        self.assertEqual(loadout.effective(self.store, '1:2')[0]['workers']['codex']['effort'], 'persistent')
+        claude_refused = self.call('effort.worker', provider='claude', effort='persistent')
+        self.assertFalse(claude_refused.ok)
+        self.assertIn('Codex gpt-6.3-astra', claude_refused.text)
+        for key in ('workers.codex.effort', 'coordinators.codex.effort'):
+            with self.subTest(allowed_key=key):
+                self.assertTrue(self.swap(key=key, value='persistent').ok)
+        for key in ('workers.claude.effort', 'coordinators.claude.effort'):
+            with self.subTest(refused_key=key):
+                refused = self.swap(key=key, value='persistent')
+                self.assertFalse(refused.ok)
+                self.assertIn('Codex gpt-6.3-astra', refused.text)
+        self.assertTrue(self.swap(key='routes.general', value='codex/gpt-6.3-astra@persistent, claude/claude-opus-5-5@high').ok)
+        self.assertFalse(self.swap(key='routes.general', value='claude/claude-opus-5-5@persistent').ok)
+        self.assertFalse(self.swap(key='routes.general', value='codex/gpt-6-luna@persistent').ok)
+        self.store.put('codex_model', 'gpt-6-luna')
+        refused_luna = self.call('effort.worker', provider='codex', effort='persistent')
+        self.assertFalse(refused_luna.ok)
+        self.assertIn('Codex gpt-6.3-astra', refused_luna.text)
+        self.assertFalse(self.swap(key='workers.codex.effort', value='persistent').ok)
+        self.store.put('codex_model', 'gpt-6.3-astra')
+        self.assertTrue(self.swap(key='workers.codex.model', value='gpt-6-luna', topic='1:3').ok)
+        self.assertFalse(self.swap(key='workers.codex.effort', value='persistent', topic='1:3').ok)

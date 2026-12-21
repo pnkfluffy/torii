@@ -331,6 +331,8 @@ async def collect_codex_status(account, binary='codex', timeout=30):
             result['identity'] = {'email': identity_label(signed_in.get('email')),
                                   'type': plan_label(signed_in.get('planType')), 'logged_in': True}
             result.update(_status_from_limits(await server.request('account/rateLimits/read')))
+            if models := await _models(server):
+                result['models'] = models
             return result
         return await asyncio.wait_for(check(), timeout)
     except FileNotFoundError:
@@ -342,6 +344,20 @@ async def collect_codex_status(account, binary='codex', timeout=30):
     finally:
         if server is not None:
             await server.stop()
+
+
+async def _models(server):
+    """Every model the account's plan offers, hidden ones included. ChatGPT Free offers fewer than Pro."""
+    models, cursor = set(), None
+    while True:
+        try:
+            page = await server.request('model/list', {'includeHidden': True, 'cursor': cursor})
+        except AppServerError:
+            return []
+        models.update(item['model'] for item in page.get('data') or [] if isinstance(_dict(item).get('model'), str))
+        cursor = page.get('nextCursor')
+        if not cursor:
+            return sorted(models)
 
 
 def _status_from_limits(response):
@@ -583,13 +599,15 @@ class CodexBroker:
                 or any(self.automatic() or window['utilization'] >= 100
                        for window in full_windows(_dict(snapshot.get('usage')))))
 
-    def parent_account(self):
+    def parent_account(self, model=None):
+        """The account a ChatGPT chat agent runs on now, or None. With a model, only an account that offers it."""
         if not self.managed():
             return None
         if self.automatic():
-            return self.select()
+            return next(iter(self.selection_order(model=model, parent=True)), None)
         alias = self.active()
-        return alias if self.signed_in(alias) and not self.exhausted(alias, parent=True) else None
+        return (alias if self.signed_in(alias) and not self.exhausted(alias, parent=True) and self.offers(alias, model)
+                else None)
 
     def environment(self, alias):
         directory = _dict(self.accounts().get(alias)).get('config_dir')
@@ -614,18 +632,21 @@ class CodexBroker:
             if block.get('reason') == 'threshold' and self.has_credits(alias):
                 kept.pop(alias)
                 continue
+            usage = _dict(snapshot.get('usage'))
             credit_block = block.get('reason') == 'quota' and block.get('credits') is True
-            allowance_recovery = (snapshot.get('usage_allowed') is True
-                                  and not full_windows(_dict(snapshot.get('usage'))))
+            allowance_recovery = snapshot.get('usage_allowed') is True and not full_windows(usage)
+            ordinary_recovery = (block.get('ordinary') is True and not credit_block
+                                 and _number(block.get('observed_at')) and allowance_recovery
+                                 and any(_number(_dict(usage.get(key)).get('utilization')) for key in WINDOWS))
             credit_recovery = (credit_block and (allowance_recovery or
                                self.has_credits(alias) and snapshot.get('credits_allowed') is True))
             if (_number(snapshot.get('observed_at'))
-                    and (credit_recovery or block.get('until') is None
+                    and (credit_recovery or ordinary_recovery or block.get('until') is None
                          or block.get('reason') != 'quota' and _number(block.get('observed_at')))
                     and snapshot['observed_at'] > (block.get('observed_at') or 0)
                     and not snapshot.get('error')
                     and (credit_recovery or snapshot.get('usage_allowed') is not False)
-                    and (credit_recovery or not full_windows(_dict(snapshot.get('usage'))))
+                    and (credit_recovery or not full_windows(usage))
                     and (not credit_block or credit_recovery)):
                 kept.pop(alias)
         if kept != saved:
@@ -637,7 +658,7 @@ class CodexBroker:
 
     def account_state(self, alias, parent=False):
         block = self.blocks().get(alias)
-        if block and (block.get('reason') == 'quota' or self.automatic()):
+        if block and not (parent and block.get('owner_retry')) and (block.get('reason') == 'quota' or self.automatic()):
             return {'state': 'limited', 'until': block.get('until')}
         snapshot = self.snapshot(alias)
         full = [window for window in full_windows(_dict(snapshot.get('usage')))
@@ -650,8 +671,8 @@ class CodexBroker:
             return {'state': 'stale', 'since': observed}
         return {'state': 'available'}
 
-    def select(self, attempted=()):
-        """The account for the next launch, or None.
+    def select(self, attempted=(), model=None):
+        """The account for the next launch, or None. With a model, only an account that offers it.
 
         Automatic selection prefers included allowance by weekly reset, then credits by descending balance.
         Manual selection stays on the active account while it is signed in and not exhausted.
@@ -659,25 +680,45 @@ class CodexBroker:
         if not self.automatic():
             alias = self.active()
             return (alias if alias and alias not in attempted and self.signed_in(alias) and not self.exhausted(alias)
-                    else None)
-        return next(iter(self.selection_order(attempted)), None)
+                    and self.offers(alias, model) else None)
+        return next(iter(self.selection_order(attempted, model)), None)
+
+    def offers(self, alias, model):
+        """Whether the account offers the model: its last model read listed it, and Codex has not refused it there
+        since the account's login or plan changed. An account whose models are not read yet offers each one."""
+        snapshot = self.snapshot(alias)
+        models = snapshot.get('models')
+        return model is None or (model not in (snapshot.get('refused_models') or [])
+                                 and (not isinstance(models, list) or model in models))
+
+    def offered(self, model):
+        """Whether any signed-in account offers the model, enabled or not, at its limit or not."""
+        return any(self.authenticated(alias) and self.offers(alias, model) for alias in self.accounts())
+
+    def no_account(self, session_id, model, error):
+        """The result of a launch that found no account for the model. When no account offers the model at all,
+        it fails as an unavailable model. Otherwise the work waits or moves like work at a usage limit."""
+        if self.offered(model):
+            return RunResult(session_id, error=error, failure_code='accounts_unavailable')
+        return RunResult(session_id, error='No Codex account offers %s.' % model,
+                         failure_code='model_unavailable')
 
     def default_model(self):
-        return self.store.get('codex_model') or 'gpt-6.2-sol'
+        return self.store.get('codex_model') or 'gpt-6.3-astra'
 
     def capacity(self, model):
-        return bool(self.store.get('codex_enabled', True) and self.managed() and self.select() is not None)
+        return bool(self.store.get('codex_enabled', True) and self.managed() and self.select(model=model) is not None)
 
     async def ready(self, worker):
-        return self.select() is not None
+        return self.select(model=worker['model'] or self.default_model()) is not None
 
     def reset(self, worker):
         return self.earliest_reset()
 
-    def selection_order(self, attempted=()):
+    def selection_order(self, attempted=(), model=None, parent=False):
         """Usable accounts in routing order: included allowance, then descending credits."""
         eligible = [alias for alias in self.accounts() if alias not in attempted and self.signed_in(alias)
-                    and self.account_state(alias)['state'] != 'limited']
+                    and self.offers(alias, model) and self.account_state(alias, parent)['state'] != 'limited']
 
         def weekly_reset(alias):
             reset = _dict(_dict(self.snapshot(alias).get('usage')).get('seven_day')).get('resets_at')
@@ -773,10 +814,8 @@ class CodexBroker:
         return '\n'.join(lines)
 
     def record_rate_limit(self, alias, limits, rejected=False, parent=False):
-        """Save the meter a run reported. Hold the account at 99%, or after a rejection until its limit resets.
-
-        Worker hard stops are reported at home once per account and window. The service reports parent pauses.
-        """
+        """Hold at 99% or on rejection. A fallback deadline cannot replace a credit hold or a named reset.
+        Report worker hard stops once per account and window. The service reports parent pauses."""
         if not alias or alias not in self.accounts():
             return
         credit_account = self.has_credits(alias) or _dict(self.blocks().get(alias)).get('credits') is True
@@ -800,21 +839,40 @@ class CodexBroker:
             self.notify_limit(alias, limits, rejected and not parent)
             return
         blocks = self.blocks()
-        if not rejected and _dict(blocks.get(alias)).get('reason') == 'quota':
+        held = _dict(blocks.get(alias))
+        if not rejected and held.get('reason') == 'quota':
             return
-        resets = [window['resets_at'] for window in full
-                  if _number(window.get('resets_at')) and window['resets_at'] > time.time()]
-        until = max(resets) if resets else (time.time() + self.REJECTION_HOLD_SECONDS if rejected else None)
-        blocks[alias] = {'until': until, 'reason': 'quota' if rejected else 'threshold', 'observed_at': time.time()}
-        if ordinary and (credit_account or self.has_credits(alias)):
+        now = time.time()
+        timed = (rejected and held.get('reason') == 'quota' and not held.get('credits')
+                 and _number(held.get('until')) and held['until'] > now)
+        fixed = timed and held.get('reset_known') is not False
+        named = [window['resets_at'] for window in full if _number(window.get('resets_at'))
+                 and window['resets_at'] > now]
+        resets = (named + ([held['until']] if timed and (fixed or not named) else [])
+                  + ([now + self.REJECTION_HOLD_SECONDS] if rejected and not named else []))
+        until = max(resets) if resets else None
+        blocks[alias] = {'until': until, 'reason': 'quota' if rejected else 'threshold', 'observed_at': now}
+        if (ordinary and not fixed and (credit_account or self.has_credits(alias))
+                or held.get('reason') == 'quota' and held.get('credits') and not named):
             blocks[alias]['credits'] = True
             if rejected:
                 blocks[alias]['until'] = None
+        elif rejected and not named and not fixed:
+            blocks[alias]['reset_known'] = False
+        elif rejected and ordinary and named and (not timed or held.get('ordinary') is True):
+            blocks[alias]['ordinary'] = True
         self.store.put('codex_account_blocks', blocks)
         self.store.put('codex_account_status_refresh_requested', time.time())
         logger.info('codex account limited account=%s', self.label(alias))
         self.auto_redeem(alias)
         self.notify_limit(alias, limits, rejected and not parent)
+
+    def took_work(self, alias):
+        """Lift the account's rejection hold when Codex completed a turn on it and the refusal named no reset."""
+        blocks = _dict(self.store.get('codex_account_blocks', {}))
+        if _dict(blocks.get(alias)).get('reset_known') is False:
+            blocks.pop(alias)
+            self.store.put('codex_account_blocks', blocks)
 
     def auto_redeem(self, alias):
         """Queue one banked reset for an account the owner listed in codex_auto_redeem, at most once an hour."""
@@ -847,11 +905,11 @@ class CodexBroker:
             return await self.run_active(run, provider, prompt, cwd, session_id, on_account, **options)
         attempted = set()
         previous = None
-        model = options.get('model') or 'native-default'
-        last = RunResult(session_id, error='No Codex account is available: each enabled one is signed out or at '
-                         'its usage limit.', failure_code='accounts_unavailable')
+        model = options.get('model') or self.default_model()
+        last = self.no_account(session_id, model, 'No Codex account is available: each enabled one is signed out '
+                               'or at its usage limit.')
         while True:
-            alias = self.select(attempted)
+            alias = self.select(attempted, model)
             if alias is None:
                 return last
             attempted.add(alias)
@@ -864,13 +922,16 @@ class CodexBroker:
                         self.label(previous), self.label(alias), model))
             logger.info('codex account selected account=%s model=%s', self.label(alias), model)
             self.notify_credit_use(alias)
-            last = await run(provider, prompt, cwd, session_id, account_alias=alias, **options)
+            result = await run(provider, prompt, cwd, session_id, account_alias=alias, **options)
             with self.store.db:
-                self.record_rate_limit(alias, last.rate_limit_info, last.quota_limited and not last.success)
-            if last.success or not last.quota_limited or (stopped and stopped()) or not self.select(attempted):
+                self.record_rate_limit(alias, result.rate_limit_info, result.quota_limited and not result.success)
+            refused = self.refused(alias, model, result, session_id)
+            last = refused or result
+            if (last.success or not (last.quota_limited or refused) or (stopped and stopped())
+                    or not self.select(attempted, model)):
                 return last
             previous = alias
-            if last.session_id:
+            if not refused and last.session_id:
                 session_id = last.session_id
                 options['fresh'] = False
                 if not prompt.startswith(LIMIT_CONTINUATION):
@@ -880,17 +941,39 @@ class CodexBroker:
         """Run once on the active account. A signed-out or exhausted account runs nothing, so the worker waits."""
         alias = self.active()
         label = self.label(alias) if alias else 'none'
+        model = options.get('model') or self.default_model()
         if not alias or not self.signed_in(alias):
             return RunResult(session_id, error='The active Codex account %s is not signed in or is disabled.' % label,
                              failure_code='accounts_unavailable')
+        if not self.offers(alias, model):
+            return self.no_account(session_id, model, 'The active Codex account %s does not offer %s.' % (label, model))
         if self.exhausted(alias):
             return RunResult(session_id, error='The active Codex account %s is at its usage limit.' % label,
                              quota_limited=True, failure_code='quota_limited')
         if on_account:
             on_account(alias)
-        logger.info('codex account selected account=%s model=%s', label, options.get('model') or 'native-default')
+        logger.info('codex account selected account=%s model=%s', label, model)
         self.notify_credit_use(alias)
         result = await run(provider, prompt, cwd, session_id, account_alias=alias, **options)
         with self.store.db:
             self.record_rate_limit(alias, result.rate_limit_info, result.quota_limited and not result.success)
-        return result
+        return self.refused(alias, model, result, session_id) or result
+
+    def refused(self, alias, model, result, session_id):
+        """When Codex refused the model on this account, stop offering it there until the account's login or plan
+        changes, and report no account for it on the launch's own session, so the work moves to an account or route
+        that offers it as if it never started. Otherwise None."""
+        if result.success or result.failure_code != 'model_unavailable':
+            return None
+        self.refuse_model(alias, model)
+        return self.no_account(session_id, model, 'Codex account %s does not offer %s.' % (self.label(alias), model))
+
+    def refuse_model(self, alias, model):
+        """Stop offering the model on the account until its login or plan changes."""
+        with self.store.transaction():
+            snapshots = _dict(self.store.get('codex_account_status', {}))
+            snapshot = _dict(snapshots.get(alias))
+            snapshots[alias] = dict(snapshot, refused_models=sorted({*(snapshot.get('refused_models') or []), model}))
+            self.store.put('codex_account_status', snapshots)
+            self.store.put('codex_account_status_refresh_requested', time.time())
+        logger.info('codex account refused model account=%s model=%s', self.label(alias), model)

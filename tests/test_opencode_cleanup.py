@@ -245,7 +245,7 @@ class OpenCodeSessionCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.close_round()
         return worker, self.database(home, rows)
 
-    async def test_private_worker_database_and_subagent_go_to_trash_as_one_file(self):
+    async def test_private_worker_database_and_subagent_are_deleted_as_one_file(self):
         child = 'ses_' + 'b' * 26
         worker, path = self.finished_worker(((OPENCODE, None), (child, OPENCODE)))
         auth = path.with_name('auth.json')
@@ -253,10 +253,10 @@ class OpenCodeSessionCleanupTests(unittest.IsolatedAsyncioTestCase):
         await self.sweep()
         self.assertFalse(path.exists())
         self.assertTrue(auth.exists())
-        with sqlite3.connect(next(self.trash.iterdir())) as db:
-            self.assertEqual(dict(db.execute('SELECT id,parent_id FROM session')), {OPENCODE: None, child: OPENCODE})
+        self.assertFalse(self.trash.exists())
         usage = self.store.directory / 'opencode' / 'usage' / (str(worker) + '.jsonl')
         self.assertIn('"total":20', usage.read_text())
+        self.assertIn(child, usage.read_text())
 
     async def test_worker_home_cleanup_can_follow_session_cleanup(self):
         worker, path = self.finished_worker(((OPENCODE, None),))
@@ -356,10 +356,10 @@ class OpenCodeSessionCleanupTests(unittest.IsolatedAsyncioTestCase):
         await self.sweep()
         self.assertFalse(path.exists())
 
-    async def test_retired_single_session_chat_database_can_move(self):
+    async def test_retired_single_session_chat_database_is_deleted(self):
         for sid in (OPENCODE, 'ses_' + 'b' * 26, 'ses_' + 'c' * 26):
             self.remember(provider='opencode', sid=sid, parent='coordinator')
         path = self.database(self.home, ((OPENCODE, None),))
         await self.sweep()
         self.assertFalse(path.exists())
-        self.assertIn('opencode.db', next(self.trash.iterdir()).name)
+        self.assertFalse(self.trash.exists())

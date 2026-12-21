@@ -331,18 +331,80 @@ class IntakeRecoveryTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase)
         session = await self.parent()
         owner = self.store.message_save(TOPIC, 'owner', 'Original request from a lost turn.')
         self.store.message_delivered(owner['id'], 'written')
+        parent_state.refused(self.store, [owner['id']])
         parent_state.settle(self.store, session.key, [owner['id']], lambda rows: set(rows))
         callback = dict(self.store.db.execute("SELECT * FROM messages WHERE kind='callback'").fetchone())
         worker = self.result()
         session.receipt = 'closed'
         await self.flush()
         self.assertEqual(self.saved(worker)['batch_id'], callback['id'])
-        parent_state.recover_lost_turns(self.store, session.key, switched=True)
+        parent_state.hand_over(self.store, session.key)
         session.sent.clear()
         session.receipt = 'received'
         await self.drain()
         self.assert_received_once(session, [owner, worker])
         self.assertEqual((self.saved(callback)['delivered'], self.saved(callback)['receipt']), ('received', 'superseded'))
+
+    async def test_switch_names_the_owner_behind_a_lost_turn_callback_the_parent_only_acted_on(self):
+        session = await self.parent()
+        owner = self.store.message_save(TOPIC, 'owner', 'Request from a lost turn.')
+        self.store.message_delivered(owner['id'], 'written')
+        parent_state.settle(self.store, session.key, [owner['id']], lambda rows: set(rows))
+        first = self.store.db.execute("SELECT id FROM messages WHERE kind='callback'").fetchone()['id']
+        self.store.message_delivered(first, 'written')
+        parent_state.settle(self.store, session.key, [first], followed=lambda rows: parent_state.followups([rows, None]))
+        second = self.store.db.execute("SELECT MAX(id) FROM messages WHERE kind='callback'").fetchone()[0]
+        self.assertNotEqual(second, first)
+        parent_state.hand_over(self.store, session.key)
+        self.assertEqual((self.saved(owner)['delivered'], self.saved(owner)['receipt']), ('received', 'turn_lost'))
+        self.assertEqual(self.saved({'id': second})['receipt'], 'superseded')
+        notice, = [row for row in self.store.messages_pending() if row['kind'] == 'callback']
+        self.assertEqual(notice['text'], parent_state.UNSEEN_TURN % ('message=%d' % owner['id']) +
+                         '\nMessage %d: Request from a lost turn.' % owner['id'])
+
+    def reply(self, **target):
+        return [parent_state.Send('call', dict(target, text='answer')), parent_state.ToolResult('call', 'Telegram message queued.')]
+
+    async def test_switch_names_only_the_unanswered_member_of_an_unseen_notice_the_old_agent_received(self):
+        session = await self.parent()
+        first, second = [self.store.message_save(TOPIC, 'owner', text)['id'] for text in ('First request.', 'Second request.')]
+        self.store.messages_delivered([first, second], 'written')
+        parent_state.settle(self.store, session.key, [first, second], lambda rows: set())
+        notice = self.store.db.execute("SELECT MAX(id) FROM messages WHERE kind='callback'").fetchone()[0]
+        self.store.message_delivered(notice, 'written')
+        self.store.put(session.key + '_lost', [notice])
+        parent_state.hand_over(self.store, session.key, lambda rows: parent_state.followups(
+            [{notice}, *self.reply(topic=TOPIC, reply_to=first)]))
+        self.assertEqual(self.saved({'id': notice})['receipt'], 'superseded')
+        self.assertEqual([row['text'] for row in self.store.messages_pending()], [
+            parent_state.UNSEEN_TURN % ('message=%d' % second) + '\nMessage %d: Second request.' % second])
+
+    def restart_notice(self, key, row):
+        self.store.messages_unconfirmed([row], 'session_closed')
+        notice = self.store.message_save(TOPIC, 'restarted', 'An owner message has no reply.', notice_rows=[row])['id']
+        parent_state.save_restart_notice(self.store, key, notice, [row])
+        self.store.message_sending(notice)
+        self.store.message_delivered(notice, 'written')
+        return notice
+
+    async def test_reply_after_a_restart_notice_finishes_the_message_the_notice_named(self):
+        session = await self.parent()
+        owner = self.store.message_save(TOPIC, 'owner', 'Request before the restart.')['id']
+        self.store.message_delivered(owner, 'written')
+        notice = self.restart_notice(session.key, owner)
+        parent_state.settle(self.store, session.key, [notice], followed=lambda rows: parent_state.followups(
+            [{notice}, *self.reply(topic=None)]))
+        self.assertEqual(self.store.messages_pending(), [])
+
+    async def test_switch_finishes_a_message_whose_restart_notice_the_old_agent_answered(self):
+        session = await self.parent()
+        owner = self.store.message_save(TOPIC, 'owner', 'Request before the restart.')['id']
+        self.store.message_delivered(owner, 'written')
+        notice = self.restart_notice(session.key, owner)
+        self.store.put(session.key + '_turn', [notice])
+        parent_state.hand_over(self.store, session.key, lambda rows: parent_state.followups(
+            [{notice}, *self.reply(topic=None)]))
+        self.assertEqual(self.store.messages_pending(), [])
 
     async def test_reclaimed_anchor_tracks_only_new_batch_members(self):
         session = await self.parent()

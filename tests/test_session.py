@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -13,16 +14,19 @@ import unittest
 from unittest.mock import AsyncMock, patch
 import uuid
 
-from coordinator import control_api
+from coordinator import control_api, parent_replies, parent_state, stream_stops
 from coordinator.host import HostClient
+from coordinator.parent_streams import Activity, Answer, Progress, TurnRef
 from coordinator.policy import chat_policy
 from coordinator.providers import ProviderRunner
 from coordinator.service import Service
-from coordinator.parent_state import LOST_TURN, RESTART_MESSAGE_CHARS, RESTART_MESSAGE_HEAD, RESTART_MESSAGES
+from coordinator.parent_state import (ATTACHMENTS_LEFT_OUT, LOST_TURN, RESTART_MESSAGE_CHARS, RESTART_MESSAGE_HEAD,
+                                      RESTART_MESSAGES, UNSEEN_TURN)
 from coordinator.session import CoordinatorSession, message_tag, message_uuid, transcript_receipts
 from coordinator.store import Store
 from coordinator.worker_hooks import claude_hooks
-from tests.support import plain, read_jsonl, restart_work_rows, settle, stop_test_hosts, until
+from tests.mcp_authority_support import check_parent_authority
+from tests.support import left_open, plain, read_jsonl, restart_work_rows, settle, stop_test_hosts, until
 
 
 MEMORY_NOTE = ('\nKeep your memory index at or below 40 lines. If it exceeds 40 lines, '
@@ -198,6 +202,10 @@ for line in sys.stdin:
         print(json.dumps({'type':'result','subtype':'error','session_id':sid,'is_error':True,'result':"You're out of usage credits"}),flush=True)
         continue
     begin(event)
+    if text=='hit-limit':
+        print(json.dumps({'type':'result','subtype':'error_during_execution','session_id':sid,'is_error':True,'result':"You've hit your limit"}),flush=True)
+        complete()
+        continue
     if text=='bad-line':
         print('not json',flush=True)
         (root/'bad-line.ready').touch()
@@ -339,7 +347,7 @@ for line in sys.stdin:
         self.assertTrue(first.protocol.pending)
         self.assertTrue(first._unreplayed)
         self.assertFalse(first.idle())
-        self.assertEqual(first._turn_rows, set())
+        self.assertEqual(self.store.get(first.key + '_turn'), [row['id']])
         with self.store.db:
             host = self.store.get('coordinator_host')
             host.pop('fingerprint', None)
@@ -481,6 +489,47 @@ class SessionTeardownTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedAsyncioTestCase):
+    def test_stopped_turn_needs_a_confirmed_reply_for_each_batch_member(self):
+        rows = self.owner_rows('first', 'second', 'refused', 'error', 'missing')
+        first, second, refused, error, missing = rows
+        self.assertTrue(self.store.message_batch_sending([first, second]))
+        self.store.messages_delivered(rows, 'written')
+        session = CoordinatorSession(self.store, self.runner, 'stopped', None, 30)
+        path = self.root / 'session.jsonl'
+        session.transcript_path = str(path)
+        calls = [{'type': 'tool_use', 'id': str(row), 'name': 'mcp__torii__telegram_send',
+                  'input': {'topic': 'home', 'reply_to': row, 'text': 'answer'}} for row in (first, refused, error, missing)]
+        results = [{'type': 'tool_result', 'tool_use_id': str(row), 'is_error': row == error,
+                    'content': 'This chat is closing or closed.' if row == refused else 'Telegram message queued.'}
+                   for row in (error, refused, first)]
+        entries = [{'type': 'user', 'uuid': message_uuid(first)}]
+        entries.extend({'type': 'attachment', 'attachment': {'type': 'queued_command', 'source_uuid': message_uuid(row)}}
+                       for row in (refused, error, missing))
+        entries.extend([{'type': 'assistant', 'message': {'content': calls}},
+                        {'type': 'user', 'message': {'content': results}}])
+        path.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+        session._settle(rows)
+        self.assertEqual(left_open(self.store, session.key), {second, refused, error, missing})
+
+    def test_synthetic_and_sidechain_output_leave_a_late_event_pending(self):
+        first, = self.owner_rows('first')
+        event = self.store.message_save('home', 'event', 'late')['id']
+        self.store.messages_delivered([first, event], 'written')
+        session = CoordinatorSession(self.store, self.runner, 'stopped', None, 30)
+        path = self.root / 'session.jsonl'
+        session.transcript_path = str(path)
+        entries = [{'type': 'user', 'uuid': message_uuid(first)},
+                   {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'a',
+                    'name': 'mcp__torii__telegram_send', 'input': {'topic': None, 'text': 'answer'}}]}},
+                   {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'a',
+                    'content': [{'type': 'text', 'text': 'Telegram message queued.'}]}]}},
+                   {'type': 'attachment', 'attachment': {'type': 'queued_command', 'source_uuid': message_uuid(event)}},
+                   {'type': 'assistant', 'isSidechain': True, 'message': {'content': 'text'}},
+                   {'type': 'assistant', 'message': {'model': '<synthetic>', 'content': 'API Error'}}]
+        path.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+        session._settle([first, event])
+        self.assertEqual(left_open(self.store, session.key), {event})
+
     async def test_d2_chat_policy_launch_and_edit_do_not_relaunch_claude(self):
         from coordinator.policy import chat_policy, personal_path
         personal_path(self.store).write_text('- Use Sol.\n')
@@ -708,18 +757,27 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
                 self.assertEqual(session.receipt_rows(path, {first, anchor, quoted}), {first, anchor})
                 self.assertEqual(CoordinatorSession.transcript_receipts(path, {first, anchor, quoted}), {anchor})
 
-    def test_provider_switch_settles_all_native_batch_members(self):
-        from coordinator import parent
+    def test_a_lost_turn_notice_that_is_lost_again_names_the_owner_message(self):
+        from coordinator import parent_state
+        row = self.owner_rows('lost twice')[0]
+        self.store.message_sending(row)
+        parent_state.settle(self.store, 'coordinator', [row], lambda rows: rows)
+        notice = self.store.db.execute("SELECT id FROM messages WHERE kind='callback'").fetchone()[0]
+        self.store.message_sending(notice)
+        parent_state.settle(self.store, 'coordinator', [notice], lambda rows: rows)
+        self.assertEqual(self.callbacks(), [LOST_TURN % ('message=%d' % row)] * 2)
+
+    def test_provider_switch_names_all_native_batch_members_with_their_text(self):
         first, anchor, missing = self.owner_rows('first', 'second', 'not received')
         self.assertTrue(self.store.message_batch_sending([anchor, first]))
         self.store.message_sending(missing)
         self.store.put('coordinator_lost', [first, anchor, missing])
-        path = self.root / 'batch-receipts.jsonl'
-        path.write_text(json.dumps({'type': 'user', 'uuid': message_uuid(anchor)}) + '\n')
-        accounts = type('Accounts', (), {'transcript': lambda self, native: path})()
-        parent.settle_previous(self.store, 'coordinator', 'claude', str(uuid.uuid4()), accounts, None)
-        self.assertEqual(self.callbacks(), [LOST_TURN % ', '.join('message=%d' % row for row in (first, anchor))])
-        self.assertEqual(self.delivery(missing), ('pending', None))
+        from coordinator import parent_state
+        parent_state.hand_over(self.store, 'coordinator')
+        self.assertEqual(self.callbacks(), [
+            UNSEEN_TURN % ', '.join('message=%d' % row for row in (first, anchor, missing)) +
+            '\nMessage %d: first\nMessage %d: second\nMessage %d: not received' % (first, anchor, missing)])
+        self.assertEqual({self.delivery(row) for row in (first, anchor, missing)}, {('received', 'turn_lost')})
         self.assertEqual(self.store.get('coordinator_lost'), None)
 
     async def test_launch_stores_fingerprint_and_unchanged_reattach_stays_on_host(self):
@@ -1018,7 +1076,123 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         with patch('coordinator.parent_state.HostClient.launch', recorded):
             await self.start()
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]['private']['env'], {})
+        self.assertEqual(set(calls[0]['private']['env']), {'TORII_MCP_AUTHORITY'})
+
+    async def test_parent_mcp_authority_on_home_and_project_reattach(self):
+        with self.store.db:
+            self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('home',1,1,'Home',?,1)",
+                                  (str(self.root),))
+            self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('chat',1,2,'Chat',?,1)",
+                                  (str(self.root),))
+        for topic in ('home', 'chat'):
+            with self.subTest(topic=topic):
+                await check_parent_authority(self, 'claude', topic)
+
+    async def test_parent_host_from_before_mcp_authority_relaunches_when_idle(self):
+        first = await self.finished_parent()
+        with self.store.db:
+            host = self.store.get('coordinator_host')
+            host.pop('mcp')
+            self.store.put('coordinator_host', host)
+        attached = await self.reattach(first)
+        self.assertEqual(attached.host_id, first.host_id)
+        self.assertTrue(attached.outdated)
+        await attached.wait_closed()
+        replacement = await self.start()
+        self.assertNotEqual(replacement.host_id, first.host_id)
+        again = await self.reattach(replacement)
+        self.assertEqual(again.host_id, replacement.host_id)
+        self.assertFalse(again.outdated)
+
+    async def test_busy_legacy_parent_keeps_mcp_until_retirement(self):
+        from coordinator.log import code_stamp
+        from tests.mcp_authority_support import CLI, note_through_server, plain_environment
+        project = self.root.resolve() / 'project'
+        source = CLI.parents[1] / 'coordinator'
+        shutil.copytree(source, project / 'coordinator', ignore=shutil.ignore_patterns('__pycache__'))
+        (project / 'scripts').mkdir()
+        shutil.copy2(CLI, project / 'scripts')
+        shutil.copy2(CLI.with_name('update-watchdog.py'), project / 'scripts')
+        entry = project / 'coordinator' / '__main__.py'
+        entry.write_text('''import sys
+from pathlib import Path
+from . import mcp
+from .log import code_stamp
+from .store import Store
+
+def main():
+    store = Store(Path(sys.argv[2]), existing=True)
+    mcp.serve(store, code_stamp(Path(__file__).resolve().parents[1]), topic=sys.argv[4].split('=', 1)[1])
+''')
+        with self.store.db:
+            self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('home',1,1,'Home',?,1)",
+                                  (str(self.root),))
+        task = self.store.task_create('home', 'Upgrade')['id']
+        with patch('coordinator.session.__file__', str(project / 'coordinator' / 'session.py')):
+            config = CoordinatorSession.write_mcp_config(self.store, 'home')
+        launch = json.loads(config.read_text())['mcpServers']['torii']
+        self.binary.write_text(self.binary.read_text().replace("    if text=='slow':", f"""
+    if text=='slow':
+        import subprocess
+        server=json.loads(Path(sys.argv[sys.argv.index('--mcp-config')+1]).read_text())['mcpServers']['torii']
+        with subprocess.Popen([server['command'],*server['args']],env=server['env'],
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as pipe:
+            for phase in ('before','after'):
+                if phase=='after':
+                    while not (root/'upgrade.go').exists():
+                        time.sleep(.02)
+                request=dict(jsonrpc='2.0',id=phase,method='tools/call',
+                             params=dict(name='tasks_get',arguments=dict(task={task})))
+                print(json.dumps(request),file=pipe.stdin,flush=True)
+                (root/phase).write_text(pipe.stdout.readline())
+"""))
+        service = Service(self.store, None, self.runner, project, code=code_stamp(project))
+        service.record_start()
+        with patch('coordinator.mcp_authority.private', side_effect=lambda private, token: private):
+            first = await self.start(topic='home', mcp_config=config)
+        with self.store.db:
+            host = self.store.get('coordinator_host')
+            host.pop('mcp')
+            self.store.put('coordinator_host', host)
+        self.assertEqual(await first.send(str(uuid.uuid4()), 'slow'), 'received')
+        await until(lambda: (self.root / 'before').exists() and (self.root / 'before').stat().st_size and first.busy)
+        self.assertFalse(json.loads((self.root / 'before').read_text())['result']['isError'])
+        service.sessions[first.key] = first
+        service.record_exit('restart reason=Telegram update')
+        await service.shutdown([])
+        self.sessions.remove(first)
+        shutil.copy2(source / '__main__.py', entry)
+        Service(self.store, None, self.runner, project, code=code_stamp(project)).record_start()
+        attached = await self.start(topic='home', mcp_config=config)
+        self.assertEqual(attached.host_id, first.host_id)
+        self.assertTrue(attached.outdated)
+        self.assertFalse(attached.idle())
+
+        async def refused(**extra):
+            done, reply = await asyncio.to_thread(note_through_server, launch['command'], launch['args'],
+                                                  plain_environment(**extra), task)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIsNone(reply)
+            self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM task_journal').fetchone()[0], 0)
+
+        try:
+            await refused(TORII_WORKER_ID='1', TORII_TASK_ID='1')
+            await refused()
+            (self.root / 'upgrade.go').touch()
+            await until(lambda: (self.root / 'slow.started').exists())
+            reply = json.loads((self.root / 'after').read_text())
+            self.assertIn('result', reply, reply)
+            self.assertFalse(reply['result']['isError'])
+        finally:
+            (self.root / 'upgrade.go').touch()
+            (self.root / 'slow.go').touch()
+        await until(lambda: self.turns == ['done:slow'])
+        await settle(attached.wait_closed())
+        replacement = await self.start(topic='home', mcp_config=config)
+        self.assertNotEqual(replacement.host_id, first.host_id)
+        self.assertEqual(replacement.session_id, first.session_id)
+        self.assertTrue(self.store.get('coordinator_host')['mcp'])
+        await refused()
 
     async def test_two_topic_parents_use_distinct_sessions_and_shared_cwd(self):
         with self.store.db:
@@ -1096,6 +1270,32 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         notices = [row['text'] for row in self.store.db.execute('SELECT text FROM outbox')]
         self.assertEqual(notices, [])
 
+    async def test_owner_messages_whose_write_waited_out_their_conversation_retiring_reach_the_next_one(self):
+        service = self.account_service()
+        photo_path = str(self.root / 'photo.jpg')
+        service._attachments = AsyncMock(return_value=[{'path': photo_path, 'mime': 'image/jpeg', 'kind': 'photo'}])
+        self.owner_rows('warmup')
+        await self.feed_until(lambda: len(self.inputs()) == 1 and service.sessions['home'].idle()
+                              and not service.feed_tasks)
+        first = service.sessions['home']
+        await first.protocol.write_lock.acquire()
+        text, photo = self.owner_rows('waited', 'waited photo')
+        with self.store.db:
+            self.store.db.execute("UPDATE messages SET images=? WHERE id=?",
+                                  (json.dumps([{'path': 'photo.jpg'}]), photo))
+        await self.feed_until(lambda: self.delivery(photo)[0] == 'sent')
+        first.relaunch(first._turn_rows | first._unreplayed)
+        first.protocol.write_lock.release()
+        await self.feed_until(lambda: service.sessions['home'] is not first and service.sessions['home'].idle()
+                              and not service.feed_tasks and len(self.inputs()) == 2)
+        delivered = plain(self.inputs()[1]['message']['content'])
+        self.assertTrue(delivered.startswith('[topic=home name="Home" message=%d kind=owner] waited\n\n'
+                                             '[topic=home name="Home" message=%d kind=owner] waited photo\n'
+                                             % (text, photo)), delivered)
+        self.assertIn(photo_path, delivered)
+        self.assertEqual(self.callbacks(), [])
+        self.assertEqual([self.delivery(row) for row in (text, photo)], [('received', 'replayed')] * 2)
+
     async def test_a_turn_that_spans_a_restart_and_is_rejected_names_its_message(self):
         self.account_service()
         first = await self.start(topic='home')
@@ -1109,6 +1309,39 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         (self.root / 'span.go').touch()
         await attached.wait_closed()
         self.assertEqual(self.callbacks(), [LOST_TURN % ('message=%d' % row)])
+
+    async def test_a_reattached_parent_is_sent_again_a_turn_row_its_host_never_got(self):
+        first = await self.finished_parent()
+        row = self.owner_rows('never written')[0]
+        self.store.message_sending(row)
+        with self.store.db:
+            self.store.put(first.key + '_turn', [row])
+        await first.detach()
+        self.sessions.remove(first)
+        self.store.messages_uncertain()
+        attached = await self.start()
+        self.assertEqual(attached.host_id, first.host_id)
+        self.assertEqual(self.delivery(row), ('pending', None))
+        self.assertEqual(await self.deliver(attached, row, 'never written'), 'received')
+        await self.until(lambda: 'done:never written' in self.turns)
+        await self.until(attached.idle)
+
+    async def test_a_damaged_journal_does_not_send_again_a_row_the_agent_may_have_read(self):
+        row = self.owner_rows('slow once')[0]
+        first = await self.start()
+        self.store.message_sending(row)
+        self.assertEqual(await first.send(message_uuid(row), 'slow', row_id=row), 'received')
+        await self.until(lambda: (self.root / 'slow.started').exists())
+        journal = first.process.directory / 'writes.jsonl'
+        journal.write_bytes(b'\x00' * len(journal.read_bytes()))
+        await first.detach()
+        self.sessions.remove(first)
+        self.store.messages_uncertain()
+        attached = await self.start()
+        self.assertTrue(attached.process.history_damaged)
+        self.assertNotEqual(self.delivery(row)[0], 'pending')
+        self.assertEqual(sum(event['uuid'] == message_uuid(row) for event in self.inputs()), 1)
+        (self.root / 'slow.go').touch()
 
     async def test_a_service_stop_during_a_relaunch_settles_after_the_old_parent_exits(self):
         self.account_service()
@@ -1127,6 +1360,52 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         self.assertEqual(self.callbacks(), [LOST_TURN % ('message=%d' % row)])
         self.assertIsNone(self.store.get(first.key + '_lost'))
 
+    async def test_a_message_refused_just_before_a_crash_is_named_again_and_not_closed_by_the_next_turn(self):
+        refused, later = self.owner_rows('hit-limit', 'later')
+        first = await self.start(topic='home')
+        with patch.object(first, 'relaunch'):
+            self.assertEqual(await self.deliver(first, refused, 'hit-limit'), 'received')
+            await self.until(lambda: self.delivery(refused) == ('received', 'refused'))
+            await first.detach()
+        self.sessions.remove(first)
+        attached = await self.start(topic='home')
+        self.assertEqual(attached.host_id, first.host_id)
+        if await self.deliver(attached, later, 'later') == 'received':
+            await self.until(lambda: 'done:later' in self.turns)
+        await self.until(lambda: self.callbacks() == [LOST_TURN % ('message=%d' % refused)])
+        self.assertIsNone(self.store.db.execute('SELECT 1 FROM parent_reply_owners WHERE message=?', (refused,)).fetchone())
+
+    async def test_a_parent_reattached_idle_with_a_refused_message_stops_and_names_it(self):
+        refused = self.owner_rows('hit-limit')[0]
+        first = await self.start(topic='home')
+        with patch.object(first, 'relaunch'):
+            self.assertEqual(await self.deliver(first, refused, 'hit-limit'), 'received')
+            await self.until(lambda: self.delivery(refused) == ('received', 'refused'))
+            await first.detach()
+        self.sessions.remove(first)
+        attached = await self.start(topic='home')
+        self.assertEqual(attached.host_id, first.host_id)
+        await self.until(lambda: self.callbacks() == [LOST_TURN % ('message=%d' % refused)])
+
+    async def test_a_message_queued_behind_a_finished_turn_is_named_after_its_parent_dies(self):
+        self.account_service()
+        first = await self.start(topic='home')
+        running, queued = self.owner_rows('slow', 'no-echo')
+        self.assertEqual(await self.deliver(first, running, 'slow'), 'received')
+        await self.until(lambda: (self.root / 'slow.started').exists())
+        self.assertEqual(await self.deliver(first, queued, 'no-echo'), 'received')
+        (self.root / 'slow.go').touch()
+        await self.until(lambda: 'done:slow' in self.turns and (self.root / 'no-echo.started').exists())
+        await first.detach()
+        self.sessions.remove(first)
+        await HostClient(self.runner.state_dir / 'hosts' / first.host_id).stop()
+        self.store.messages_uncertain()
+        exited = await self.start(topic='home')
+        self.assertEqual(exited.host_id, first.host_id)
+        await exited.wait_closed()
+        await self.start(topic='home')
+        self.assertEqual(self.callbacks(), [LOST_TURN % ('message=%d' % queued)])
+
     async def test_a_failed_settle_keeps_its_messages_for_the_next_start(self):
         self.account_service()
         first = await self.start(topic='home')
@@ -1141,15 +1420,59 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
                 first._settle({shown, unsent})
         self.assertEqual(self.store.get(first.key + '_lost'), [shown, unsent])
 
-    async def test_an_uncertain_message_the_transcript_lacks_is_sent_again(self):
+    async def test_a_message_the_agent_may_have_started_is_named_with_its_text_and_not_sent_again(self):
         self.account_service()
         first = await self.start(topic='home')
-        row = self.store.message_save('home', 'owner', 'never-arrived')['id']
+        started, written, refused, waiting = self.owner_rows('started', 'written', 'refused', 'waiting')
         with self.store.db:
-            self.store.db.execute("UPDATE messages SET delivered='uncertain' WHERE id=?", (row,))
-        first._settle({row})
-        self.assertEqual(self.store.db.execute('SELECT delivered FROM messages WHERE id=?', (row,)).fetchone()[0],
-                         'pending')
+            self.store.db.execute("UPDATE messages SET images='[{\"path\":\"photo.jpg\"}]' WHERE id=?", (written,))
+            self.store.db.execute("UPDATE messages SET delivered='received',receipt='replayed' WHERE id=?", (started,))
+            self.store.db.execute("UPDATE messages SET delivered='uncertain',receipt='service_restarted' WHERE id=?",
+                                  (written,))
+            self.store.db.execute("UPDATE messages SET delivered='received',receipt='refused' WHERE id=?", (refused,))
+        with patch.object(first, 'receipt_rows', return_value=set()):
+            first._settle({started, written, refused, waiting})
+        self.assertEqual([self.delivery(row) for row in (started, written, refused, waiting)],
+                         [('received', 'turn_lost'), ('received', 'turn_lost'), ('pending', None), ('pending', None)])
+        self.assertEqual(self.callbacks(), [
+            UNSEEN_TURN % ('message=%d, message=%d' % (started, written)) +
+            '\nMessage %d: started\nMessage %d: written%s' % (started, written, ATTACHMENTS_LEFT_OUT)])
+        notice = self.store.db.execute("SELECT id FROM messages WHERE kind='callback'").fetchone()[0]
+        self.store.message_sending(notice)
+        with patch.object(first, 'receipt_rows', return_value=set()):
+            first._settle({notice})
+        self.assertEqual(self.delivery(notice), ('pending', None))
+        self.assertEqual(len(self.callbacks()), 1)
+
+    def test_a_notice_that_repeats_many_long_messages_is_split_and_names_every_one_in_full(self):
+        from coordinator import parent_state
+        texts = ['request %d ' % number + 'x' * 3000 for number in range(7)] + ['y' * 20000]
+        rows = self.owner_rows(*texts)
+        for row in rows:
+            self.store.message_sending(row)
+        parent_state.settle(self.store, 'coordinator', rows, lambda found: set())
+        notices = self.callbacks()
+        self.assertEqual([len(notice) <= parent_state.RESTART_NOTICE_CHARS for notice in notices], [True] * 4 + [False])
+        for row, text in zip(rows, texts):
+            self.assertEqual([('message=%d' % row in notice, '\nMessage %d: %s' % (row, text) in notice)
+                              for notice in notices].count((True, True)), 1)
+        self.assertEqual(sorted(row for named in self.store.get('coordinator_lost_turns').values() for row in named), rows)
+
+    async def test_an_answered_message_a_truncated_transcript_lacks_is_not_sent_again(self):
+        self.account_service()
+        first = await self.start(topic='home')
+        row, = self.owner_rows('answered')
+        self.store.message_sending(row)
+        self.store.message_delivered(row, 'received')
+        with self.store.db:
+            parent_replies.started(first, 'closed', [row])
+            parent_replies.completed(first, 'closed', [row], 'answer')
+            self.store.put(first.key + '_lost', [row])
+        with patch.object(first, 'receipt_rows', return_value=set()):
+            first._settle({row})
+        self.assertEqual(self.delivery(row)[0], 'received')
+        self.assertEqual(self.callbacks(), [])
+        self.assertIsNone(self.store.get(first.key + '_lost'))
 
     async def test_parent_moves_after_a_turn_reaches_the_fixed_99_percent_point(self):
         self.account_service()
@@ -1365,7 +1688,9 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         self.assertNotIn('alwaysLoad', coordinator_config['mcpServers']['torii'])
         self.assertEqual(shared_mcp_path.parent, self.store.directory / 'shared-mcp')
         shared_mcp_config = json.loads(shared_mcp_path.read_text())
-        self.assertEqual(shared_mcp_config, {'mcpServers': entries})
+        self.assertEqual(shared_mcp_config, {'mcpServers': {
+            name: dict(entry, headers={**entry['headers'], 'X-Torii-Topic': 'home'})
+            for name, entry in entries.items()}})
         self.assertNotIn('alwaysLoad', shared_mcp_config['mcpServers']['example-mcp'])
         self.assertEqual(shared_mcp_path.stat().st_mode & 0o777, 0o600)
         host = self.runner.state_dir / 'hosts' / session.host_id
@@ -1493,7 +1818,7 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
         shared_mcp_path = Path(args[-1])
         self.assertEqual(args[-2:], [str(CoordinatorSession.write_mcp_config(self.store, 'home')), str(shared_mcp_path)])
         self.assertEqual(json.loads(shared_mcp_path.read_text()),
-                         {'mcpServers': {'example-mcp': second_entry}})
+                         {'mcpServers': {'example-mcp': dict(second_entry, headers={'X-Torii-Topic': 'home'})}})
         self.assertEqual(resumed.session_id, first.session_id)
 
     async def test_resumed_parent_that_exits_early_keeps_its_saved_session(self):
@@ -1519,7 +1844,8 @@ class CoordinatorSessionTests(CoordinatorSessionTestsSupport, unittest.IsolatedA
                          [self.transcript(session)] * 3)
         self.assertEqual(resumed.session_id, session.session_id)
         self.assertEqual(self.store.get('coordinator_session'), session.session_id)
-        self.assertEqual(self.delivery(row)[0], 'uncertain')
+        self.assertEqual(self.delivery(row), ('received', 'turn_lost'))
+        self.assertEqual(self.callbacks(), [UNSEEN_TURN % ('message=%d' % row) + '\nMessage %d: lost' % row])
 
     async def test_service_keeps_the_saved_session_when_a_resumed_parent_exits_early(self):
         service = self.account_service()
@@ -1965,3 +2291,521 @@ class NativeSwitchingTests(CoordinatorSessionTestsSupport, unittest.IsolatedAsyn
     def test_public_fingerprint_has_no_extension_keys(self):
         self.assertEqual(CoordinatorSession._launch_inputs(self.store, 'model', 'instructions', None, topic='home').fingerprint,
                          CoordinatorSession._launch_inputs(self.store, 'model', 'instructions', None, {}, topic='home').fingerprint)
+
+
+def assistant(*blocks, **extra):
+    return {'type': 'assistant', 'message': {'content': list(blocks)}, **extra}
+
+
+def delta(kind, **extra):
+    return {'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': kind}}, **extra}
+
+
+class ParentStreamTests(CoordinatorSessionTestsSupport, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        source = self.binary.read_text()
+        before = "    begin(event)\n    if text=='hit-limit':"
+        after = """    if text.startswith('stream'):
+        script=json.loads((root/'stream-events.json').read_text())
+        begin(event)
+        for item in script.get('after',[]):
+            print(json.dumps(item),flush=True)
+        if text.endswith('-open'):
+            continue
+        while text.endswith('-slow') and not (root/'slow.go').exists():
+            time.sleep(.02)
+        print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':'done:'+text}),flush=True)
+        complete()
+        for item in script.get('late',[]):
+            print(json.dumps(item),flush=True)
+        continue
+""" + before
+        self.assertEqual(source.count(before), 1)
+        source = source.replace(before, after)
+        control = "    if event.get('type')=='control_response':\n        continue\n"
+        interrupt = control + """    if event.get('type')=='control_request' and event['request'].get('subtype')=='interrupt':
+        mode=(root/'interrupt-mode').read_text() if (root/'interrupt-mode').exists() else 'ack'
+        ack={'type':'control_response','response':{'subtype':'success','request_id':event['request_id']}}
+        if mode=='exit':
+            sys.exit(5)
+        if mode=='hold':
+            (root/'interrupt.seen').touch()
+            while not (root/'interrupt.release').exists():
+                time.sleep(.02)
+        if mode=='late':
+            print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':'done:late'}),flush=True)
+        elif mode=='unflagged':
+            print(json.dumps(ack),flush=True)
+            print(json.dumps({'type':'result','subtype':'error_during_execution','session_id':sid,'is_error':False,
+                              'result':'partial'}),flush=True)
+        elif mode in ('quota','wrong','quota-wrong'):
+            if mode in ('wrong','quota-wrong'):
+                print(json.dumps(dict(ack,response=dict(ack['response'],request_id='other'))),flush=True)
+            print(json.dumps({'type':'result','subtype':'error','session_id':sid,'is_error':True,
+                              'result':'usage limit' if mode=='quota-wrong' else "You're out of usage credits"}),flush=True)
+        else:
+            print(json.dumps(ack),flush=True)
+            print(json.dumps({'type':'result','subtype':'error_during_execution','session_id':sid,'is_error':True,
+                              'result':''}),flush=True)
+        complete()
+        if mode=='late':
+            print(json.dumps(ack),flush=True)
+        continue
+"""
+        self.assertEqual(source.count(control), 1)
+        self.binary.write_text(source.replace(control, interrupt))
+        self.owner_rows()
+        self.calls = []
+
+    def script(self, **parts):
+        (self.root / 'stream-events.json').write_text(json.dumps(parts))
+
+    def observer(self, calls=None):
+        calls = self.calls if calls is None else calls
+
+        def record(ref, event):
+            calls.append((ref, event, self.store.db.execute(
+                'SELECT 1 FROM parent_streams WHERE host=? AND turn=?', (ref.host, ref.turn)).fetchone() is not None))
+        return record
+
+    def owner(self, text, number):
+        row = self.store.message_save('home', 'owner', text, telegram_message=number)['id']
+        self.store.message_sending(row)
+        return row
+
+    async def say(self, session, row, text):
+        self.assertEqual(await session.send(message_uuid(row), text, row_id=row), 'received')
+
+    def streams(self):
+        return [dict(row) for row in self.store.db.execute('SELECT * FROM parent_streams ORDER BY created')]
+
+    def replies(self):
+        return [row['text'] for row in self.store.db.execute("SELECT text FROM outbox WHERE kind='parent-reply' ORDER BY id")]
+
+    async def test_events_reach_the_observer_only_after_native_confirmation(self):
+        self.script(after=[assistant({'type': 'tool_use', 'id': 'read', 'name': 'Read', 'input': {}})])
+        session = await self.start(topic='home', observer=self.observer())
+        early = assistant({'type': 'thinking'}), delta('text_delta')
+        for event in early:
+            session.stream.claude(event)
+        self.assertEqual((self.calls, self.streams()), ([], []))
+        await self.say(session, self.owner('go', 501), 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        self.assertEqual([(event, existed) for ref, event, existed in self.calls], [(Progress(Activity.TOOL), True)])
+
+    async def test_a_confirmation_without_an_owner_message_opens_no_stream(self):
+        self.script(after=[assistant({'type': 'thinking'})])
+        session = await self.start(topic='home', observer=self.observer())
+        row = self.store.message_save('home', 'event', 'worker finished')['id']
+        self.store.message_sending(row)
+        await self.say(session, row, 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        self.assertEqual((self.calls, self.streams()), ([], []))
+
+    async def test_claude_reports_activity_and_never_an_answer(self):
+        sidechain = {'parent_tool_use_id': 'agent-1'}
+        self.script(after=[
+            assistant({'type': 'thinking', 'thinking': ''}),
+            delta('thinking_delta'),
+            delta('text_delta'),
+            delta('signature_delta'),
+            delta('input_json_delta'),
+            assistant({'type': 'text', 'text': 'sidechain text'}, **sidechain),
+            {**delta('text_delta'), **sidechain},
+            delta('input_json_delta', **sidechain),
+        ])
+        session = await self.start(topic='home', observer=self.observer())
+        await self.say(session, self.owner('go', 501), 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        self.assertEqual([event for ref, event, existed in self.calls], [
+            Progress(Activity.THINKING), Progress(Activity.WRITING), Progress(Activity.THINKING),
+            Progress(Activity.TOOL)])
+        self.assertFalse([event for ref, event, existed in self.calls if isinstance(event, Answer)])
+
+    async def test_stream_event_text_delta_is_writing(self):
+        self.script(after=[{'type': 'stream_event', 'event': {'type': 'content_block_start',
+                            'content_block': {'type': 'text', 'text': ''}}}, delta('text_delta')])
+        session = await self.start(topic='home', observer=self.observer())
+        await self.say(session, self.owner('go', 501), 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        self.assertEqual([event for ref, event, existed in self.calls], [Progress(Activity.WRITING)])
+
+    async def test_confirmation_records_the_turn_members_and_reply_target(self):
+        self.script(after=[assistant({'type': 'text', 'text': 'working'})])
+        session = await self.start(topic='home', observer=self.observer())
+        row = self.owner('go', 501)
+        await self.say(session, row, 'stream-open')
+        await self.until(lambda: self.calls)
+        saved, = self.streams()
+        self.assertEqual((json.loads(saved['members']), saved['reply_to'], saved['decision'], saved['host']),
+                         ([row], 501, 'active', session.host_id))
+        ref, event, existed = self.calls[0]
+        self.assertEqual((ref, existed), (TurnRef(session.host_id, saved['turn']), True))
+
+    async def test_a_same_turn_steer_adds_its_rows_and_moves_the_reply_target(self):
+        self.script(after=[assistant({'type': 'text', 'text': 'working'})])
+        session = await self.start(topic='home', observer=self.observer())
+        first = self.owner('first', 501)
+        await self.say(session, first, 'stream-open')
+        await self.until(lambda: self.calls)
+        second = self.owner('second', 502)
+        await self.say(session, second, 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        saved, = self.streams()
+        self.assertEqual((json.loads(saved['members']), saved['reply_to']), ([first, second], 502))
+        self.assertEqual({ref.turn for ref, event, existed in self.calls}, {saved['turn']})
+
+    async def test_a_batch_registers_every_confirmed_row_of_the_replayed_uuid(self):
+        self.script(after=[assistant({'type': 'text', 'text': 'working'})])
+        rows = [self.store.message_save('home', 'owner', text, telegram_message=number)['id']
+                for number, text in ((501, 'first ask'), (502, 'second ask'), (503, 'third ask'))]
+        anchor = rows[-1]
+        self.assertTrue(self.store.message_batch_sending([anchor, rows[0], rows[1]]))
+        session = await self.start(topic='home', observer=self.observer())
+        await self.say(session, anchor, 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        saved, = self.streams()
+        self.assertEqual((json.loads(saved['members']), saved['reply_to']), (rows, 503))
+
+    async def test_replayed_history_after_a_reattach_reaches_no_observer(self):
+        self.script(after=[assistant({'type': 'text', 'text': 'working'})])
+        session = await self.start(topic='home', observer=self.observer())
+        row = self.owner('go', 501)
+        await self.say(session, row, 'stream-open')
+        await self.until(lambda: self.calls)
+        before = self.streams()
+        replayed = []
+        attached = await self.reattach(session, topic='home', observer=self.observer(replayed))
+        self.assertEqual(attached.host_id, session.host_id)
+        await self.until(lambda: attached._unread_reattach_events == 0)
+        self.assertEqual(replayed, [])
+        self.assertEqual(self.streams(), before)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_history_from_before_a_lost_handoff_reaches_no_observer_after_a_reattach(self):
+        self.script(after=[assistant({'type': 'text', 'text': 'working'})])
+        session = await self.start(topic='home', observer=self.observer())
+        session.tasks[0].cancel()
+        await asyncio.gather(session.tasks[0], return_exceptions=True)
+        session.protocol.on_handoff = None
+        await self.say(session, self.owner('ask', 501), 'stream')
+        await self.until(lambda: any(json.loads(raw).get('type') == 'result'
+                                     for raw in session.process.history_after(0)))
+        replayed = []
+        attached = await self.reattach(session, topic='home', observer=self.observer(replayed))
+        self.assertEqual(attached.host_id, session.host_id)
+        await self.until(lambda: self.turns == ['done:stream'])
+        self.assertEqual((replayed, self.streams()), ([], []))
+        self.assertEqual(self.replies(), ['done:stream'])
+
+    async def test_attach_history_scan_failure_suppresses_previews_and_keeps_recovery(self):
+        self.script(after=[assistant({'type': 'text', 'text': 'working'})])
+        session = await self.start(topic='home', observer=self.observer())
+        session.tasks[0].cancel()
+        await asyncio.gather(session.tasks[0], return_exceptions=True)
+        session.protocol.on_handoff = None
+        row = self.owner('ask', 501)
+        await self.say(session, row, 'stream')
+        await self.until(lambda: any(json.loads(raw).get('type') == 'result'
+                                     for raw in session.process.history_after(0)))
+        await session.detach()
+        self.sessions.remove(session)
+        replayed = []
+        with patch.object(HostClient, 'history_after', side_effect=OSError('temporary read failure')) as scan:
+            attached = await self.start(topic='home', observer=self.observer(replayed))
+            scan.assert_called_once()
+        self.assertEqual(attached.host_id, session.host_id)
+        self.assertTrue(attached._recovery_uncertain)
+        self.assertEqual(attached._unread_reattach_events, 0)
+        await self.until(lambda: self.turns == ['done:stream'] and not attached._recovery_uncertain)
+        receipt = tuple(self.store.db.execute('SELECT delivered,receipt FROM messages WHERE id=?', (row,)).fetchone())
+        self.assertEqual(receipt, ('received', 'replayed'))
+        self.assertEqual(self.replies(), ['done:stream'])
+        self.assertEqual((replayed, self.streams()), ([], []))
+        next_row = self.owner('live', 502)
+        await self.say(attached, next_row, 'stream')
+        await self.until(lambda: self.turns == ['done:stream', 'done:stream'])
+        self.assertEqual([event for ref, event, existed in replayed], [Progress(Activity.WRITING)])
+        saved, = self.streams()
+        self.assertEqual((json.loads(saved['members']), saved['reply_to'], saved['decision']), ([next_row], 502, 'sealed'))
+
+    async def test_a_failing_observer_turns_the_preview_off_and_the_reply_is_unchanged(self):
+        self.script(after=[assistant({'type': 'thinking'}), assistant({'type': 'tool_use', 'id': 'a', 'name': 'Read', 'input': {}}),
+                           assistant({'type': 'text', 'text': 'done'})])
+        attempts = []
+
+        def failing(ref, event):
+            attempts.append(event)
+            raise RuntimeError('observer broke')
+        session = await self.start(topic='home', observer=failing)
+        await self.say(session, self.owner('go', 501), 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        self.assertEqual(attempts, [Progress(Activity.THINKING)])
+        self.assertEqual(self.replies(), ['done:stream'])
+        self.assertEqual([saved['decision'] for saved in self.streams()], ['sealed'])
+
+    async def test_the_reply_matches_a_run_without_an_observer(self):
+        self.script(after=[assistant({'type': 'thinking'}), assistant({'type': 'text', 'text': 'answer'})])
+        session = await self.start(topic='home', observer=self.observer())
+        await self.say(session, self.owner('with', 501), 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        self.assertTrue(self.calls)
+        session.stream.observer = None
+        await self.say(session, self.owner('without', 502), 'stream')
+        await self.until(lambda: self.turns == ['done:stream'] * 2)
+        self.assertEqual(self.replies(), ['done:stream'] * 2)
+        self.assertEqual(len(self.streams()), 1)
+
+    async def test_the_turn_is_sealed_and_later_events_reach_no_observer(self):
+        self.script(after=[assistant({'type': 'thinking'})], late=[assistant({'type': 'tool_use', 'id': 'late',
+                    'name': 'Read', 'input': {}}), assistant({'type': 'text', 'text': 'late'})])
+        session = await self.start(topic='home', observer=self.observer())
+        await self.say(session, self.owner('go', 501), 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        self.script()
+        await self.say(session, self.owner('next', 502), 'later')
+        await self.until(lambda: self.turns == ['done:stream', 'done:later'])
+        first, second = self.streams()
+        self.assertEqual((first['decision'], second['decision']), ('sealed', 'sealed'))
+        self.assertEqual([(ref.turn, event) for ref, event, existed in self.calls],
+                         [(first['turn'], Progress(Activity.THINKING))])
+
+    async def running_turn(self, session, after=None, wire='stream-open'):
+        self.script(after=after or [assistant({'type': 'text', 'text': 'working'})])
+        row = self.owner('go', 501)
+        await self.say(session, row, wire)
+        await self.until(lambda: self.calls and not session.protocol.unstarted)
+        saved, = [item for item in self.streams() if json.loads(item['members']) == [row]]
+        return row, saved
+
+    def interrupts(self, session):
+        return [event for event in map(json.loads, session.process.written_lines())
+                if event.get('type') == 'control_request']
+
+    def interrupt_mode(self, mode):
+        (self.root / 'interrupt-mode').write_text(mode)
+
+    def outbox(self):
+        return [tuple(row) for row in self.store.db.execute(
+            'SELECT kind,text,sender,reply_to FROM outbox ORDER BY id')]
+
+    def stream(self, turn_id):
+        return dict(self.store.db.execute('SELECT * FROM parent_streams WHERE turn_id=?', (turn_id,)).fetchone())
+
+    def answered(self, row):
+        return parent_state.owner_replied(self.store, 'home', self.store.db.execute(
+            'SELECT * FROM messages WHERE id=?', (row,)).fetchone())
+
+    def owner_inputs(self, row):
+        return [event for event in self.inputs() if event.get('uuid') == message_uuid(row)]
+
+    def assert_stopped(self, session, row, saved, receipt=stream_stops.RECEIPT):
+        stream = self.stream(saved['turn_id'])
+        self.assertEqual((stream['decision'], stream['dispatch'], json.loads(stream['owners'])),
+                         ('stopped', 'terminal', [row]))
+        self.assertEqual(self.store.db.execute('SELECT checked FROM parent_reply_turns WHERE host=? AND turn=?',
+                                               (saved['host'], saved['turn'])).fetchone()[0], 1)
+        self.assertEqual([tuple(item) for item in self.store.db.execute(
+            'SELECT message,host,turn FROM parent_reply_owners')], [(row, saved['host'], saved['turn'])])
+        self.assertEqual(self.outbox(), [('stream-stop', receipt, None, None)])
+        self.assertFalse(self.answered(row))
+        self.assertEqual(self.callbacks(), [])
+        self.assertNotIn(self.delivery(row)[0], ('pending', 'sent'))
+        self.assertNotEqual(self.delivery(row)[1], parent_state.REFUSED)
+        for suffix in ('_turn', '_lost', '_reply_retry'):
+            self.assertNotIn(row, self.store.get(session.key + suffix) or [], suffix)
+
+    async def test_a_stopped_text_turn_writes_one_interrupt_and_settles_once(self):
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stop = stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertEqual((stop.turn, stop.dispatch, self.stream(saved['turn_id'])['decision']),
+                         (saved['turn'], 'pending', 'stopping'))
+        self.assertTrue(await stream_stops.dispatch(session))
+        await self.until(lambda: self.turns == [''])
+        self.assertEqual(self.interrupts(session), [{'type': 'control_request', 'request_id': stop.interrupt,
+                                                     'request': {'subtype': 'interrupt'}}])
+        self.assert_stopped(session, row, saved)
+        self.assertIsNone(stream_stops.request(self.store, saved['turn_id'], 'owner'))
+        self.assertFalse(await stream_stops.dispatch(session))
+        self.assertEqual(len(self.interrupts(session)), 1)
+        self.assertEqual(len(self.owner_inputs(row)), 1)
+
+    async def test_a_turn_stopped_mid_tool_settles_as_stopped(self):
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session, after=[
+            assistant({'type': 'tool_use', 'id': 'read', 'name': 'Read', 'input': {}}),
+            {'type': 'tool_progress', 'tool_use_id': 'read', 'elapsed_time_seconds': 1}])
+        self.assertEqual([event for ref, event, existed in self.calls], [Progress(Activity.TOOL)])
+        stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertTrue(await stream_stops.dispatch(session))
+        await self.until(lambda: self.turns == [''])
+        self.assertEqual(len(self.interrupts(session)), 1)
+        self.assert_stopped(session, row, saved)
+
+    async def test_an_acknowledged_interrupt_settles_a_result_without_an_error_flag_as_stopped(self):
+        self.interrupt_mode('unflagged')
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertTrue(await stream_stops.dispatch(session))
+        await self.until(lambda: self.turns == ['partial'])
+        self.assert_stopped(session, row, saved)
+
+    async def test_a_result_before_the_interrupt_is_acknowledged_answers_normally(self):
+        self.interrupt_mode('late')
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stop = stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertTrue(await stream_stops.dispatch(session))
+        await self.until(lambda: self.turns == ['done:late'] and stop.interrupt in session._acked)
+        stream = self.stream(saved['turn_id'])
+        self.assertEqual((stream['decision'], stream['dispatch']), ('sealed', 'terminal'))
+        self.assertEqual([kind for kind, text, sender, reply_to in self.outbox()], ['parent-reply'])
+        self.assertEqual(self.replies(), ['done:late'])
+        self.assertTrue(self.answered(row))
+
+    async def test_a_turn_that_ends_while_the_interrupt_waits_to_write_gets_no_interrupt(self):
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session, wire='stream-slow')
+        stream_stops.request(self.store, saved['turn_id'], 'owner')
+        async with session.protocol.write_lock:
+            writer = asyncio.create_task(stream_stops.dispatch(session))
+            await self.until(lambda: self.stream(saved['turn_id'])['dispatch'] == 'claimed')
+            (self.root / 'slow.go').touch()
+            await self.until(lambda: self.turns == ['done:stream-slow'])
+        self.assertFalse(await writer)
+        self.assertEqual(self.interrupts(session), [])
+        stream = self.stream(saved['turn_id'])
+        self.assertEqual((stream['decision'], stream['dispatch']), ('sealed', 'terminal'))
+        self.assertEqual(self.replies(), ['done:stream-slow'])
+        self.assertTrue(self.answered(row))
+
+    async def test_concurrent_dispatches_write_one_interrupt(self):
+        self.interrupt_mode('hold')
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stream_stops.request(self.store, saved['turn_id'], 'owner')
+        results = await asyncio.gather(*(stream_stops.dispatch(session) for _ in range(3)))
+        self.assertEqual(sorted(results), [False, False, True])
+        await self.until(lambda: (self.root / 'interrupt.seen').exists())
+        self.assertEqual(len(self.interrupts(session)), 1)
+        self.assertEqual(self.stream(saved['turn_id'])['dispatch'], 'claimed')
+        (self.root / 'interrupt.release').touch()
+        await self.until(lambda: self.turns == [''])
+        self.assertEqual(len(self.interrupts(session)), 1)
+        self.assert_stopped(session, row, saved)
+
+    async def test_a_host_that_ends_while_stopping_closes_the_turn_once_without_replay(self):
+        self.interrupt_mode('exit')
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertTrue(await stream_stops.dispatch(session))
+        await asyncio.wait_for(session.wait_closed(), 5)
+        self.assert_stopped(session, row, saved, receipt=stream_stops.ENDED)
+        self.assertIn('stopped-session-ended', [code for area, code, detail in self.problems()])
+        self.script()
+        fresh = await self.start(topic='home', observer=self.observer())
+        self.assertNotEqual(fresh.host_id, session.host_id)
+        await self.say(fresh, self.owner('next', 502), 'stream')
+        await self.until(lambda: self.turns == ['done:stream'])
+        self.assertEqual(len(self.owner_inputs(row)), 1)
+        self.assertEqual(self.callbacks(), [])
+        self.assertEqual([kind for kind, text, sender, reply_to in self.outbox()], ['stream-stop', 'parent-reply'])
+
+    async def assert_unacknowledged_error_fails_the_turn(self, mode):
+        self.interrupt_mode(mode)
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stop = stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertTrue(await stream_stops.dispatch(session))
+        await self.until(lambda: self.turns == ["You're out of usage credits"])
+        self.assertNotIn(stop.interrupt, session._acked)
+        stream = self.stream(saved['turn_id'])
+        self.assertEqual((stream['decision'], stream['dispatch']), ('sealed', 'terminal'))
+        self.assertEqual([kind for kind, text, sender, reply_to in self.outbox()], ['parent-reply'])
+        self.assertTrue(self.answered(row))
+        self.assertEqual(len(self.owner_inputs(row)), 1)
+
+    async def test_an_error_result_without_the_interrupt_acknowledgment_is_the_turns_failure(self):
+        await self.assert_unacknowledged_error_fails_the_turn('quota')
+
+    async def test_an_acknowledgment_of_another_request_does_not_confirm_the_stop(self):
+        await self.assert_unacknowledged_error_fails_the_turn('wrong')
+
+    async def test_a_classified_quota_error_with_the_wrong_acknowledgment_preserves_quota_and_does_not_stop(self):
+        from coordinator.failures import claude_failure
+        self.assertEqual(claude_failure('usage limit'), 'quota_limited')
+        self.interrupt_mode('quota-wrong')
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stop = stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertTrue(await stream_stops.dispatch(session))
+        await self.until(lambda: self.turns == ['usage limit'])
+        await asyncio.wait_for(session.wait_closed(), 5)
+        self.assertNotIn(stop.interrupt, session._acked)
+        stream = self.stream(saved['turn_id'])
+        self.assertEqual((stream['decision'], stream['dispatch']), ('sealed', 'terminal'))
+        self.assertEqual(self.outbox(), [])
+        self.assertTrue(session.rejected)
+        self.assertEqual((self.store.get('account_blocks') or {}).get(session.account_alias, {}).get('reason'), 'quota')
+        self.assertEqual(self.delivery(row), ('received', 'refused'))
+        self.assertEqual(self.callbacks(), [LOST_TURN % ('message=%d' % row)])
+
+    async def test_a_message_sent_while_stopping_is_held_and_the_next_turn_answers(self):
+        self.interrupt_mode('hold')
+        self.service = Service(self.store, None, self.runner, self.root, coordinator_model='model')
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertTrue(await stream_stops.dispatch(session))
+        await self.until(lambda: (self.root / 'interrupt.seen').exists())
+        later = self.store.message_save('home', 'owner', 'later', telegram_message=502)['id']
+        message = dict(self.store.db.execute('SELECT * FROM messages WHERE id=?', (later,)).fetchone())
+        self.assertEqual(await self.service._send_message(message, 'stream later', session), 'closed')
+        self.assertEqual(self.delivery(later)[0], 'pending')
+        self.assertEqual(self.owner_inputs(later), [])
+        (self.root / 'interrupt.release').touch()
+        await self.until(lambda: self.turns == [''])
+        self.assert_stopped(session, row, saved)
+        self.script()
+        self.assertEqual(await self.service._send_message(message, 'stream later', session), 'received')
+        await self.until(lambda: len(self.turns) == 2)
+        self.assertTrue(self.turns[1].startswith('done:stream later'))
+        self.assertEqual(len(self.owner_inputs(later)), 1)
+        self.assertEqual(len(self.replies()), 1)
+        self.assertTrue(self.answered(later))
+        self.assertFalse(self.answered(row))
+        self.assertEqual([item['decision'] for item in self.streams()], ['stopped', 'sealed'])
+
+    async def test_a_reattached_writer_skips_a_journaled_interrupt(self):
+        self.interrupt_mode('hold')
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertTrue(await stream_stops.dispatch(session))
+        await self.until(lambda: (self.root / 'interrupt.seen').exists())
+        attached = await self.reattach(session, topic='home', observer=self.observer())
+        self.assertEqual(attached.host_id, session.host_id)
+        self.assertFalse(await stream_stops.dispatch(attached))
+        self.assertEqual(len(self.interrupts(attached)), 1)
+        (self.root / 'interrupt.release').touch()
+        await self.until(lambda: self.turns == [''])
+        self.assertEqual(len(self.interrupts(attached)), 1)
+        self.assert_stopped(attached, row, saved)
+
+    async def test_a_reattached_writer_writes_a_claimed_interrupt_the_journal_lacks_once(self):
+        session = await self.start(topic='home', observer=self.observer())
+        row, saved = await self.running_turn(session)
+        stop = stream_stops.request(self.store, saved['turn_id'], 'owner')
+        self.assertTrue(stream_stops.claim(self.store, stop))
+        attached = await self.reattach(session, topic='home', observer=self.observer())
+        self.assertEqual(attached.host_id, session.host_id)
+        self.assertEqual(self.interrupts(attached), [])
+        await self.until(lambda: attached.interruptible(stop))
+        self.assertTrue(await stream_stops.dispatch(attached))
+        await self.until(lambda: self.turns == [''])
+        self.assertEqual([event['request_id'] for event in self.interrupts(attached)], [stop.interrupt])
+        self.assert_stopped(attached, row, saved)

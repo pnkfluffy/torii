@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from coordinator import control_api, mcp
 from coordinator.accounts import AccountBroker, LIMIT_CONTINUATION
@@ -18,7 +18,7 @@ from coordinator.codex_accounts import (RESET_CREDIT_SCHEMA, CodexBroker, collec
 from coordinator.providers import ProviderRunner, RunResult
 from coordinator.signin import KEY, SignIns, _started
 from coordinator.store import Store
-from coordinator.workers import WorkerPool
+from coordinator.workers import WorkerPool, host_directory
 from tests.support import finish_background_tasks, read_jsonl, until
 from tests.test_store import update
 
@@ -109,6 +109,12 @@ for line in sys.stdin:
                  'rateLimitsByLimitId': {}, 'accountId': 'acct',
                  'rateLimitResetCredits': {'availableCount': config().get('reset_credits', 0) - int(redeemed),
                                            'credits': reset_details()}}
+    elif method == 'model/list':
+        offered = config().get('models', [])
+        start = int(params.get('cursor') or 0)
+        reply = {'data': [{'id': name, 'model': name, 'hidden': name.startswith('hidden-')}
+                          for name in offered[start:start + 2]],
+                 'nextCursor': str(start + 2) if start + 2 < len(offered) else None}
     elif method == 'account/rateLimitResetCredit/consume':
         if config().get('reset_outcome', 'reset') != 'reset':
             reply = {'outcome': config()['reset_outcome']}
@@ -144,6 +150,10 @@ for line in sys.stdin:
             turn = {'id': 'turn-1', 'status': 'failed',
                     'error': {'message': config().get('reject_message', 'You hit your usage limit.'),
                               'codexErrorInfo': 'usageLimitExceeded'}}
+        elif config().get('unsupported'):
+            turn = {'id': 'turn-1', 'status': 'failed',
+                    'error': {'message': "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.",
+                              'codexErrorInfo': 'modelNotFound'}}
         else:
             emit({'method': 'item/completed', 'params': {'threadId': thread, 'turnId': 'turn-1',
                                                          'item': {'type': 'agentMessage', 'text': 'done on ' + home.name}}})
@@ -474,6 +484,248 @@ class CodexBlockRecoveryTests(CodexFixture):
         self.assertGreater(block['observed_at'], observed)
         self.assert_limited(broker, block)
 
+    async def test_early_ordinary_reset_clears_ordinary_quota_block_in_both_modes(self):
+        now = time.time()
+        reset = now + 2 * 86400
+        for automatic in (True, False):
+            for limit_id in ('codex', None):
+                with self.subTest(automatic=automatic, limit_id=limit_id):
+                    self.register({'codex': (self.default, 100, 48)}, now=now)
+                    self.automatic(automatic)
+                    with self.store.db:
+                        self.store.put('codex_active_account', 'codex')
+                        self.store.put('codex_account_blocks', {})
+                    broker = CodexBroker(self.store)
+                    limits = {'primary': {'usedPercent': 100, 'windowDurationMins': 10080, 'resetsAt': reset}}
+                    if limit_id is not None:
+                        limits['limitId'] = limit_id
+                    with patch('coordinator.codex_accounts.time.time', return_value=now + 1), self.store.db:
+                        broker.record_rate_limit('codex', limits, rejected=True)
+                    block = self.store.get('codex_account_blocks')['codex']
+                    self.assert_limited(broker, block)
+                    for bad in (
+                        {'observed_at': block['observed_at'], 'usage_allowed': True,
+                         'usage': {'seven_day': {'utilization': 0, 'resets_at': now + 7 * 86400}}},
+                        {'observed_at': block['observed_at'] + 10, 'error': 'timeout', 'usage_allowed': True,
+                         'usage': {'seven_day': {'utilization': 0, 'resets_at': now + 7 * 86400}}},
+                        {'observed_at': block['observed_at'] + 10, 'usage_allowed': False,
+                         'usage': {'seven_day': {'utilization': 0, 'resets_at': now + 7 * 86400}}},
+                        {'observed_at': block['observed_at'] + 10,
+                         'usage': {'seven_day': {'utilization': 0, 'resets_at': now + 7 * 86400}}},
+                        {'observed_at': block['observed_at'] + 10, 'usage_allowed': True,
+                         'usage': {'seven_day': {'utilization': 99, 'resets_at': reset}}},
+                    ):
+                        status = self.store.get('codex_account_status')
+                        status['codex'] = {'identity': {'email': 'codex@example.com', 'logged_in': True}, **bad}
+                        with self.store.db:
+                            self.store.put('codex_account_status', status)
+                        self.assert_limited(broker, block)
+
+                    async def fresh(account):
+                        return {'observed_at': block['observed_at'] + 20, 'usage_allowed': True,
+                                'usage': {'seven_day': {'utilization': 0, 'resets_at': now + 7 * 86400}}}
+
+                    with patch('coordinator.codex_accounts.time.time', return_value=block['observed_at'] + 20):
+                        self.assertFalse(await refresh_codex_accounts(self.store, fresh))
+                        self.assertEqual(broker.account_state('codex'), {'state': 'available'})
+                        self.assertEqual(broker.select(), 'codex')
+                        self.assertEqual(broker.parent_account(), 'codex')
+                        self.assertEqual(self.store.get('codex_account_blocks'), {})
+
+    async def test_model_limit_and_opaque_quota_blocks_do_not_clear_on_fresh_ordinary_reset(self):
+        now = time.time()
+        reset = now + 2 * 86400
+        cases = (
+            ('model_limit', {'limitId': 'codex_spark', 'primary': {
+                'usedPercent': 100, 'windowDurationMins': 10080, 'resetsAt': reset}}, reset),
+            ('opaque_none', None, now + 1 + CodexBroker.REJECTION_HOLD_SECONDS),
+            ('ordinary_non_full', {'limitId': 'codex', 'primary': {
+                'usedPercent': 10, 'windowDurationMins': 10080, 'resetsAt': reset}},
+             now + 1 + CodexBroker.REJECTION_HOLD_SECONDS),
+        )
+        for name, limits, expected_until in cases:
+            with self.subTest(case=name):
+                self.register({'codex': (self.default, 0, 7 * 24)}, now=now)
+                self.automatic()
+                with self.store.db:
+                    self.store.put('codex_active_account', 'codex')
+                    self.store.put('codex_account_blocks', {})
+                broker = CodexBroker(self.store)
+                with patch('coordinator.codex_accounts.time.time', return_value=now + 1), self.store.db:
+                    broker.record_rate_limit('codex', limits, rejected=True)
+                block = self.store.get('codex_account_blocks')['codex']
+                self.assertEqual(block['until'], expected_until)
+
+                async def fresh(account):
+                    return {'observed_at': now + 20, 'usage_allowed': True,
+                            'usage': {'seven_day': {'utilization': 0, 'resets_at': now + 7 * 86400}}}
+
+                with patch('coordinator.codex_accounts.time.time', return_value=now + 20):
+                    self.assertFalse(await refresh_codex_accounts(self.store, fresh))
+                    self.assert_limited(broker, block)
+                    self.assertIsNone(broker.parent_account())
+                with patch('coordinator.codex_accounts.time.time', return_value=expected_until + 1):
+                    self.assertEqual(broker.blocks(), {})
+                    self.assertEqual(broker.select(), 'codex')
+
+    async def test_mixed_ordinary_and_non_ordinary_rejections_do_not_clear_early(self):
+        now = time.time()
+        ordinary = {'limitId': 'codex', 'primary': {
+            'usedPercent': 100, 'windowDurationMins': 10080, 'resetsAt': now + 2 * 86400}}
+        model = {'limitId': 'codex_other', 'primary': {
+            'usedPercent': 100, 'windowDurationMins': 10080, 'resetsAt': now + 2 * 86400}}
+        unnamed_model = {'limitId': 'codex_other'}
+        expired = {'limitId': 'codex', 'primary': {
+            'usedPercent': 100, 'windowDurationMins': 10080, 'resetsAt': now - 1}}
+        low = {'limitId': 'codex', 'primary': {
+            'usedPercent': 10, 'windowDurationMins': 10080, 'resetsAt': now + 2 * 86400}}
+        cases = (
+            ('model_then_ordinary', [model, ordinary], False),
+            ('ordinary_then_model', [ordinary, model], False),
+            ('ordinary_then_opaque_none', [ordinary, None], False),
+            ('opaque_none_then_ordinary', [None, ordinary], False),
+            ('ordinary_then_opaque_empty', [ordinary, {}], False),
+            ('opaque_empty_then_ordinary', [{}, ordinary], False),
+            ('unnamed_model_then_ordinary', [unnamed_model, ordinary], False),
+            ('ordinary_then_unnamed_model', [ordinary, unnamed_model], False),
+            ('ordinary_then_expired', [ordinary, expired], False),
+            ('ordinary_then_low', [ordinary, low], False),
+            ('ordinary_then_ordinary', [ordinary, ordinary], True),
+        )
+        for automatic in (True, False):
+            for name, sequence, should_recover in cases:
+                with self.subTest(automatic=automatic, case=name):
+                    self.register({'codex': (self.default, 100, 48)}, now=now)
+                    self.automatic(automatic)
+                    with self.store.db:
+                        self.store.put('codex_active_account', 'codex')
+                        self.store.put('codex_account_blocks', {})
+                    broker = CodexBroker(self.store)
+                    for step, limits in enumerate(sequence, start=1):
+                        with patch('coordinator.codex_accounts.time.time', return_value=now + step), self.store.db:
+                            broker.record_rate_limit('codex', limits, rejected=True)
+                    block = self.store.get('codex_account_blocks')['codex']
+
+                    async def fresh(account):
+                        return {'observed_at': now + 20, 'usage_allowed': True,
+                                'usage': {'seven_day': {'utilization': 0, 'resets_at': now + 7 * 86400}}}
+
+                    with patch('coordinator.codex_accounts.time.time', return_value=now + 20):
+                        self.assertFalse(await refresh_codex_accounts(self.store, fresh))
+                        if should_recover:
+                            self.assertEqual(broker.account_state('codex'), {'state': 'available'})
+                            self.assertEqual(broker.select(), 'codex')
+                            self.assertEqual(broker.parent_account(), 'codex')
+                            self.assertEqual(self.store.get('codex_account_blocks'), {})
+                        else:
+                            self.assert_limited(broker, block)
+                            self.assertIsNone(broker.parent_account())
+
+    async def test_ordinary_then_opaque_preserves_opaque_deadline_and_worker_refusal(self):
+        now = time.time()
+        for reset_offset, expected_until in (
+            (60, now + 2 + CodexBroker.REJECTION_HOLD_SECONDS),
+            (7200, now + 7200),
+        ):
+            with self.subTest(reset_offset=reset_offset):
+                self.register({'codex': (self.default, 20, 24)}, now=now)
+                self.automatic()
+                with self.store.db:
+                    self.store.put('codex_active_account', 'codex')
+                    self.store.put('codex_account_blocks', {})
+                broker = CodexBroker(self.store)
+                ordinary = {'limitId': 'codex', 'primary': {
+                    'usedPercent': 100, 'windowDurationMins': 10080, 'resetsAt': now + reset_offset}}
+
+                async def worker(*args, **kwargs):
+                    with patch('coordinator.codex_accounts.time.time', return_value=now + 1), self.store.db:
+                        broker.record_rate_limit('codex', ordinary, rejected=True, parent=True)
+                    return RunResult('worker', quota_limited=True, failure_code='quota_limited')
+
+                with patch('coordinator.codex_accounts.time.time', return_value=now + 2):
+                    await broker.run(worker, 'codex', 'task', self.root, None)
+                block = self.store.get('codex_account_blocks')['codex']
+                self.assertEqual(block['until'], expected_until)
+
+                async def fresh(account):
+                    return {'observed_at': now + 20, 'usage_allowed': True,
+                            'usage': {'seven_day': {'utilization': 0, 'resets_at': now + 7 * 86400}}}
+
+                with patch('coordinator.codex_accounts.time.time', return_value=now + 20):
+                    self.assertFalse(await refresh_codex_accounts(self.store, fresh))
+                    self.assert_limited(broker, block)
+                    self.assertIsNone(broker.parent_account())
+                with patch('coordinator.codex_accounts.time.time', return_value=expected_until + 1):
+                    self.assertEqual(broker.blocks(), {})
+                    self.assertEqual(broker.select(), 'codex')
+                    self.assertEqual(broker.parent_account(), 'codex')
+
+    async def test_legacy_timed_quota_block_does_not_become_ordinary_after_ordinary_refusal(self):
+        now = time.time()
+        self.register({'codex': (self.default, 100, 48)}, now=now)
+        self.automatic()
+        with self.store.db:
+            self.store.put('codex_active_account', 'codex')
+            self.store.put('codex_account_blocks', {
+                'codex': {'until': now + 7200, 'reason': 'quota', 'observed_at': now + 1}})
+        broker = CodexBroker(self.store)
+        ordinary = {'limitId': 'codex', 'primary': {
+            'usedPercent': 100, 'windowDurationMins': 10080, 'resetsAt': now + 7200}}
+        with patch('coordinator.codex_accounts.time.time', return_value=now + 2), self.store.db:
+            broker.record_rate_limit('codex', ordinary, rejected=True)
+        block = self.store.get('codex_account_blocks')['codex']
+
+        async def fresh(account):
+            return {'observed_at': now + 20, 'usage_allowed': True,
+                    'usage': {'seven_day': {'utilization': 0, 'resets_at': now + 7 * 86400}}}
+
+        with patch('coordinator.codex_accounts.time.time', return_value=now + 20):
+            self.assertFalse(await refresh_codex_accounts(self.store, fresh))
+            self.assert_limited(broker, block)
+            self.assertIsNone(broker.parent_account())
+
+    async def test_incomplete_or_model_only_rate_limits_reply_does_not_release_ordinary_quota_block(self):
+        now = time.time()
+        ordinary = {'limitId': 'codex', 'primary': {
+            'usedPercent': 100, 'windowDurationMins': 10080, 'resetsAt': now + 7200}}
+        cases = (
+            ('empty_reply', {}, False),
+            ('model_only_reply', {'rateLimits': {
+                'limitId': 'codex_spark',
+                'primary': {'usedPercent': 10, 'windowDurationMins': 10080, 'resetsAt': now + 7 * 86400}}}, False),
+            ('ordinary_seven_day', {'ordinaryUsageAllowed': True, 'rateLimits': {
+                'limitId': 'codex',
+                'primary': {'usedPercent': 0, 'windowDurationMins': 10080, 'resetsAt': now + 7 * 86400}}}, True),
+            ('ordinary_five_hour', {'ordinaryUsageAllowed': True, 'rateLimits': {
+                'primary': {'usedPercent': 0, 'windowDurationMins': 300, 'resetsAt': now + 5 * 3600}}}, True),
+        )
+        for automatic in (True, False):
+            for name, rate_limits_reply, should_recover in cases:
+                with self.subTest(automatic=automatic, case=name):
+                    self.register({'codex': (self.default, 20, 24)}, now=now)
+                    self.automatic(automatic)
+                    with self.store.db:
+                        self.store.put('codex_active_account', 'codex')
+                        self.store.put('codex_account_blocks', {})
+                    broker = CodexBroker(self.store)
+                    with patch('coordinator.codex_accounts.time.time', return_value=now + 1), self.store.db:
+                        broker.record_rate_limit('codex', ordinary, rejected=True)
+                    block = self.store.get('codex_account_blocks')['codex']
+                    replies = [{'account': {'type': 'chatgpt', 'email': 'codex@example.com'}},
+                               rate_limits_reply, {'data': []}]
+                    server = AsyncMock(request=AsyncMock(side_effect=replies))
+                    with patch('coordinator.codex_accounts.AppServer', return_value=server), \
+                            patch('coordinator.codex_accounts.time.time', return_value=now + 20):
+                        self.assertFalse(await refresh_codex_accounts(self.store))
+                        if should_recover:
+                            self.assertEqual(broker.account_state('codex'), {'state': 'available'})
+                            self.assertEqual(broker.select(), 'codex')
+                            self.assertEqual(broker.parent_account(), 'codex')
+                            self.assertEqual(self.store.get('codex_account_blocks'), {})
+                        else:
+                            self.assert_limited(broker, block)
+                            self.assertIsNone(broker.parent_account())
+
 
 class CodexRejectionRecoveryTests(CodexFixture):
     def model_meter(self):
@@ -508,6 +760,86 @@ class CodexRejectionRecoveryTests(CodexFixture):
         self.automatic(False)
         self.assertEqual(await self.rejection_cycles(None), 0)
 
+    def account_without_reset(self):
+        self.register({'codex': (self.default, 10, 24)})
+        status = self.store.get('codex_account_status')
+        del status['codex']['usage']['seven_day']['resets_at']
+        with self.store.db:
+            self.store.put('codex_account_status', status)
+        self.automatic()
+        return CodexBroker(self.store)
+
+    async def test_a_worker_success_lifts_a_hold_without_a_reset_so_the_next_outage_is_announced(self):
+        broker = self.account_without_reset()
+
+        class Runner:
+            async def run(self, provider, prompt, cwd, session_id, account_alias, **options):
+                with broker.store.db:
+                    broker.record_rate_limit(account_alias, None, rejected=True)
+                return RunResult('thread-1', text='done', success=True)
+
+        pool = WorkerPool(self.store, Runner(), AccountBroker(self.store), codex_accounts=broker)
+        finished = await pool.run(self.worker(), self.store.topic(TOPIC))
+        self.assertTrue(json.loads(finished['result'])['success'])
+        self.assertEqual(len(self.notices()), 1)
+        self.assertEqual(broker.parent_account(), 'codex')
+        with self.store.db:
+            broker.record_rate_limit('codex', None, rejected=True)
+        self.assertEqual(len(self.notices()), 2)
+
+    async def test_a_model_reset_replaces_a_longer_fallback_so_the_next_outage_is_announced(self):
+        broker = self.account_without_reset()
+        reset = time.time() + 120
+        model = self.model_meter()
+        model['primary']['resetsAt'] = reset
+
+        class Runner:
+            async def run(self, provider, prompt, cwd, session_id, account_alias, **options):
+                with broker.store.db:
+                    broker.record_rate_limit(account_alias, None, rejected=True)
+                    broker.record_rate_limit(account_alias, model, rejected=True, parent=True)
+                return RunResult('thread-1', text='done', success=True)
+
+        pool = WorkerPool(self.store, Runner(), AccountBroker(self.store), codex_accounts=broker)
+        finished = await pool.run(self.worker(), self.store.topic(TOPIC))
+        self.assertTrue(json.loads(finished['result'])['success'])
+        self.assertEqual(len(self.notices()), 1)
+        with patch('time.time', return_value=reset - 1):
+            self.assertIsNone(broker.select())
+        with patch('time.time', return_value=reset + 1), self.store.db:
+            self.assertEqual(broker.select(), 'codex')
+            broker.record_rate_limit('codex', None, rejected=True)
+        self.assertEqual(len(self.notices()), 2)
+
+    async def test_a_worker_success_keeps_a_newer_refusal_during_host_cleanup(self):
+        broker = self.account_without_reset()
+        worker = self.worker()
+        with self.store.db:
+            self.store.db.execute("UPDATE workers SET status='running',session='thread-1',account_alias='codex' "
+                                  "WHERE id=?", (worker['id'],))
+        directory = host_directory(self.store.directory, worker)
+        directory.mkdir(parents=True)
+        (directory / 'spec.json').write_text('{}')
+        (directory / 'exit.json').write_text('{"returncode":0}')
+
+        class Runner:
+            async def run(self, provider, prompt, cwd, session_id, **options):
+                return RunResult(session_id, text='done', success=True)
+
+        async def refuse_during_cleanup(path):
+            with self.store.db:
+                broker.record_rate_limit('codex', None, rejected=True)
+
+        pool = WorkerPool(self.store, Runner(), AccountBroker(self.store), codex_accounts=broker)
+        with patch('coordinator.host._stop_worker_scope', refuse_during_cleanup):
+            finished = await pool.run(worker, self.store.topic(TOPIC))
+        self.assertTrue(json.loads(finished['result'])['success'])
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIsNone(broker.select())
+        with self.store.db:
+            broker.record_rate_limit('codex', None, rejected=True)
+        self.assertEqual(len(self.notices()), 1)
+
     async def test_automatic_does_not_pick_the_rejected_account_again(self):
         other = self.home('other')
         self.register({'codex': (self.default, 10, 2 * 24), 'other': (other, 10, 6 * 24)})
@@ -519,6 +851,26 @@ class CodexRejectionRecoveryTests(CodexFixture):
         self.assertEqual(broker.select(), 'other')
         await refresh_codex_accounts(self.store, self.clean_check)
         self.assertEqual(broker.select(), 'other')
+
+    async def test_a_turn_on_an_account_held_for_credits_leaves_its_hold(self):
+        self.register({'codex': (self.default, 10, 24)})
+        status = self.store.get('codex_account_status')
+        status['codex'].update(credits={'has_credits': True, 'unlimited': False, 'balance': '500'})
+        with self.store.db:
+            self.store.put('codex_account_status', status)
+        broker = CodexBroker(self.store)
+        named = {'limitId': 'codex', 'primary': {'usedPercent': 100, 'windowDurationMins': 300,
+                                                 'resetsAt': time.time() + 3600}}
+        model = self.model_meter()
+        del model['primary']['resetsAt']
+        for refusals in ([named, None], [None], [model, None], [None, model]):
+            with self.store.db:
+                self.store.put('codex_account_blocks', {})
+                for limits in refusals:
+                    broker.record_rate_limit('codex', limits, rejected=True)
+                broker.took_work('codex')
+            self.assertIn('codex', self.store.get('codex_account_blocks'))
+            self.assertIsNone(broker.select())
 
 
 class CodexSelectionTests(CodexFixture):
@@ -649,7 +1001,7 @@ class CodexSelectionTests(CodexFixture):
         result = json.loads(finished['result'])
         self.assertTrue(result['success'], result.get('error'))
         self.assertEqual(finished['account_alias'], 'codex-second')
-        self.assertEqual([call[:3] for call in calls], [(None, True, 'thread-1'), ('codex-second', False, 'thread-1')])
+        self.assertEqual([call[:3] for call in calls], [('codex', True, 'thread-1'), ('codex-second', False, 'thread-1')])
         self.assertEqual(calls[1][3], LIMIT_CONTINUATION + 'build this')
         self.assertEqual(CodexBroker(self.store).account_state('codex')['state'], 'limited')
 
@@ -739,6 +1091,175 @@ class CodexSelectionTests(CodexFixture):
         self.assertEqual(resumed[0][2]['threadId'], waiting['session'])
         self.assertIn(LIMIT_CONTINUATION + 'build this', resumed[1][2]['input'][0]['text'])
         self.assertEqual(self.callbacks(), [])
+
+
+class CodexModelTests(CodexFixture):
+    """A ChatGPT Free account offers fewer models than a Pro one. Work runs only where its model is offered."""
+
+    def offer(self, models):
+        status = self.store.get('codex_account_status')
+        for alias, offered in models.items():
+            if offered is None:
+                status[alias].pop('models', None)
+            else:
+                status[alias]['models'] = offered
+        with self.store.db:
+            self.store.put('codex_account_status', status)
+
+    def pro_and_free(self, pro_used=10):
+        self.automatic()
+        self.register({'codex': (self.default, pro_used, 48), 'codex-free': (self.home('free'), 10, 1)})
+        self.offer({'codex': ['gpt-6-luna', 'gpt-6.2-sol'], 'codex-free': ['gpt-6-luna']})
+        return CodexBroker(self.store)
+
+    def sol_worker(self):
+        worker = self.worker()
+        with self.store.db:
+            self.store.db.execute("UPDATE workers SET model='gpt-6.2-sol' WHERE id=?", (worker['id'],))
+        return dict(worker, model='gpt-6.2-sol')
+
+    async def test_the_usage_check_reads_every_model_the_account_offers(self):
+        self.behave({'codex-home': {'email': 'free@example.com',
+                                    'models': ['gpt-6-luna', 'hidden-gpt-reserve', 'gpt-5.6-luna']}})
+        status = await collect_codex_status({'config_dir': str(self.default)}, binary=str(self.binary))
+        self.assertEqual(status['models'], ['gpt-5.6-luna', 'gpt-6-luna', 'hidden-gpt-reserve'])
+        self.assertEqual({call['params'].get('includeHidden') for call in self.calls() if call['method'] == 'model/list'},
+                         {True})
+        self.behave({'codex-home': {'email': 'free@example.com'}})
+        self.assertNotIn('models', await collect_codex_status({'config_dir': str(self.default)}, binary=str(self.binary)))
+
+    async def test_a_chat_agent_runs_only_on_an_account_that_offers_its_model(self):
+        broker = self.pro_and_free(pro_used=100)
+        self.assertEqual((broker.parent_account(), broker.parent_account('gpt-6-luna')), ('codex-free', 'codex-free'))
+        self.assertIsNone(broker.parent_account('gpt-6.2-sol'))
+        self.automatic(False)
+        with self.store.db:
+            self.store.put('codex_active_account', 'codex-free')
+        self.assertEqual((broker.parent_account(), broker.parent_account('gpt-6-luna')), ('codex-free', 'codex-free'))
+        self.assertIsNone(broker.parent_account('gpt-6.2-sol'))
+        status = self.store.get('codex_account_status')
+        status['codex']['usage']['seven_day']['utilization'] = 10
+        with self.store.db:
+            self.store.put('codex_account_status', status)
+            self.store.put('codex_active_account', 'codex')
+        self.assertEqual(broker.parent_account('gpt-6.2-sol'), 'codex')
+        with self.store.db:
+            broker.refuse_model('codex', 'gpt-6.2-sol')
+        self.assertIsNone(broker.parent_account('gpt-6.2-sol'))
+
+    async def test_a_pro_model_picks_the_pro_account_and_a_free_model_still_runs_on_the_free_account(self):
+        broker = self.pro_and_free()
+        self.assertEqual(broker.select(), 'codex-free')
+        self.assertEqual(broker.select(model='gpt-6-luna'), 'codex-free')
+        self.assertEqual(broker.select(model='gpt-6.2-sol'), 'codex')
+        self.assertTrue(broker.capacity('gpt-6.2-sol'))
+
+    async def test_with_the_pro_account_limited_codex_has_no_capacity_for_a_pro_model(self):
+        broker = self.pro_and_free(pro_used=99)
+        self.assertIsNone(broker.select(model='gpt-6.2-sol'))
+        self.assertEqual((broker.capacity('gpt-6.2-sol'), broker.capacity('gpt-6-luna')), (False, True))
+        self.assertFalse(await broker.ready({'model': 'gpt-6.2-sol'}))
+        self.assertTrue(await broker.ready({'model': 'gpt-6-luna'}))
+        self.offer({'codex-free': None})
+        self.assertTrue(broker.capacity('gpt-6.2-sol'))
+
+    async def test_a_manual_free_account_runs_only_the_models_it_offers(self):
+        broker = self.pro_and_free()
+        self.automatic(False)
+        with self.store.db:
+            self.store.put('codex_active_account', 'codex-free')
+        self.assertEqual((broker.select(model='gpt-6-luna'), broker.select(model='gpt-6.2-sol')), ('codex-free', None))
+        calls = []
+
+        async def run(provider, prompt, cwd, session_id, **options):
+            calls.append(options.get('account_alias'))
+            return RunResult(session_id, success=True)
+        result = await broker.run(run, 'codex', 'prompt', self.root, None, model='gpt-6.2-sol')
+        self.assertEqual((result.failure_code, calls), ('accounts_unavailable', []))
+        self.assertIn('does not offer gpt-6.2-sol', result.error)
+        pool = WorkerPool(self.store, ProviderRunner(self.store.directory), AccountBroker(self.store),
+                          codex_accounts=broker)
+        self.assertIn('the active Codex account codex-free@example.com does not offer gpt-6.2-sol',
+                      pool.codex_waiting(self.sol_worker(), None))
+
+    async def test_a_model_no_account_offers_fails_as_unavailable_instead_of_waiting(self):
+        broker = self.pro_and_free()
+        calls = []
+
+        async def run(provider, prompt, cwd, session_id, **options):
+            calls.append(options.get('account_alias'))
+            return RunResult(session_id, success=True)
+        for automatic in (True, False):
+            with self.subTest(automatic=automatic):
+                self.automatic(automatic)
+                result = await broker.run(run, 'codex', 'prompt', self.root, None, model='gpt-6.3-sol')
+                self.assertEqual((result.failure_code, calls), ('model_unavailable', []))
+                self.assertIn('No Codex account offers gpt-6.3-sol', result.error)
+
+    async def test_a_model_the_account_refuses_moves_the_launch_to_an_account_that_offers_it(self):
+        self.automatic()
+        self.register({'codex': (self.default, 10, 48), 'codex-free': (self.home('free'), 10, 1)})
+        self.offer({'codex-free': ['gpt-6-luna', 'gpt-6.2-sol']})
+        self.behave({'free': {'unsupported': True}})
+        finished, result = await self.run_worker(self.sol_worker())
+        self.assertTrue(result['success'], result.get('error'))
+        self.assertEqual((finished['account_alias'], result['text']), ('codex', 'done on codex-home'))
+        self.assertEqual([(home, method) for home, method, _ in self.turns()],
+                         [('free', 'thread/start'), ('free', 'turn/start'),
+                          ('codex-home', 'thread/start'), ('codex-home', 'turn/start')])
+        self.assertNotIn(LIMIT_CONTINUATION, self.turns()[3][2]['input'][0]['text'])
+        broker = CodexBroker(self.store)
+        self.assertEqual(broker.snapshot('codex-free')['refused_models'], ['gpt-6.2-sol'])
+        self.assertEqual((broker.select(model='gpt-6.2-sol'), broker.select(model='gpt-6-luna')), ('codex', 'codex-free'))
+        self.assertTrue(self.store.get('codex_account_status_refresh_requested'))
+
+    async def test_a_refusal_before_the_models_are_read_moves_the_work_and_holds_the_model_off_the_account(self):
+        self.automatic()
+        self.register({'codex': (self.default, 99, 48), 'codex-free': (self.home('free'), 10, 1)})
+        calls = []
+
+        async def run(provider, prompt, cwd, session_id, **options):
+            calls.append(options.get('account_alias'))
+            return RunResult('thread-1', error="The 'gpt-6.2-sol' model is not supported.",
+                             failure_code='model_unavailable')
+        broker = CodexBroker(self.store)
+        result = await broker.run(run, 'codex', 'prompt', self.root, None, model='gpt-6.2-sol')
+        self.assertEqual((result.failure_code, result.session_id, calls), ('accounts_unavailable', None, ['codex-free']))
+        self.assertTrue(self.store.get('codex_account_status_refresh_requested'))
+        self.assertEqual((broker.capacity('gpt-6.2-sol'), broker.capacity('gpt-6-luna')), (False, True))
+        self.assertFalse(await broker.ready({'model': 'gpt-6.2-sol'}))
+        self.assertTrue(broker.offered('gpt-6.2-sol'))
+        with self.store.db:
+            self.store.put('codex_accounts', {'codex-free': self.store.get('codex_accounts')['codex-free']})
+        result = await broker.run(run, 'codex', 'prompt', self.root, None, model='gpt-6.2-sol')
+        self.assertEqual((result.failure_code, calls), ('model_unavailable', ['codex-free']))
+
+    async def test_a_refusal_holds_until_the_plan_changes_and_a_disabled_account_still_offers(self):
+        self.register({'codex': (self.default, 10, 48)})
+        status = self.store.get('codex_account_status')
+        status['codex'].update(identity={'email': 'codex@example.com', 'type': 'ChatGPT Free', 'logged_in': True},
+                               models=['gpt-6-luna', 'gpt-6.2-sol'], refused_models=['gpt-6.2-sol'])
+        with self.store.db:
+            self.store.put('codex_account_status', status)
+        accounts = self.store.get('codex_accounts')
+        accounts['codex']['enabled'] = False
+        with self.store.db:
+            self.store.put('codex_accounts', accounts)
+        broker = CodexBroker(self.store)
+        self.assertEqual((broker.offered('gpt-6.2-sol'), broker.offered('gpt-6-luna')), (False, True))
+        accounts['codex']['enabled'] = True
+        with self.store.db:
+            self.store.put('codex_accounts', accounts)
+        self.behave({'codex-home': {'email': 'codex@example.com', 'models': ['gpt-6-luna', 'gpt-6.2-sol']}})
+        await refresh_codex_accounts(self.store, lambda account: collect_codex_status(account, binary=str(self.binary)))
+        snapshot = broker.snapshot('codex')
+        self.assertEqual((snapshot['identity']['type'], snapshot['models']), ('ChatGPT Pro', ['gpt-6-luna', 'gpt-6.2-sol']))
+        self.assertNotIn('refused_models', snapshot)
+        self.assertTrue(broker.offered('gpt-6.2-sol'))
+        refusal = broker.refused('codex', 'gpt-6.2-sol', RunResult('thread-1', failure_code='model_unavailable'), None)
+        self.assertEqual((refusal.failure_code, refusal.session_id), ('model_unavailable', None))
+        await refresh_codex_accounts(self.store, lambda account: collect_codex_status(account, binary=str(self.binary)))
+        self.assertEqual(broker.snapshot('codex')['refused_models'], ['gpt-6.2-sol'])
 
 
 class CodexActiveAccountTests(CodexFixture):
@@ -1406,7 +1927,7 @@ class CodexStatusTests(CodexFixture):
         self.assertIs(status['usage_allowed'], True)
         self.assertNotIn('error', status)
         self.assertEqual([call['method'] for call in self.calls()],
-                         ['initialize', 'account/read', 'account/rateLimits/read'])
+                         ['initialize', 'account/read', 'account/rateLimits/read', 'model/list'])
 
     async def test_the_usage_check_starts_codex_without_plugins_so_no_marketplace_refresh_is_left_behind(self):
         self.behave({'codex-home': {'email': 'owner@example.com', 'used': 10}})
@@ -1940,7 +2461,7 @@ class CodexClaudeFallbackTests(CodexFixture):
         self.assertEqual((finished['provider'], finished['model'], finished['status']),
                          ('claude', 'claude-opus-5-5', 'done'))
         self.assertEqual([run[:3] for run in self.runs],
-                         [('codex', 'gpt-6.2-sol', True), ('claude', 'claude-opus-5-5', True)])
+                         [('codex', 'gpt-6.3-astra', True), ('claude', 'claude-opus-5-5', True)])
         self.assertNotEqual(self.runs[1][3], 'thread-1')
         self.assertEqual(self.runs[1][4], moves.HANDOFF + 'build this')
         self.assertEqual(self.switch_notices(), [])
@@ -1952,7 +2473,7 @@ class CodexClaudeFallbackTests(CodexFixture):
         finished, result = await self.run_fake()
         self.assertEqual((finished['provider'], finished['status'], finished['session']),
                          ('codex', 'waiting_for_quota', 'thread-1'))
-        self.assertEqual([run[:3] for run in self.runs], [('codex', 'gpt-6.2-sol', True)])
+        self.assertEqual([run[:3] for run in self.runs], [('codex', 'gpt-6.3-astra', True)])
         self.assertEqual(self.switch_notices(), [])
 
     async def test_a_codex_worker_waits_when_opus_is_also_unavailable_then_switches_when_claude_frees(self):

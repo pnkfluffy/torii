@@ -20,7 +20,7 @@ from coordinator.codex_accounts import CODEX_SKILLS_POINTER, codex_skills_pointe
 from coordinator.native_protocol import RunControl
 from coordinator.providers import ProviderRunner, RunResult
 from coordinator.store import Store
-from tests.support import FakeVault, until_unlocked
+from tests.support import FakeVault, until_unlocked, owner_request
 from coordinator.workers import WorkerPool, can_resume_finished
 
 
@@ -30,6 +30,41 @@ from tests.support import expected_codex_skills_pointer, finish_background_tasks
 from tests.test_codex_secrets_goals import SERVER as CODEX_GOAL_SERVER
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resumed_run_records_its_result_after_a_clock_step_back(self):
+        """Settled worker invariant (coordinator/invariants.py:22).
+
+        Each resumed run must end with its own worker_result row and leave the worker done.
+        Shortest trace: worker 1 finishes at wall time 1000 and its worker_result row is created at 1000;
+        the wall clock steps back 2 s; the owner steers the finished worker, which requeues it with
+        updated=998 (coordinator/service.py:1286); the resumed run starts and ends at 999.
+        Store.worker_complete compares saved['created'] (1000) >= worker['updated'] (999) at
+        coordinator/store.py:1029, returns the old row, and never writes status or the new result,
+        so the worker stays running and each reattach repeats the same early return.
+        """
+        from coordinator import control_api
+        from coordinator.service import Service
+        transcript = self.root / 'primary' / 'projects' / 'test' / 'saved.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text('{}\n')
+        wall = [1000.0]
+        worker = self.worker()
+        class Runner:
+            async def run(self, provider, prompt, cwd, session, **options):
+                return RunResult(session, text='fixed\nRESULT: done', success=True, transcript_path=str(transcript))
+        with patch.object(time, 'time', lambda: wall[0]):
+            self.store.worker_complete(worker['id'], {'success': True, 'session_id': 'saved'})
+            service = Service(self.store, None, Runner(), self.root)
+            wall[0] = 998.0
+            request = control_api.call(self.store, 'workers.steer', {'worker': worker['id'], 'prompt': 'Fix review'}, topic=TOPIC)
+            self.assertTrue(request.ok, request.text)
+            await service.controls_once()
+            self.assertEqual(service.workers.get(worker['id'])['status'], 'queued')
+            wall[0] = 999.0
+            finished = await service.workers.run(service.workers.get(worker['id']), self.store.topic(TOPIC))
+        results = self.store.db.execute("SELECT COUNT(*) FROM messages WHERE kind='worker_result' AND source_worker=?",
+                                        (worker['id'],)).fetchone()[0]
+        self.assertEqual((finished['status'], results), ('done', 2))
+
     async def test_finished_steers_send_only_new_text_to_provider(self):
         from coordinator import control_api
         from coordinator.service import Service
@@ -323,7 +358,8 @@ print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':
                 with self.subTest(status=status, condition=condition), \
                         patch.dict(os.environ, {'FAKE_GOAL_STATUS': 'complete'}):
                     spawned = control_api.call(self.store, 'workers.spawn', {
-                        'task': self.task['id'], 'provider': 'codex', 'prompt': status + condition, 'goal': 'old goal'})
+                        'task': self.task['id'], 'provider': 'codex', 'prompt': status + condition, 'goal': 'old goal',
+                            'kind': 'general', 'message': owner_request(self.store, self.task['id'])})
                     self.assertTrue(spawned.ok, spawned.text)
                     worker = pool.get(spawned.data['worker'])
                     self.store.db.execute('UPDATE workers SET status=? WHERE id=?', (status, worker['id']))
@@ -599,7 +635,25 @@ print(json.dumps({'type':'result','subtype':'success','session_id':sid,'result':
         self.assertIn('- Use one worker.\n- Unicode 日本語', captured['instructions'].split('Current usage policy:\n', 1)[1].split('\nJob: ', 1)[0])
         self.assertNotIn('Owner delegation ' + 'settings', captured['instructions'])
         self.assertIn('Job: ', captured['instructions'])
-        self.assertEqual(captured['model'], 'gpt-6.2-sol')
+        self.assertEqual(captured['model'], 'gpt-6.3-astra')
+
+    async def test_worker_pool_clamps_persistent_effort_for_non_astra_launches(self):
+        for provider, model, expected in (('codex', 'gpt-6.3-astra', 'persistent'),
+                                          ('codex', 'gpt-6-luna', 'high'),
+                                          ('claude', 'claude-opus-5-5', 'high')):
+            with self.subTest(provider=provider, model=model):
+                worker = self.worker(provider, model=model)
+                self.store.db.execute('UPDATE workers SET effort=? WHERE id=?', ('persistent', worker['id']))
+                captured = {}
+
+                class Runner:
+                    async def run(self, provider, prompt, cwd, session, **options):
+                        captured.update(options)
+                        return RunResult(session or '00000000-0000-4000-8000-000000000001', text='done', success=True)
+
+                row = dict(self.store.db.execute('SELECT * FROM workers WHERE id=?', (worker['id'],)).fetchone())
+                await WorkerPool(self.store, Runner(), AccountBroker(self.store)).run(row, self.store.topic(TOPIC))
+                self.assertEqual(captured['effort'], expected)
 
     async def test_codex_skills_pointer_ends_account_transfer_instructions(self):
         """Switch-on baselines captured from origin/main at d5d0a00eb9dd42547135705bb88dca995b8e5c0b."""
@@ -1516,7 +1570,7 @@ assert sys.stdin.read()==''
                 finished = service.workers.get(worker['id'])
                 self.assertTrue(json.loads(finished['result'])['success'])
                 self.assertEqual((finished['session'], finished['account_alias']), (sid, 'second'))
-                self.assertEqual(calls, [(True, None, sid, 'build this'),
+                self.assertEqual(calls, [(True, 'primary', sid, 'build this'),
                                          (False, 'second', sid, LIMIT_CONTINUATION + 'build this')])
 
     async def test_every_claude_account_rejects_then_the_worker_resumes_after_a_reset(self):
@@ -1748,13 +1802,21 @@ for line in sys.stdin:
                      'RESULT: partial macOS gate not run'),
                     ('Needs a decision.\n\n**RESULT: blocked** owner must pick the schema', 'blocked',
                      '**RESULT: blocked** owner must pick the schema'),
-                    ('result: Partial', 'partial', 'result: Partial')):
-                with self.subTest(provider=provider, code=code):
+                    ('result: Partial', 'partial', 'result: Partial'),
+                    ('Cannot run checks.\nRESULT: blocked missing fixture\n<!-- GOAL_COMPLETE -->', 'blocked',
+                     'RESULT: blocked missing fixture'),
+                    ('Halfway done.\nRESULT: partial tests left\n\n<!-- GOAL_COMPLETE -->\n', 'partial',
+                     'RESULT: partial tests left'),
+                    ('Needs a decision.\n**RESULT: blocked** owner must pick the schema\n<!-- GOAL_COMPLETE -->',
+                     'blocked', '**RESULT: blocked** owner must pick the schema')):
+                with self.subTest(provider=provider, code=code, text=text):
                     runner = SimpleNamespace(run=AsyncMock(return_value=RunResult('saved-session', text=text, success=True)))
                     await self.check_run(self.worker(provider), runner, success=False, code=code, detail=detail)
 
     async def test_done_or_missing_report_stays_successful(self):
-        for text in ('PR #9 opened.\nRESULT: done', 'PR #9 opened.', 'RESULT: partial is a word here.\nAll done.'):
+        for text in ('PR #9 opened.\nRESULT: done', 'PR #9 opened.', 'RESULT: partial is a word here.\nAll done.',
+                     'PR #9 opened.\nRESULT: done\n<!-- GOAL_COMPLETE -->',
+                     'PR #9 opened.\nRESULT: partial is a word here.\nAll done.\n<!-- GOAL_COMPLETE -->'):
             with self.subTest(text=text):
                 runner = SimpleNamespace(run=AsyncMock(return_value=RunResult('saved-session', text=text, success=True)))
                 await self.check_run(self.worker(), runner)

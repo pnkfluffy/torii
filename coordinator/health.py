@@ -5,7 +5,7 @@ import re
 import time
 
 from . import host_os
-from .adapters import LABELS, PSTACK_ACCOUNTS
+from .adapters import LABELS
 from .controls import _mapping, _timestamp, _until, _window_left
 from . import extension
 
@@ -221,17 +221,13 @@ def format_health(topics, workers, pressure, subscription, parents=None, extensi
 
 
 def op_pstack(store, ctx):
-    from .claude_settings import PSTACK_VERSION, pstack_versions
+    from .claude_settings import PSTACK_VERSION, pstack_homes, pstack_versions
     from .control_api import Result
     accounts = []
-    for provider, (setting, default_home) in PSTACK_ACCOUNTS.items():
-        for alias, profile in sorted(_mapping(store.get(setting, {})).items()):
-            if not isinstance(profile, dict):
-                continue
-            home = profile.get('config_dir') or default_home()
-            versions = pstack_versions(provider, home)
-            accounts.append({'provider': provider, 'alias': alias, 'versions': versions,
-                             'at_pin': PSTACK_VERSION in versions})
+    for provider, alias, home in pstack_homes(store):
+        versions = pstack_versions(provider, home)
+        accounts.append({'provider': provider, 'alias': alias, 'versions': versions,
+                         'at_pin': PSTACK_VERSION in versions})
     lines = [f'Pstack pin {PSTACK_VERSION}']
     lines.extend(f"{item['provider']} {_plain(item['alias'])}  "
                  + (', '.join(item['versions']) or 'missing') for item in accounts)

@@ -102,7 +102,7 @@ def parser():
     invocation.add_argument("op")
     invocation.add_argument('--from', dest='from_name', type=bot_name, metavar='NAME',
                             help="For events.post, coordinators use --from '<your chat name> coordinator' "
-                                 "to show a 🤖 note. Torii workers, lanes, and scripts omit --from; "
+                                 "(shows a 🤖 note when event_notes is on). Torii workers, lanes, and scripts omit --from; "
                                  "outside programs use their own name. Put --from right after call.")
     invocation.add_argument("--topic", help="Channel ID; defaults to none")
     invocation.add_argument("pairs", nargs="*", metavar="key=value")
@@ -171,7 +171,7 @@ async def serve_watched(args, store):
     loop = asyncio.get_running_loop()
     task = asyncio.create_task(service.run())
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, task.cancel)
+        loop.add_signal_handler(sig, service.stop, task)
     logger.info('bridge running pair_only=%s', args.pair_only)
     try:
         await task
@@ -182,8 +182,10 @@ async def serve_watched(args, store):
 
 
 def describe(op):
+    from . import control_api
+    kinds = ' Kinds: ' + control_api.route_kinds_text() if 'route_kind' in op.params.values() else ''
     return {"id": op.id, "kind": op.kind, "transport": op.transport, "params": op.params,
-            "description": op.description}
+            "description": op.description + kinds}
 
 
 def ctl(args, store):
@@ -363,8 +365,8 @@ def main():
 
             asyncio.run(run_service())
         elif args.command == 'mcp':
-            from .mcp import serve as serve_mcp
-            serve_mcp(store, STARTUP_CODE, topic=args.topic)
+            from . import mcp_authority
+            return mcp_authority.serve(store, STARTUP_CODE, args.topic)
         return 0
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Cannot continue: {error}")

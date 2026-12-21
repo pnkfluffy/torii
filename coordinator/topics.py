@@ -221,8 +221,8 @@ def _card(store, request, progress, prefix=''):
     choices += [('Close, keep folder', 'keep'), ('Cancel', 'cancel')]
     if snap['workers']:
         choices = [('Cancel', 'cancel')]
-    rows = [[(label, {'topic_close': request['id'], 'choice': choice, 'revision': revision})]
-            for label, choice in choices]
+    rows = [[(label, dict({'topic_close': request['id'], 'choice': choice, 'revision': revision},
+                          **({'style': 'danger'} if choice != 'cancel' else {})))] for label, choice in choices]
     emit(store, params['_topic'], text, rows)
     ui = store.get(_key(params['_topic']))
     store.put('topic_close_card:' + ui['token'], {'request': request['id'], 'revision': revision,
@@ -554,7 +554,7 @@ async def _close(service, request, params, progress):
     elif phase == 'dropped':
         async with service.deliveries_paused():
             with store.db:
-                store.db.execute('UPDATE outbox SET retired=1,reaction_state=? WHERE topic=?', ('sent', topic))
+                store.db.execute("UPDATE outbox SET retired=1,reaction_state='sent' WHERE topic=? AND kind!='poll-stop'", (topic,))
                 store.db.execute("UPDATE messages SET reaction_state='sent',reaction_desired=NULL WHERE topic=?", (topic,))
                 _save(store, request, dict(progress, phase='retired'))
     elif phase == 'retired':

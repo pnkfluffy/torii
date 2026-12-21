@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, patch
 from coordinator import control_api, extension, log, mcp
 from coordinator.store import Store
 from coordinator.mcp import tools_list
+from tests.mcp_authority_support import grant
 from tests.support import SETTLE
 
 
@@ -37,7 +38,7 @@ class CopiedMcpServer:
     def start(self):
         self.process = subprocess.Popen(
             [sys.executable, '-m', 'coordinator', '--state-dir', str(self.store.directory), 'mcp'],
-            cwd=self.root, env=dict(os.environ, PYTHONPATH=str(self.root)),
+            cwd=self.root, env=dict(os.environ, PYTHONPATH=str(self.root), **grant(self.store)),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
 
@@ -101,6 +102,8 @@ def retained_tool_arguments(folder):
         'keep_drop': {'id': 'missing'},
         'telegram_send': {'topic': '1:2', 'text': 'Report', 'task': 1, 'image': str(folder / 'image.png')},
         'events_post': {'topic': '1:2', 'text': 'Report'},
+        'events_notes': {'enabled': False},
+        'delegation_acks': {'enabled': False},
         'tasks_create': {'title': 'Build', 'secrets': 'SAMPLE_KEY'},
         'tasks_update': {'task': 999999, 'notes': 'Updated'},
         'tasks_link': {'task': 1, 'kind': 'related', 'to': 2},
@@ -300,13 +303,28 @@ class McpFreshCodeTests(unittest.TestCase):
         self.server.record_service(log.code_stamp(self.server.root))
         self.assert_probe('Unknown job (current code).')
 
+    def test_running_server_rechecks_authority_before_a_write(self):
+        store = self.server.store
+        task = store.task_create('1:2', 'Review')['id']
+        call = {'name': 'tasks_update', 'arguments': {'task': task, 'note': 'before retirement'}}
+        reply = self.server.request('tools/call', call)
+        self.assertFalse(reply['result']['isError'], reply)
+        with store.db:
+            store.put('coordinator_host', None)
+        call['arguments']['note'] = 'after retirement'
+        with self.assertRaisesRegex(AssertionError, 'closed stdout'):
+            self.server.request('tools/call', call)
+        self.assertNotEqual(self.server.process.wait(timeout=SETTLE), 0)
+        rows = store.db.execute('SELECT by,text FROM task_journal WHERE task=?', (task,))
+        self.assertEqual([tuple(row) for row in rows], [('coordinator:1:2', 'before retirement')])
+
     def test_topic_handler_stays_on_startup_code_until_service_matches(self):
         (self.server.root / 'coordinator' / 'topics.py').write_text('def broken(:\n')
         reply = self.server.request('tools/call', {'name': 'topic_create',
                                                  'arguments': {'name': 'Research', 'message': 1}})
         self.assertIn('result', reply, reply)
         self.assertTrue(reply['result']['isError'])
-        self.assertIn('scoped MCP tools', reply['result']['content'][0]['text'])
+        self.assertIn('must identify an owner message', reply['result']['content'][0]['text'])
 
     def test_c_pulled_code_waits_for_the_service_record(self):
         earlier = log.code_stamp(self.server.root)
@@ -468,12 +486,14 @@ class McpTests(unittest.TestCase):
             request = json.dumps({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {
                 'name': 'topic_create', 'arguments': {'name': 'Research', 'message': message}}}) + '\n'
             project = Path(__file__).resolve().parents[1]
-            response = mcp.current_code_response(store, project, request, 7, topic='-10042:2')
+            with patch.dict(os.environ, grant(store, 'coordinator:-10042:2')):
+                response = mcp.current_code_response(store, project, request, 7, topic='-10042:2')
             self.assertIn('result', response, response)
             self.assertFalse(response['result']['isError'], response)
             queued = store.db.execute('SELECT params FROM service_requests WHERE op=?', ('topic.create',)).fetchone()
             self.assertEqual(json.loads(queued['params'])['_topic'], '-10042:2')
-            response = mcp.current_code_response(store, project, request, 7, topic='-10042:3')
+            with patch.dict(os.environ, grant(store, 'coordinator:-10042:3')):
+                response = mcp.current_code_response(store, project, request, 7, topic='-10042:3')
             self.assertTrue(response['result']['isError'], response)
             self.assertIn('another channel', response['result']['content'][0]['text'])
 
@@ -625,6 +645,35 @@ class McpTests(unittest.TestCase):
         self.assertEqual(schema['properties']['as_document'], {'type': 'boolean'})
         self.assertNotIn('as_document', schema['required'])
 
+    def test_telegram_send_schema_takes_an_ordered_images_array(self):
+        tool = next(tool for tool in tools_list() if tool['name'] == 'telegram_send')
+        schema = tool['inputSchema']
+        images = schema['properties']['images']
+        self.assertEqual((images['type'], images['minItems'], images['maxItems']), ('array', 1, 10))
+        self.assertEqual(images['items'], {
+            'type': 'object', 'required': ['path'], 'additionalProperties': False,
+            'properties': {'path': {'type': 'string'}, 'cover': {'type': 'string'},
+                           'start_timestamp': {'type': 'integer', 'minimum': 0}}})
+        self.assertIn('start_timestamp in seconds', images['description'])
+        self.assertEqual(schema['required'], ['topic', 'text'])
+        self.assertNotIn('outbox_resolve', {tool['name'] for tool in tools_list()})
+
+    def test_telegram_send_tool_queues_an_album_from_a_native_array(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(Path(root))
+            self.addCleanup(store.close)
+            with store.db:
+                store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:2',1,2,'test',?,1)", (root,))
+                store.put('owner', 1)
+                store.put('group', 1)
+            for name in ('a.png', 'b.png'):
+                (Path(root) / name).write_bytes(b'png')
+            images = [{'path': str(Path(root) / 'a.png')}, {'path': str(Path(root) / 'b.png')}]
+            result = mcp.dispatch(store, {'method': 'tools/call', 'params': {
+                'name': 'telegram_send', 'arguments': {'topic': '1:2', 'text': 'Pair', 'images': images}}}, topic='1:2')
+            self.assertFalse(result['isError'], result)
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM outbox_media').fetchone()[0], 2)
+
     def test_worktree_create_schema_accepts_optional_base_branch(self):
         tool = next(tool for tool in tools_list() if tool['name'] == 'worktree_create')
         schema = tool['inputSchema']
@@ -637,6 +686,7 @@ class McpTests(unittest.TestCase):
             with store.db:
                 store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:2',1,2,'test','',1)")
             message = store.message_save('1:2', 'owner', 'Build it')['id']
+            authority = grant(store)
             store.close()
             requests = [
                 {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
@@ -650,7 +700,7 @@ class McpTests(unittest.TestCase):
                  'params': {'name': 'tasks_list', 'arguments': {'topic': '1:2'}}},
             ]
             process = subprocess.run([sys.executable, '-m', 'coordinator', '--state-dir', root, 'mcp'],
-                                     input=''.join(json.dumps(row) + '\n' for row in requests),
+                                     input=''.join(json.dumps(row) + '\n' for row in requests), env=dict(os.environ, **authority),
                                      capture_output=True, text=True, timeout=3 * SETTLE)
             self.assertEqual(process.returncode, 0, process.stderr)
             replies = [json.loads(line) for line in process.stdout.splitlines()]
@@ -668,9 +718,12 @@ class McpSchemaTests(unittest.TestCase):
         tool = next(tool for tool in tools_list() if tool['name'] == 'tasks_wait')
         schema = tool['inputSchema']
         self.assertEqual(set(schema['properties']), {
-            'task', 'topic', 'kind', 'ask', 'job', 'on', 'at', 'key', 'buttons',
-            'pr', 'until', 'commit', 'signal', 'next', 'watch',
+            'task', 'topic', 'kind', 'ask', 'job', 'on', 'at', 'every', 'key', 'buttons', 'force_reply',
+            'pr', 'until', 'commit', 'signal', 'next', 'watch', 'poll',
         })
+        self.assertEqual(schema['properties']['every'], {'type': 'string'})
+        self.assertNotIn('every', schema['required'])
+        self.assertIn('every: repeat a chat-level time wait', tool['description'])
         self.assertFalse(schema['additionalProperties'])
 
     def test_tasks_update_lists_optional_note(self):
@@ -744,6 +797,9 @@ class OpenCodePickTests(unittest.TestCase):
         self.assertEqual(mcp.input_schema(control_api.BY_ID['effort.parent'])['properties']['provider']['enum'], ['claude', 'codex'])
         self.assertEqual(tools['workers_spawn']['inputSchema']['properties']['provider']['enum'],
                          ['claude', 'codex', 'opencode', 'antigravity'])
+        for name in ('workers_spawn', 'model_parent', 'topic_create'):
+            self.assertEqual(tools[name]['inputSchema']['properties']['effort']['enum'],
+                             ['low', 'medium', 'high', 'xhigh', 'max', 'persistent'])
         self.assertNotIn('topic_bind', tools)
 
     def test_topic_create_opencode_writes_pick_and_rules(self):
@@ -835,10 +891,11 @@ class ToolSetTests(unittest.TestCase):
             'accounts_list', 'account_current', 'account_show', 'policy_show', 'projects_list',
             'secret_ask', 'secret_list', 'secret_rotate', 'secret_revoke', 'problems_list', 'problems_summary',
             'tasks_stale', 'account_use', 'accounts_claude_auto', 'account_redeem', 'topic_create', 'topic_close', 'model_parent', 'policy_chat',
-            'tasks_wait', 'pending_list', 'pending_fire', 'pending_cancel', 'open_list', 'open_dismiss', 'events_post', 'decisions_search',
+            'tasks_wait', 'pending_list', 'pending_fire', 'pending_cancel', 'open_list', 'open_dismiss', 'events_post', 'events_notes',
+            'delegation_acks', 'decisions_search',
             'loadout_show', 'loadout_swap', 'loadout_unswap'}
             | ({'trash_move'} if extension.available('trash_move') else set()))
-        self.assertEqual(len(names), 50 + extension.available('trash_move'))
+        self.assertEqual(len(names), 52 + extension.available('trash_move'))
         for op_id in mcp.READ_OPS:
             self.assertEqual(control_api.BY_ID[op_id].kind, control_api.READ)
 
@@ -862,6 +919,30 @@ class ToolSetTests(unittest.TestCase):
         reply = self.call('policy_show', {})
         self.assertIn('- Use one worker.', reply['content'][0]['text'])
 
+    def test_delegation_acks_needs_only_enabled_and_updates_status(self):
+        tool = next(item for item in tools_list(self.store) if item['name'] == 'delegation_acks')
+        self.assertEqual(tool['inputSchema']['required'], ['enabled'])
+        self.assertEqual(tool['inputSchema']['properties'], {'enabled': {'type': 'boolean'}})
+        self.assertIn('Delegation acks: on', self.call('settings_show', {'topic': '1:2'})['content'][0]['text'])
+        for enabled, label in ((False, 'off'), (True, 'on')):
+            self.assertFalse(self.call('delegation_acks', {'enabled': enabled})['isError'])
+            status = self.call('settings_show', {'topic': '1:2'})
+            self.assertIn('Delegation acks: ' + label, status['content'][0]['text'])
+
+    def test_events_notes_tool_toggles_without_owner_message_and_updates_settings_show(self):
+        tool = next(item for item in mcp.dispatch(self.store, {'method': 'tools/list'})['tools'] if item['name'] == 'events_notes')
+        self.assertEqual(tool['inputSchema']['required'], ['enabled'])
+        self.assertEqual(set(tool['inputSchema']['properties']), {'enabled'})
+        self.assertIn('Event notes: off', self.call('settings_show', {'topic': '1:2'})['content'][0]['text'])
+        on = self.call('events_notes', {'enabled': True})
+        self.assertFalse(on['isError'])
+        self.assertIs(self.store.get('event_notes'), True)
+        self.assertIn('Event notes: on', self.call('settings_show', {'topic': '1:2'})['content'][0]['text'])
+        off = self.call('events_notes', {'enabled': False})
+        self.assertFalse(off['isError'])
+        self.assertIs(self.store.get('event_notes'), False)
+        self.assertIn('Event notes: off', self.call('settings_show', {'topic': '1:2'})['content'][0]['text'])
+
     def test_owner_only_ops_are_not_callable_through_mcp(self):
         from coordinator.policy import personal_path
         before = personal_path(self.store).read_bytes()
@@ -878,7 +959,7 @@ class ToolSetTests(unittest.TestCase):
 
     def test_read_views_and_workers_get_answer_through_mcp(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        spawned = self.call('workers_spawn', {'task': task['id'], 'kind': 'design', 'prompt': 'Go'})
+        spawned = self.call('workers_spawn', {'task': task['id'], 'kind': 'design', 'reason': 'UI design', 'prompt': 'Go'})
         self.assertFalse(spawned['isError'])
         worker = json.loads(spawned['content'][0]['text'].split('\n', 1)[1])['worker']
         got = self.call('workers_get', {'worker': worker})
@@ -928,7 +1009,7 @@ class ToolSetTests(unittest.TestCase):
     def test_refused_mcp_writes_are_kept_in_cli_calls_and_problems_without_arguments(self):
         refused = self.tool('tasks_create', {'title': 'Plan PRIVATE-PROMPT-BODY'})
         self.assertTrue(refused['isError'])
-        spawned = self.tool('workers_spawn', {'task': 999, 'kind': 'design', 'prompt': 'PRIVATE-PROMPT-BODY'})
+        spawned = self.tool('workers_spawn', {'task': 999, 'kind': 'design', 'reason': 'UI design', 'prompt': 'PRIVATE-PROMPT-BODY'})
         self.assertTrue(spawned['isError'])
         calls, found = self.audit()
         self.assertEqual(calls, [('tasks.create', 'refused', 'mcp', '1:2'), ('workers.spawn', 'refused', 'mcp', '1:2')])
@@ -945,6 +1026,28 @@ class ToolSetTests(unittest.TestCase):
         for name in ('tasks_list', 'settings_show', 'problems_list'):
             self.assertFalse(self.tool(name, {})['isError'], name)
         self.assertEqual(self.audit(), ([('tasks.create', 'done', 'mcp', '1:2')], []))
+
+    def test_tasks_wait_every_through_mcp(self):
+        at = '2030-01-01T00:05:00Z'
+        armed = self.tool('tasks_wait', {'topic': '1:2', 'kind': 'time', 'ask': 'Daily audit', 'at': at, 'every': '1d'})
+        self.assertFalse(armed['isError'], armed)
+        wait_id = json.loads(armed['content'][0]['text'].rsplit('\n', 1)[1])['id']
+        repeated = self.tool('tasks_wait', {'topic': '1:2', 'kind': 'time', 'ask': 'Daily audit', 'at': at, 'every': '1d'})
+        self.assertFalse(repeated['isError'], repeated)
+        self.assertEqual(json.loads(repeated['content'][0]['text'].rsplit('\n', 1)[1])['id'], wait_id)
+        listed = self.tool('pending_list', {'topic': '1:2'})
+        self.assertFalse(listed['isError'], listed)
+        summary, payload = listed['content'][0]['text'].rsplit('\n', 1)
+        self.assertIn('Repeats every 1d, next 2030-01-01T00:05:00+00:00.', summary)
+        data = json.loads(payload)
+        self.assertEqual(len(data['waits']), 1)
+        self.assertEqual(data['waits'][0]['detail'], {
+            'at': '2030-01-01T00:05:00+00:00', 'every': 86400,
+            'anchor': '2030-01-01T00:05:00+00:00', 'series': wait_id})
+        task = self.store.task_create('1:2', 'Build')
+        refused = self.tool('tasks_wait', {'task': task['id'], 'kind': 'time', 'ask': 'Job repeat', 'at': at, 'every': '1d'})
+        self.assertTrue(refused['isError'], refused)
+        self.assertIn('A recurring wait is chat-level: give topic, not task.', refused['content'][0]['text'])
 
 class McpLaunchTests(unittest.TestCase):
     """Each provider starts the torii MCP server from this checkout, whatever its working directory is."""
@@ -971,6 +1074,7 @@ class McpLaunchTests(unittest.TestCase):
             self.addCleanup(store.close)
             env = {name: value for name, value in os.environ.items() if name != 'PYTHONPATH'}
             env['PYTHONPYCACHEPREFIX'] = str(Path(directory) / 'bytecode')
+            env.update(grant(store, 'coordinator:home'))
             request = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}) + '\n'
             for provider, server in self.launches(store).items():
                 with self.subTest(provider=provider):
@@ -1034,7 +1138,8 @@ class CrossChatWriteTests(unittest.TestCase):
             'pending_fire': {'wait': ids['wait'], 'message': ids['message']},
             'pending_cancel': {'wait': ids['spare'], 'reason': 'Not needed'},
             'worktree_create': {'task': ids['task']},
-            'workers_spawn': {'task': ids['task'], 'provider': 'claude', 'prompt': 'Go', 'message': ids['message']},
+            'workers_spawn': {'task': ids['task'],
+                              'kind': 'general', 'provider': 'claude', 'prompt': 'Go', 'message': ids['message']},
             'workers_steer': {'worker': ids['worker'], 'prompt': 'Also this'},
             'workers_stop': {'worker': ids['worker']},
             'workers_goal': {'worker': ids['worker'], 'condition': 'Tests pass'},

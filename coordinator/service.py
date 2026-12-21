@@ -8,10 +8,12 @@ import os
 import logging
 import sqlite3
 import time
+import weakref
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
-from . import chat_action, intake, problems, parent, parent_state, sweeps
+from . import (albums, buttons, chat_action, intake, job_card, outbox_files, polls, problems, parent, parent_state,
+               stream_delivery, stream_stops, sweeps)
 from .accounts import AccountBroker, DEFAULT_ACCOUNTS
 from .adapters import CAPS
 from .codex_accounts import CodexBroker, limit_windows, monitor_codex_accounts
@@ -19,8 +21,10 @@ from .control_api import BRIEF_LIMIT, WORKER_PROVIDERS
 from .envelopes import FILL_START, waiting_secrets
 from .failures import internal_detail
 from .media import MediaError, TranscriptionSlots, attachment_instructions, is_audio, prepare_attachments, prepare_transcripts
+from .parent_replies import wait_until
 from .policy import COORDINATOR_MODEL, chat_policy
 from .providers import ProviderRunner
+from .rich_reports import rescrub_note
 from .session import AccountsUnavailable, CoordinatorSession, message_tag, message_uuid
 from .signin import SignIns
 from .telegram import ImageUnavailable, TelegramError
@@ -57,6 +61,7 @@ LOOP_ESSENTIAL = {
     'poll': True,
     'deliver': True,
     'uploads': True,
+    'stream_cleanup': True,
     'updates': True,
     'accounts': True,
     'codex_accounts': True,
@@ -122,6 +127,7 @@ async def pause(wake, seconds):
 
 
 SHUTDOWN_SECONDS = 15
+SHUTDOWN_RESERVE_SECONDS = 5
 RESTART_DEADLINE_SECONDS = 30
 CONSUMED_FLUSH_SECONDS = 2
 
@@ -134,8 +140,11 @@ class _TaskFailed(RuntimeError):
     """A supervised loop exhausted its restart attempts."""
 
 
+RECHECK_OWNER_MARKS = weakref.WeakKeyDictionary()
+
 class Service:
     setup_accounts_task: Optional[asyncio.Task] = None
+    stopping: Optional[Tuple[float, int]] = None
 
     def __init__(self, store, telegram, runner, project_root: Path, pair_only=False,
                  coordinator_model=None, session_factory=None, vault=None, *, code=None):
@@ -153,6 +162,8 @@ class Service:
         self.pair_only = pair_only
         self.coordinator_model = coordinator_model or COORDINATOR_MODEL
         self.session_factory = session_factory or parent.start
+        self.stream_observer = None
+        self.turn_stops = set()
         self.sessions = {}
         self.wound_down = set()
         self.parent_retry = {}
@@ -162,6 +173,8 @@ class Service:
         self.restart_reason = None
         self._delivery_lanes = None
         self.delivering = {}
+        self.stream_cleaning = set()
+        self.accepted = {}
         self.callback_tasks = set()
         self.on_restart = None
         self.feed_tasks = {}
@@ -258,6 +271,8 @@ class Service:
                      if task.get_name() == name and not task.done()), None)
         if task is None:
             task = asyncio.create_task(parent.retry_paused(self.store, pause_key), name=name)
+            RECHECK_OWNER_MARKS[task] = self.store.db.execute(
+                "SELECT coalesce(max(id),0) FROM messages WHERE kind='owner'").fetchone()[0]
             task.add_done_callback(lambda _: self.wake('feed').set())
         self.parent_rechecks[topic] = task
         await asyncio.wait({task}, timeout=PARENT_RECHECK_WAIT)
@@ -343,6 +358,10 @@ class Service:
             text = ('The main chat is paused: ChatGPT account %s is signed out or turned off. '
                     'Add it again or pick another account with /accounts. Your messages are saved.') % (
                     self.codex_accounts.label(error.alias))
+        elif error.model:
+            reason = 'model_unavailable'
+            text = ('The main chat is paused: no account offers %s, and no other agent of its queue can take it now. '
+                    'Choose another model. Your saved messages resume then.') % error.model
         elif error.provider == 'codex' and self.codex_accounts.exhausted(error.alias, parent=True):
             reason = 'out_of_usage'
             text = ('The main chat is paused: ChatGPT account %s is out of usage%s. ') % (
@@ -375,7 +394,10 @@ class Service:
             now = time.time()
             self.store.put(key + '_retry_at', error.reset_at if error.reset_at and error.reset_at > now else now + 60)
             owner_key = self.session_key(topic) + '_pause_owner'
-            if not same_wait or self.store.get(owner_key) is None:
+            seen = self.store.get(owner_key)
+            if error.provider in CAPS and CAPS[error.provider].usage_source == 'acp':
+                self.store.put(owner_key, seen or 0)
+            elif not same_wait or seen is None:
                 self.store.put(owner_key, self.parent_owner_cursor(topic))
             if not same_wait:
                 problems.record(self.store, 'accounts', 'unavailable', 'coordinator provider=%s reset_at=%s' % (
@@ -429,15 +451,16 @@ class Service:
                           self.parent_pause_unknown_reset(*identity[:2]))
         retry_pause = recheck is not None or owner_retry or periodic_retry
         if retry_pause and recheck is None:
-            with self.store.db:
-                if owner_retry and self.parent_pause_unknown_reset(*identity[:2]):
-                    from . import opencode_subscription
+            if owner_retry and self.parent_pause_unknown_reset(*identity[:2]):
+                from . import opencode_subscription
+                with self.store.db:
                     opencode_subscription.request_credit_probe(self.store, identity[1])
-                self.store.put(owner_key, owner)
-                self.store.put(pause_key + '_retry_at', None)
             if not await self.parent_recheck(topic, pause_key, identity[0]):
                 return None
         if retry_pause:
+            with self.store.db:
+                self.store.put(owner_key, min(self.parent_owner_cursor(topic), RECHECK_OWNER_MARKS[self.parent_rechecks[topic]]))
+                self.store.put(pause_key + '_retry_at', None)
             retry_at = None
         if enabled and retry_at and retry_at > time.time() and not self.parent_available(topic):
             self.paused_topic(topic, pause_key)
@@ -452,8 +475,9 @@ class Service:
         try:
             if retry_pause:
                 self.parent_rechecks.pop(topic).result()
+            observed = {'observer': self.stream_observer} if self.stream_observer else {}
             session = await self.session_factory(self.store, self.runner, self.project_root,
-                                                 model, instructions, topic=topic)
+                                                 model, instructions, topic=topic, **observed)
         except Exception as error:
             if not enabled:
                 from .host import HostClient
@@ -497,7 +521,11 @@ class Service:
             session.usage_policy = chat_policy(self.store, key)
         fallback = getattr(session, 'resume_failed', False)
         switched = getattr(session, 'switched', False)
+        renewed = getattr(session, 'renewed', False)
         self.sessions[topic] = session
+        stream_stops.reconcile(self.store, getattr(session, 'key', None))
+        if stream_stops.holding(self.store, getattr(session, 'host_id', None)):
+            stream_stops.wake(self, session.host_id)
         self.wound_down.discard(topic)
         self.parent_retry.pop(topic, None)
         self.last_turn[topic] = time.monotonic()
@@ -507,20 +535,24 @@ class Service:
             (topic,))])
         from . import opencode_recovery
         recovery = opencode_recovery.state(self.store, key) if getattr(session, 'provider', None) == 'opencode' else {}
-        if recovery:
+        stranded = recovery.get('phase') == 'retry' and self.store.db.execute(
+            "SELECT 1 FROM messages WHERE topic=? AND delivered='uncertain'", (topic,)).fetchone()
+        if recovery and not stranded:
             if recovery.get('phase') == 'catchup' and recovery.get('notice'):
                 self.restart_messages[topic] = recovery['notice']
         elif (resumed and not fallback and not switched and not rotated and not idle and
                 getattr(getattr(session, 'process', None), 'returncode', None) is None):
             self.queue_restart_notice(topic)
-        elif fallback or switched or (not resumed and topic != self.home_topic()):
+        elif fallback or switched or renewed or (not resumed and topic != self.home_topic()):
             tasks = self.store.tasks_list(status='open', topic=None if topic == self.home_topic() else topic)
             recent = [dict(row) for row in self.store.db.execute(
                 "SELECT id,kind,text,created,updated,telegram_message,delivered "
                 "FROM messages WHERE topic=? AND kind!='restarted' AND delivered!='pending' "
                 "AND (receipt IS NULL OR receipt!='superseded') "
                 "ORDER BY id DESC LIMIT 5", (topic,))]
-            inspect = [item for item in recent if (fallback or switched) and item['kind'] == 'owner'
+            stopped = stream_stops.fenced(self.store, [item['id'] for item in recent])
+            recent = [item for item in recent if item['id'] not in stopped]
+            inspect = [item for item in recent if (fallback or switched or renewed) and item['kind'] == 'owner'
                        and item['delivered'] == 'uncertain' and not parent_state.owner_replied(self.store, topic, item)]
             messages = []
             for item in reversed(recent):
@@ -546,12 +578,12 @@ class Service:
                 messages.pop(0)
                 encoded = json.dumps(messages)
             prefix = preface + 'Channel continuity: Open jobs: '
-            suffix = (' Reply status shows linked replies and same-chat sends after the message; '
+            suffix = (' Reply status shows quoted replies and turns that finished; '
                       'check job notes before redoing anything. Recent messages: ' + encoded)
             summary = parent_state.jobs_summary(
                 self.store, tasks, parent_state.RESTART_NOTICE_CHARS - len(prefix) - len(suffix))
             self.replace_notice(topic, prefix + summary + suffix if preface or tasks or recent else None,
-                                notice_rows=[(item['id'], item['updated']) for item in inspect])
+                                notice_rows=[item['id'] for item in inspect])
             if switched:
                 with self.store.db:
                     reason = change['reason']
@@ -586,11 +618,13 @@ class Service:
         uncertain = []
         if not recovery_uncertain:
             uncertain = [dict(row) for row in self.store.db.execute(
-                "SELECT id,kind,text,updated FROM messages WHERE topic=? AND delivered='uncertain' "
+                "SELECT id,kind,text FROM messages WHERE topic=? AND delivered='uncertain' "
                 "AND kind NOT IN ('restarted','secret_filled') ORDER BY id", (topic,)) if row['id'] not in protected]
+            held = stream_stops.fenced(self.store, [row['id'] for row in uncertain])
+            uncertain = [row for row in uncertain if row['id'] not in held]
         tasks = self.store.tasks_list(status='open', topic=None if topic == self.home_topic() else topic)
         self.replace_notice(topic, CoordinatorSession.restarted_prompt(tasks, uncertain, store=self.store),
-                            notice_rows=[(row['id'], row['updated']) for row in uncertain])
+                            notice_rows=[row['id'] for row in uncertain])
 
     def replace_notice(self, topic, text, *, notice_rows=()):
         """Retire this topic's unsent notices, then queue the new one, so a parent never reads older state last."""
@@ -599,6 +633,7 @@ class Service:
                                   "WHERE topic=? AND kind='restarted' AND delivered='pending'", (time.time(), topic))
             if text:
                 self.restart_messages[topic] = self.store.message_save(topic, 'restarted', text, notice_rows=notice_rows)['id']
+                parent_state.save_restart_notice(self.store, self.session_key(topic), self.restart_messages[topic], notice_rows)
 
     def confirm_from_transcript(self, topic, session):
         path = getattr(session, 'transcript_path', None)
@@ -614,19 +649,31 @@ class Service:
         logger.info('uncertain messages confirmed from transcript confirmed=%s remaining=%s',
                     len(found), len(rows) - len(found))
 
+    def _has_audio(self, row):
+        if row['kind'] not in ('owner', 'forwarded') or not row['images']:
+            return False
+        if row['id'] in self.audio_tasks:
+            return True
+        return any(is_audio(dict(item)) for item in self.store.db.execute(
+            'SELECT * FROM attachments WHERE topic=? AND message=?', (row['topic'], row['telegram_message'])))
+
+    def _audio_waiting(self, row):
+        if not self._has_audio(row):
+            return False
+        if (row['prepare_retry_at'] or 0) > time.time():
+            return True
+        audio = self.start_audio(row)
+        return audio is not None and not audio.done()
+
     def start_audio(self, row):
-        if (row['kind'] not in ('owner', 'forwarded') or not row['images']
-                or (row['prepare_retry_at'] or 0) > time.time()):
-            return None
         if row['id'] in self.audio_tasks:
             return self.audio_tasks[row['id']]
-        attachments = self.store.db.execute('SELECT * FROM attachments WHERE topic=? AND message=?',
-                                            (row['topic'], row['telegram_message'])).fetchall()
-        if not any(is_audio(dict(attachment)) for attachment in attachments):
+        if (row['prepare_retry_at'] or 0) > time.time() or not self._has_audio(row):
             return None
         if self.audio_slots is None:
             self.audio_slots = TranscriptionSlots()
         task = asyncio.create_task(self._prepare_audio(row))
+        task.add_done_callback(lambda _: self.wake('feed').set())
         self.audio_tasks[row['id']] = task
         return task
 
@@ -691,6 +738,7 @@ class Service:
                 self.store.db.execute('UPDATE messages SET prepare_failures=?,prepare_retry_at=? WHERE id=?',
                                       (failures, retry_at, message))
                 return retry_at
+            self.store.uncover_lapsed_notice_rows()
             self.store.db.execute("""UPDATE messages SET delivered='uncertain',receipt='prepare_failed',
                 prepare_failures=?,prepare_retry_at=NULL,updated=? WHERE id=?""", (failures, now, message))
             if problems.record(self.store, 'coordinator', 'prepare-failed',
@@ -705,12 +753,13 @@ class Service:
         return None
 
     async def _prepare_with_retry(self, row, session, batch=False):
+        audio_row = self._has_audio(row)
         needs_reset = bool(row['prepare_failures'])
         retry_at = row['prepare_retry_at']
         while True:
             delay = retry_at - time.time() if retry_at is not None else 0
             if delay > 0:
-                if not batch:
+                if not batch or audio_row:
                     return PREPARATION_DEFERRED
                 await asyncio.sleep(delay)
                 continue
@@ -726,6 +775,8 @@ class Service:
                 audio = self.audio_tasks.get(row['id'])
                 if audio is not None and audio.done():
                     del self.audio_tasks[row['id']]
+                if audio_row:
+                    return PREPARATION_DEFERRED
             else:
                 if prompt is not None and needs_reset:
                     with self.store.db:
@@ -744,11 +795,10 @@ class Service:
             current_policy = chat_policy(self.store, session.key)
             if getattr(session, 'usage_policy', None) != current_policy:
                 prompt += '\n\nCurrent usage policy:\n' + current_policy
-            receipt = await session.send(message_uuid(row['id']), prompt, row_id=row['id'])
+            receipt = ('closed' if stream_stops.holding(self.store, getattr(session, 'host_id', None)) else
+                       await session.send(message_uuid(row['id']), prompt, row_id=row['id']))
             if getattr(session, 'rejected', False) and receipt != 'closed':
-                if batch is None:
-                    return 'closed'
-                receipt = 'closed'
+                return 'closed'
             if receipt == 'closed':
                 with self.store.db:
                     self.store.db.executemany(
@@ -798,9 +848,19 @@ class Service:
         if not prepared:
             return
         pending = {row['id']: row for row in self.store.reconcile_message_batches()}
-        prepared = [(pending[row['id']], text) for row, text in prepared if row['id'] in pending]
-        if not prepared:
+        fresh = []
+        for row, text in prepared:
+            current = pending.get(row['id'])
+            if current is None:
+                continue
+            if current['text'] != row['text']:
+                text = await self._prepare_message(current, session, batch=True)
+                if not isinstance(text, str):
+                    continue
+            fresh.append((current, text))
+        if not fresh:
             return
+        prepared = fresh
         batch = [row for row, text in prepared]
         anchor = batch[0].get('batch_id') or batch[0]['id']
         first = next((row for row in batch if row['id'] == anchor), batch[0])
@@ -823,7 +883,7 @@ class Service:
         started = False
         for topic in topics:
             session = await self.start_session(topic)
-            if session is None:
+            if session is None or stream_stops.holding(self.store, getattr(session, 'host_id', None)):
                 continue
             provider = getattr(session, 'provider', None)
             acp = provider in ACP_PARENTS
@@ -850,6 +910,11 @@ class Service:
                 continue
             rows = [row for row in self.store.reconcile_message_batches()
                     if destination(row) == topic and row['id'] not in self.feed_tasks]
+            waiting = {row['id'] for row in rows if self._audio_waiting(row)}
+            if waiting:
+                waiting_batches = {row['batch_id'] for row in rows
+                                   if row['id'] in waiting and row.get('batch_id') is not None}
+                rows = [row for row in rows if row['id'] not in waiting and row.get('batch_id') not in waiting_batches]
             if retrying:
                 rows = [row for row in rows if row['id'] in retrying]
             if provider == 'opencode':
@@ -869,7 +934,7 @@ class Service:
             self.feed_task_topics[task] = topic
             for row in rows:
                 self.feed_tasks[row['id']] = task
-            if any(row['kind'] in ('owner', 'forwarded') and row['images'] for row in rows):
+            if any(row['kind'] in ('owner', 'forwarded') and row['images'] and not self._has_audio(row) for row in rows):
                 self.attachment_barriers[topic] = task
             started = True
         return started
@@ -920,6 +985,7 @@ class Service:
                                                    (message_id,)).fetchone()[0] == topic)):
                 session.relaunch(refresh=True)
             elif ((parent_state.effective_agent(self.store, self.session_key(topic))['selection'] or
+                   self.store.get(self.session_key(topic) + '_new') or
                    (self.store.get(self.session_key(topic) + '_host') or {}).get('provider', 'claude') != 'claude' or
                    (self.store.get(self.session_key(topic) + '_host') or {}).get('picked')) and
                   parent_state.selection_changed(session) and session.idle() and
@@ -1116,6 +1182,8 @@ class Service:
         requests = self.store.service_requests_pending()
         settled = False
         for request in requests:
+            if self.stopping is not None:
+                break
             params = json.loads(request['params'])
             op = request['op']
             if op == '_cleanup.sessions':
@@ -1203,6 +1271,7 @@ class Service:
                 continue
             worker_id = params.get('worker')
             worker = self.workers.get(worker_id)
+            actor = params.get('_actor', 'owner')
             if op != 'workers.stop' and worker_id in self.control_tasks:
                 continue
             if not worker or worker['task'] is None:
@@ -1240,7 +1309,7 @@ class Service:
                         elif op == 'workers.stop':
                             self.store.worker_complete(worker['id'], {'success': False,
                                 'session_id': worker['session'], 'failure_code': 'owner_stopped',
-                                'error': 'The owner stopped this worker.'}, 'interrupted')
+                                'error': f'The {actor} stopped this worker.'}, 'interrupted')
                         self.store.service_request_settle(request['id'], 'done')
                         settled = True
                         continue
@@ -1256,7 +1325,7 @@ class Service:
                     continue
                 self.store.service_request_settle(request['id'], 'sending')
                 try:
-                    deferred = await self.workers.stop(worker['id'])
+                    deferred = await self.workers.stop(worker['id'], actor)
                 except (OSError, RuntimeError) as error:
                     problems.record(self.store, 'worker', 'stop-failed', internal_detail(error), topic=worker['topic'],
                                     task=worker['task'], worker=worker['id'])
@@ -1395,7 +1464,7 @@ class Service:
             self.store.service_request_settle(request_id, 'done', {'text': text})
 
     async def controls(self):
-        while True:
+        while self.stopping is None:
             if not await self.controls_once():
                 await asyncio.sleep(0.5)
 
@@ -1439,55 +1508,107 @@ class Service:
         async with self.delivery_lane(media):
             if self.restart_reason is not None:
                 return False
-            row = self.store.pending_delivery(media, self.delivering.values())
-            if not row:
+            if not (row := self.store.pending_delivery(media, stream_delivery.busy(self))):
                 return False
             self.delivering[media] = row['topic']
+            sending = asyncio.ensure_future(self.send_row(row))
             try:
-                await self.send_row(row)
+                await asyncio.shield(sending)
+            except asyncio.CancelledError:
+                await asyncio.wait({sending})
+                raise
             finally:
                 del self.delivering[media]
                 self.wake('deliver').set()
             return True
 
     async def send_row(self, row):
+        from .control_api import Refused, resolve_image
+        if not row.get('image') and not row['text'].strip():
+            return self.store.retire_text(row, 'empty-text')
+        media = albums.manifest(self.store, row['id']) if row.get('image') else []
+        if media:
+            row['media'] = media
+        poll = polls.intent(self.store, row)
+        if poll:
+            row['poll'] = poll
         if (row.get('image') and row.get('image_source') and row.get('upload_error') is None
                 and self.extension.telegram_upload_timeout() is not None):
             row['upload_error'] = 'pending'
-        upload = row.get('upload_error') is not None
+        upload = row.get('upload_error') is not None or bool(media)
+        guarded = media or poll or stream_delivery.guarded(row)
+        key = (row['id'], outbox_files.fingerprint(row, media or None))
+        jobs_edit = job_card.is_edit(row)
+        finished_card = buttons.finished(row.get('reply_markup'))
         wait_card = row['kind'] in ('wait-ask', 'owner-waiting')
         if wait_card:
             with self.store.db:
                 self.store.put('wait_sending:' + str(row['id']), True)
         try:
-            if row.get('image'):
-                from .control_api import Refused, resolve_image
-                try:
-                    resolve_image(self.store, row['image'])
-                except Refused as refusal:
-                    problems.record(self.store, 'outbox', 'image-unavailable', 'outbox=%s %s' % (row['id'], refusal),
-                                    topic=row['topic'])
-                    if upload:
-                        self.store.refuse_upload(row, str(refusal))
-                    else:
-                        self.store.image_unavailable(row['id'])
-                    return
-            result = await self.telegram.send(row)
-            self.store.delivered(row['id'], result['message_id'])
-        except ImageUnavailable:
-            problems.record(self.store, 'outbox', 'image-unavailable', 'outbox=%s file missing' % row['id'],
-                            topic=row['topic'])
+            if key in self.accepted:
+                return outbox_files.record_accepted(self.store, self.accepted, key)
+            outbound = dict(row)
+            if row['kind'] == 'local-note':
+                scrubbed = rescrub_note(self.store, row['text'])
+                if scrubbed is None:
+                    return self.store.retire_text(row, 'note-unscrubbed')
+                outbound = dict(row, text=scrubbed)
+            if jobs_edit and not job_card.current(self.store, row):
+                return job_card.retire(self.store, row)
+            if (guarded or row.get('stream') == 'edit') and albums.unknown(self.store, row):
+                return albums.hold(self.store, row)
+            refusal = poll and polls.problem(self.store, poll['question'], poll['options'], live=True)
+            if refusal:
+                return polls.refuse(self.store, row, refusal)
+            for path in albums.files(row):
+                resolve_image(self.store, path)
+            if outbound.get('reply_markup'):
+                outbound['reply_markup'] = buttons.deliverable(self.store, outbound)
+            if guarded:
+                forum = self.store.get('group_is_forum', False)
+                albums.attempt(self.store, row)
+            elif not stream_delivery.dispatching(self.store, row):
+                return
+            result = await self.telegram.send(outbound)
+            self.accepted[key] = (albums.message_ids(result, row, forum=forum) if media else
+                                  polls.accepted(result, outbound, forum) if poll else
+                                  stream_delivery.message_id(result, row, forum) if guarded else result['message_id'])
+            outbox_files.record_accepted(self.store, self.accepted, key, receipt=True)
+            stream_delivery.landed(self.store, row)
+        except albums.Malformed as error:
+            albums.hold(self.store, row, error.ids)
+        except (ImageUnavailable, Refused) as error:
+            problems.record(self.store, 'outbox', 'image-unavailable',
+                            'outbox=%s %s' % (row['id'], str(error) or 'file missing'), topic=row['topic'])
             if upload:
-                self.store.refuse_upload(row, 'Image file is unavailable.')
+                self.store.refuse_upload(row, str(error) or 'Image file is unavailable.')
             else:
                 self.store.image_unavailable(row['id'])
         except TelegramError as error:
-            if row.get('edit_message') and error.code == 400:
+            client_error = isinstance(error.code, int) and 400 <= error.code < 500
+            permanent = client_error and error.code not in (408, 425, 429)
+            image_error = str(error.code).startswith(('image-', 'protected-image-'))
+            if row['kind'] == 'poll-stop' and permanent:
+                return self.store.retire_text(row, 'telegram=%s' % error.code)
+            reason = error.reason if error.code == 400 or not (poll or row['kind'] == 'poll-stop') else None
+            if guarded and (not (client_error or image_error) or (poll or not media) and error.code == 408):
+                return albums.hold(self.store, row)
+            if stream_delivery.failed(self.store, row, error):
+                return
+            if guarded:
+                if poll and error.code != 429 and reason not in ('thread_not_found', 'topics_off', 'reply_markup_invalid'):
+                    return polls.refuse(self.store, row, polls.TELEGRAM % (error.reason or error.code), 'telegram')
+                albums.clear(self.store, row['id'])
+            if jobs_edit and error.code in (400, 403, 404):
+                return job_card.retire(self.store, row)
+            if row.get('edit_message') and error.message_rejected and finished_card:
+                return self.store.retire_text(row, 'finished-card-edit-failed')
+            if row.get('edit_message') and error.message_rejected:
                 problems.record(self.store, 'outbox', 'edit-failed', 'outbox=%s reason=%s' % (row['id'], error.reason),
                                 topic=row['topic'])
                 self.store.edit_failed(row['id'])
                 return
-            if error.reason in ('thread_not_found', 'topics_off'):
+            if reason in ('thread_not_found', 'topics_off'):
                 from .setup_flow import topic_unreachable
                 with self.store.db:
                     redirected = topic_unreachable(self.store, row, error.reason)
@@ -1496,19 +1617,23 @@ class Service:
                 self.wake('group_setup').set()
                 if redirected:
                     return
-            if row.get('reply_markup') and error.code == 400 and (not upload or error.reason == 'reply_markup_invalid'):
+            if row.get('reply_markup') and error.message_rejected and (not upload or error.reason == 'reply_markup_invalid'):
                 with self.store.db:
                     self.store.db.execute('UPDATE outbox SET reply_markup=NULL WHERE id=?', (row['id'],))
                 return
             attempt = row['attempts'] + 1
             if upload:
-                permanent = (isinstance(error.code, int) and 400 <= error.code < 500
-                             and error.code not in (408, 425, 429))
-                if permanent or str(error.code).startswith(('image-', 'protected-image-')) or attempt >= 3:
+                if permanent or image_error or attempt >= 3 and not media:
                     problems.record(self.store, 'outbox', 'upload-failed', 'outbox=%s telegram=%s' % (row['id'], error.code),
                                     topic=row['topic'])
                     self.store.refuse_upload(row, error.description or str(error))
                     return
+            elif error.message_rejected and not row.get('image'):
+                if not row.get('reply_to'):
+                    return self.store.retire_text(row, 'telegram=400')
+                with self.store.db:
+                    self.store.db.execute('UPDATE outbox SET reply_to=NULL WHERE id=?', (row['id'],))
+                return
             logger.info('delivery failed outbox=%s topic=%s code=%s retry_after=%s',
                         row['id'], row['topic'], error.code, error.retry_after)
             if attempt >= 3:
@@ -1538,6 +1663,9 @@ class Service:
                 'already_done': 'This confirmation was already handled.',
                 'wait_choice_received': 'Choice received.',
                 'wait_already_answered': 'This question was already answered.',
+                'poll_empty': 'Choose at least one option in the poll, then tap Done.',
+                'poll_not_ready': 'The poll is still being saved. Tap Done again.',
+                'poll_reply_needed': 'Reply to the question with the numbers of your choices.',
                 'duplicate': 'Already received.',
                 'envelope_cancel': 'Envelope cancelled.',
                 'envelope_expired': 'This ask expired. Tap Ask again on its card.',
@@ -1818,6 +1946,8 @@ class Service:
             except (asyncio.CancelledError, _Restart):
                 raise
             except Exception as error:
+                if self.stopping is not None:
+                    raise asyncio.CancelledError() from error
                 if not essential and time.monotonic() - started >= LOOP_HEALTHY_SECONDS:
                     attempt = 0
                     cooldown = LOOP_COOLDOWN
@@ -1958,6 +2088,7 @@ class Service:
         sweeps.run(self.store, 'timer-trigger', [item['id'] for item in self.store.wait_due()], self.store.wait_fire, area='waits')
         self.store.wait_hook('unblocked-job-failed', self.store.wait_resume_unblocked)
         self.store.wait_hook('card-refresh-failed', self.store.refresh_owner_waiting)
+        self.store.wait_hook('job-card-refresh-failed', job_card.refresh_all, self.store)
         self.jobs.idle_reminders()
         for name in ('feed', 'deliver', 'workers'):
             self.wake(name).set()
@@ -1976,6 +2107,7 @@ class Service:
         from .opencode_subscription import monitor_accounts as monitor_opencode_accounts
         codex = getattr(self.workers.runner, 'binaries', {}).get('codex', 'codex')
         loops = [('poll', self.poll), ('deliver', self.deliver), ('uploads', lambda: self.deliver(True)),
+                 ('stream_cleanup', lambda: stream_delivery.run(self)),
                  ('updates', self.updater.run),
                  ('accounts', lambda: monitor_accounts(self.store, lambda: refresh_cards(self.store))),
                  ('codex_accounts', lambda: monitor_codex_accounts(self.store, codex)),
@@ -2004,6 +2136,7 @@ class Service:
 
     def record_start(self):
         """One problem row per start, with the cause the previous run saved when it ended."""
+        outbox_files.recover_accepted(self.store)
         previous = self.store.get('service_run')
         problems.prune(self.store)
         if previous is None:
@@ -2060,6 +2193,8 @@ class Service:
 
     async def run(self):
         self.record_start()
+        stream_delivery.recover(self.store)
+        stream_stops.reconcile(self.store)
         self.store.messages_uncertain()
         self.store.requests_uncertain()
         cause = 'returned'
@@ -2095,7 +2230,10 @@ class Service:
             for task in self.audio_tasks.values():
                 task.cancel()
             await asyncio.gather(*self.audio_tasks.values(), return_exceptions=True)
-            self.record_exit('start failed: ' + type(error).__name__)
+            if self.stopping is None:
+                self.record_exit('start failed: ' + internal_detail(error))
+            else:
+                self.record_stop(self.stopping[0], 'start failed: ' + internal_detail(error))
             raise
         try:
             await asyncio.gather(*tasks)
@@ -2113,13 +2251,48 @@ class Service:
             cause = 'error: ' + internal_detail(error)
             raise
         finally:
-            self.record_exit(cause)
             try:
-                await asyncio.wait_for(self.shutdown(tasks), SHUTDOWN_SECONDS)
+                await asyncio.wait_for(self.shutdown(tasks, cause), SHUTDOWN_SECONDS)
             except asyncio.TimeoutError:
                 problems.record(self.store, 'service', 'shutdown-timeout', str(SHUTDOWN_SECONDS), level=logging.ERROR, every=3600)
 
-    async def shutdown(self, tasks):
+    def stop(self, task):
+        """Stop `task`, the one running this service, as SIGTERM does. The shutdown deadline starts
+        now, and until the shutdown runs, a write any task makes fails at once while another process
+        holds the database lock, so no write before it can spend the bound. A later signal changes
+        nothing, so the shutdown still records the replies Telegram accepted."""
+        if self.stopping is None:
+            self.begin_stop()
+            task.cancel()
+
+    def begin_stop(self):
+        """Start the stop once: return its shutdown deadline and the busy timeout it replaced, which
+        is zero until the shutdown gives each of its own writes the time left."""
+        if self.stopping is None:
+            timeout = self.store.db.execute('PRAGMA busy_timeout').fetchone()[0]
+            self.stopping = (asyncio.get_running_loop().time() + SHUTDOWN_SECONDS - SHUTDOWN_RESERVE_SECONDS,
+                             timeout)
+            self.store.db.execute('PRAGMA busy_timeout=0')
+        return self.stopping
+
+    def record_stop(self, deadline, cause):
+        """Record the exit's `cause`, waiting for another process's lock only until `deadline`; past it
+        the exit stays unrecorded, as after a hard kill."""
+        wait_until(self.store.db, deadline)
+        try:
+            self.record_exit(cause)
+        except sqlite3.OperationalError:
+            logger.warning('exit not recorded at shutdown cause=%s', cause)
+
+    async def shutdown(self, tasks, cause=None):
+        """Record the exit's `cause`, stop every task and detach every chat within SHUTDOWN_SECONDS.
+        Each write waits for another process's lock only until SHUTDOWN_RESERVE_SECONDS before the
+        bound, counted from the stop's start; past it the write fails, and what it would have recorded
+        is settled as after a hard kill."""
+        deadline, timeout = self.begin_stop()
+        if cause is not None:
+            self.record_stop(deadline, cause)
+        wait_until(self.store.db, deadline)
         children = (tasks + list(self.feed_tasks.values()) + list(self.worker_tasks.values())
                     + list(self.control_tasks.values()) + list(self.stop_tasks.values())
                     + list(getattr(self, 'audio_tasks', {}).values())
@@ -2131,10 +2304,21 @@ class Service:
             task.cancel()
         try:
             await asyncio.gather(*children, return_exceptions=True)
+            for key in list(self.accepted):
+                wait_until(self.store.db, deadline)
+                try:
+                    outbox_files.record_accepted(self.store, self.accepted, key)
+                except sqlite3.OperationalError:
+                    logger.warning('accepted reply not recorded at shutdown outbox=%s', key[0])
+            wait_until(self.store.db, deadline)
             self.store.consumed_flush(wait=True)
             for session in self.sessions.values():
                 if hasattr(session, 'detach'):
-                    await session.detach()
+                    wait_until(self.store.db, deadline)
+                    await session.detach(deadline)
         finally:
+            wait_until(self.store.db, deadline)
             self.store.consumed_flush(wait=True)
+            self.store.db.execute('PRAGMA busy_timeout=%d' % timeout)
+            self.stopping = None
         await self.extension.close()

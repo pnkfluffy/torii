@@ -131,7 +131,7 @@ DURABLE_SETTINGS = frozenset((
     'codex_auto_switch', 'codex_enabled', 'cow_worktrees',
     'codex_model', 'codex_parent_effort', 'codex_worker_effort', 'claude_parent_effort', 'claude_worker_effort',
     'coordinator_home_topic', 'coordinator_model',
-    'coordinator_selection',
+    'coordinator_selection', 'event_notes', 'delegation_acks',
     'opencode_binary', 'opencode_enabled', 'parent_selection', 'projects_root',
     'records_sync', 'records_sync_install', 'records_sync_remote',
     'session_delete',

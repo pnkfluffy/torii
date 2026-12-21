@@ -91,6 +91,17 @@ class ModelAwareAccountTests(AccountTestsSupport, unittest.IsolatedAsyncioTestCa
         with patch('time.time', return_value=start + AccountBroker.REJECTION_HOLD_SECONDS + 1):
             self.assertTrue(await self.broker.ready(worker))
 
+    async def test_a_refusal_hold_ends_when_the_clock_steps_back_past_its_observation(self):
+        worker = {'model': 'opus', 'session': self.sid, 'fresh': 0}
+        start = time.time()
+        with patch('time.time', return_value=start), self.store.db:
+            self.broker.hold_refusal('primary')
+            self.broker.hold_refusal('second')
+        self.assertFalse(await self.broker.ready(worker))
+        with patch('time.time', return_value=start - 3600):
+            self.assertTrue(await self.broker.ready(worker))
+            self.assertIsNone(self.broker.earliest_reset(model='opus'))
+
     async def test_a_managed_refusal_keeps_a_longer_recorded_hold(self):
         until = time.time() + 86400
         with self.store.db:

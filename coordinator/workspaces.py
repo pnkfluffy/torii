@@ -29,8 +29,6 @@ COW_MIN_FREE = 5 * 1024 ** 3
 COW_MIN_SHARE = 0.10
 COW_IMAGE_FLOOR = 0.08
 STOP_GRACE = 2
-WORKTREE_OPERATIONS = ('rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD',
-                       'REVERT_HEAD', 'BISECT_LOG', 'BISECT_START', 'sequencer')
 
 
 def _cleanup_problem(store, code, detail):
@@ -575,8 +573,3 @@ async def _registered_git_directory(repository, target, *, timeout=None):
     if len(matches) != 1:
         raise RuntimeError('Cannot identify exactly one Git data folder for the saved worktree.')
     return matches[0]
-
-
-def _workspace_operation(git_dir):
-    return next((name for name in WORKTREE_OPERATIONS
-                 if (git_dir / name).exists() or (git_dir / name).is_symlink()), None)

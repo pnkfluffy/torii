@@ -9,17 +9,17 @@ A route list names Claude, ChatGPT and Antigravity only. OpenCode work can move 
 import json
 import time
 
-from .adapters import CAPS, LABELS
+from .adapters import CAPS, LABELS, default_model, safe_effort
 
 
 EQUIVALENT = {
-    'claude': {'claude-fable-5-2': 'gpt-6.2-sol', 'fable': 'gpt-6.2-sol', 'claude-opus-5-5': 'gpt-6.2-sol',
-               'opus': 'gpt-6.2-sol', 'claude-sonnet-5-5': 'gpt-6.1-terra', 'sonnet': 'gpt-6.1-terra',
+    'claude': {'claude-fable-5-2': 'gpt-6.3-astra', 'fable': 'gpt-6.3-astra', 'claude-opus-5-5': 'gpt-6.3-astra',
+               'opus': 'gpt-6.3-astra', 'claude-sonnet-5-5': 'gpt-6.1-terra', 'sonnet': 'gpt-6.1-terra',
                'claude-haiku-5-5': 'gpt-6-luna', 'haiku': 'gpt-6-luna'},
-    'codex': {'gpt-6.2-sol': 'claude-opus-5-5', 'gpt-6.1-sol': 'claude-opus-5-5',
+    'codex': {'gpt-6.3-astra': 'claude-opus-5-5', 'gpt-6.2-sol': 'claude-opus-5-5', 'gpt-6.1-sol': 'claude-opus-5-5',
               'gpt-6.1-terra': 'claude-sonnet-5-5', 'gpt-6-luna': 'claude-haiku-5-5'},
 }
-FRONTIER = {'claude': 'claude-opus-5-5', 'codex': 'gpt-6.2-sol'}
+FRONTIER = {'claude': 'claude-opus-5-5', 'codex': 'gpt-6.3-astra'}
 _MODEL_PREFIX = {'claude': 'claude-'}
 _OFF_SWITCH = {'codex': ('codex_enabled', True, 'Codex delegation is disabled.')}
 _MOVES_OUT = {'codex': lambda pool: pool.codex_accounts.managed() and pool.codex_accounts.automatic()}
@@ -60,7 +60,7 @@ def refusal(store, entry, task, goal=None):
     from .claude_settings import plugin_switches
     from .workers import spawn_refusal
     if not CAPS[provider].plugins and any(plugin_switches(store, task['topic']).values()):
-        return 'Plugins run on Claude and Codex only.'
+        return CAPS[provider].label + ' workers do not run plugins.'
     return spawn_refusal(store, provider, task, goal, entry['model'])
 
 
@@ -88,7 +88,7 @@ def chain(store, work):
     for provider in ('claude', 'codex'):
         if provider not in present:
             model = EQUIVALENT.get(first['provider'], {}).get(first['model'] or '') or FRONTIER[provider]
-            entries = entries + [{'provider': provider, 'model': model, 'effort': first['effort']}]
+            entries = entries + [{'provider': provider, 'model': model, 'effort': safe_effort(provider, model, first['effort'])}]
     return entries
 
 
@@ -157,13 +157,14 @@ def move(pool, worker, entry, result=None):
         from .workers import continuation_brief
         prompt = HANDOFF + continuation_brief(store, worker).removeprefix(HANDOFF)
         handoff = handoff_brief(store, worker['task']) or None
+    target_effort = safe_effort(entry['provider'], entry['model'] or default_model(store, entry['provider']), entry['effort'] or worker['effort'])
     with store.db:
         changed = store.db.execute(
             "UPDATE workers SET provider=?,model=?,effort=?,session=?,fresh=?,account_alias=NULL,status='queued',"
             "pid=NULL,result=?,prompt=COALESCE(?,prompt),handoff=COALESCE(?,handoff),"
             "routed_from=COALESCE(routed_from,?),updated=? "
             "WHERE id=? AND status IN ('queued','running','waiting_for_quota')",
-            (entry['provider'], entry['model'], entry['effort'] or worker['effort'],
+            (entry['provider'], entry['model'], target_effort,
              worker['session'] if kept else None, int(not kept), json.dumps(payload) if payload else None,
              prompt, handoff, text(old), time.time(), worker['id'])).rowcount
         if not changed:

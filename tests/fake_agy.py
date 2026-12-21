@@ -69,8 +69,13 @@ class Agent:
         self.servers = None
 
     def record(self, message):
+        logged = json.loads(json.dumps(message))
+        for server in (logged.get('params') or {}).get('mcpServers', []):
+            for item in server.get('env', []):
+                if item['name'] == 'TORII_MCP_AUTHORITY':
+                    item['value'] = '[redacted]'
         with (self.here / 'calls.jsonl').open('a') as stream:
-            stream.write(json.dumps({'message': message, 'argv': sys.argv[1:], 'cwd': os.getcwd(),
+            stream.write(json.dumps({'message': logged, 'argv': sys.argv[1:], 'cwd': os.getcwd(),
                                      'home': str(self.home), 'tmpdir': os.environ.get('TMPDIR'),
                                      'display': os.environ.get('DISPLAY'), 'path': os.environ.get('PATH'),
                                      'env': {name: os.environ.get(name) for name in self.scenario.get('env', ())}}) + '\n')
@@ -151,11 +156,15 @@ class Agent:
                 report.append('wrote ' + target)
             except OSError as error:
                 report.append('refused ' + target + ' ' + type(error).__name__)
-        self.update(session, {'sessionUpdate': 'tool_call', 'toolCallId': 'call-' + str(self.turns),
-                              'title': self.scenario.get('tool', 'fixture tool'), 'kind': 'execute', 'status': 'in_progress'})
+        if not self.scenario.get('no_tool'):
+            self.update(session, {'sessionUpdate': 'tool_call', 'toolCallId': 'call-' + str(self.turns),
+                                  'title': self.scenario.get('tool', 'fixture tool'), 'kind': 'execute',
+                                  'status': 'in_progress'})
         if self.scenario.get('echo_headers'):
             report.append(json.dumps(self.servers))
         reply = 'turn %d %s:%s %s' % (self.turns, self.model, self.level, ' | '.join(report) or text[-40:])
+        if self.scenario.get('report'):
+            reply += '\n' + self.scenario['report']
         self.update(session, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': reply}})
         if self.scenario.get('hold') and not (self.here / 'release').exists():
             previous, self.pending = self.pending, request

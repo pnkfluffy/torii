@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from coordinator.claude_settings import PSTACK, claude_md_excludes, pstack_versions
+from coordinator.claude_settings import PSTACK, PSTACK_VERSION, claude_md_excludes, pstack_skills, pstack_versions
 from coordinator.extension import available
 
 
@@ -51,6 +51,20 @@ class PstackVersionsTests(unittest.TestCase):
         for provider in ('antigravity', 'opencode', 'other', '', None):
             with self.subTest(provider=provider):
                 self.assertEqual(pstack_versions(provider, self.home), [])
+
+    def test_skills_come_from_the_first_registered_home_with_the_pinned_version(self):
+        from coordinator.store import Store
+        store = Store(self.home / 'state')
+        self.addCleanup(store.close)
+        self.assertIsNone(pstack_skills(store))
+        self.claude_install('0.0.1')
+        self.codex_install(PSTACK_VERSION)
+        store.put('accounts', {'work': {'config_dir': str(self.home)}, 'broken': 'not a profile'})
+        self.assertIsNone(pstack_skills(store))
+        store.put('codex_accounts', {'codex': {'config_dir': str(self.home)}})
+        self.assertEqual(pstack_skills(store), self.home / 'plugins/cache/pstack-claude/pstack' / PSTACK_VERSION / 'skills')
+        self.claude_install(PSTACK_VERSION)
+        self.assertEqual(pstack_skills(store), self.home / 'cache' / PSTACK_VERSION / 'skills')
 
     def test_empty_home_has_no_versions_for_any_provider(self):
         for provider in ('claude', 'codex', 'antigravity', 'opencode', 'other'):

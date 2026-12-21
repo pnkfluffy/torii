@@ -147,10 +147,10 @@ def worker_home_lease(directory, worker_id):
     return named_lease(directory, 'opencode-worker-home-' + str(worker_id))
 
 
-def database_was_trashed(db, root, worker_id):
+def database_was_removed(db, root, worker_id):
     return db.execute('''SELECT 1 FROM session_deletions d JOIN native_sessions n ON n.id=d.native
         WHERE n.worker=? AND d.provider='opencode' AND d.home=? AND d.root=?
-        AND d.path='opencode.db' AND d.state='trashed' LIMIT 1''',
+        AND d.path='opencode.db' AND d.state IN ('trashed','deleted') LIMIT 1''',
         (worker_id, str(root), str(root / 'data' / 'opencode'))).fetchone() is not None
 
 
@@ -175,7 +175,7 @@ def remove_home(directory, worker, cutoff):
             return
         usage = directory / 'opencode' / 'usage' / (str(worker['id']) + '.jsonl')
         database = root / 'data' / 'opencode' / 'opencode.db'
-        if exists(database) or not database_was_trashed(db, root, worker['id']):
+        if exists(database) or not database_was_removed(db, root, worker['id']):
             save_usage(root, usage, directory)
         elif usage.resolve() != usage or not usage.is_file():
             raise ValueError('Saved OpenCode usage is unavailable')

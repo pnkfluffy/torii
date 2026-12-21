@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from coordinator import control_api, store as store_module
+from coordinator import control_api, records_journal, store as store_module
 from coordinator.store import RETIRED_COLUMNS, RETIRED_TABLES, RETIRED_TRIGGERS, SCHEMA_VERSION, Store
 
 
@@ -124,6 +124,43 @@ class StoreUpgradeTests(unittest.TestCase):
         for part in ('tables', 'columns', 'foreign_keys', 'objects'):
             with self.subTest(part=part):
                 self.assertEqual(upgraded_schema[part], fresh_schema[part])
+
+    @unittest.skipUnless(sqlite3.sqlite_version_info >= (3, 35, 0), 'Fixture needs DROP COLUMN')
+    def test_land_requests_gain_a_nullable_holder_once(self):
+        db = self.store.db
+        fresh = schema(db)['tables']['land_requests']
+        db.execute('ALTER TABLE land_requests DROP COLUMN holder')
+        head = 'a' * 40
+        go = dict(kind='note', text='land go team/repo#42 main ' + head + ' review=coordinator', by='coordinator:Test')
+        for state in ('stop_pending', 'stopped', 'landed', 'committing', 'open'):
+            receipt = records_journal.journal_add(self.store, 1, [go])
+            hold = None
+            if state in ('stop_pending', 'stopped'):
+                hold = records_journal.journal_add(self.store, 1, [dict(kind='note', text='land hold team/repo#42')])
+            outcome = state if state in ('stopped', 'landed') else None
+            with db:
+                db.execute("""INSERT INTO land_requests
+                    (request_id,receipt,job,repo,pr,target,head,state,hold_receipt,outcome,proof,created,updated)
+                    VALUES (?,?,1,'team/repo',42,'main',?,?,?,?,?,1,2)""",
+                           (state, receipt, head, state, hold, outcome, 'audit' if state == 'landed' else None))
+        before = rows(db)['land_requests']
+        self.store.close()
+        self.store = Store(self.root)
+        self.assertEqual(schema(self.store.db)['tables']['land_requests'], fresh)
+        self.assertEqual(rows(self.store.db)['land_requests'], [dict(row, holder=None) for row in before])
+        with patch.dict('os.environ', {'HOME': str(self.root)}, clear=True):
+            for row in before:
+                params = {key: row[key] for key in control_api.LAND}
+                reply = control_api.call(self.store, 'land.commit', dict(params, holder='new'))
+                self.assertTrue(reply.ok, reply.text)
+                if row['state'] == 'open':
+                    self.assertEqual((reply.data['allowed'], reply.data['holder']), (True, 'new'))
+                else:
+                    self.assertEqual(reply.data, dict(row, allowed=False, holder=None))
+        saved = rows(self.store.db)['land_requests']
+        self.store.close()
+        self.store = Store(self.root)
+        self.assertEqual(rows(self.store.db)['land_requests'], saved)
 
     def test_fresh_store_runs_no_schema_upgrade(self):
         statements = []
@@ -261,6 +298,22 @@ class StoreUpgradeTests(unittest.TestCase):
             db.commit()
         with self.assertRaisesRegex(RuntimeError, 'retired status'):
             Store(root)
+
+    def test_a_version_2_store_loses_dead_cleanup_settings_and_failures_of_retired_sweeps(self):
+        root = self.root / 'version-2'
+        dead = ('closed_worktree_cleanup_enabled', 'closed_worktree_cleanup_cursor', 'results_trim',
+                'job_limits_scratch_cursor', 'session_cleanup_cursor', 'session_cleanup_scan',
+                'cleanup_report_since', 'cleanup_report_cursor')
+        with closing(Store(root)) as old:
+            with old.db:
+                old.db.executemany("INSERT INTO settings VALUES (?,'1')", [(key,) for key in dead + ('cleanup_cursor',)])
+                old.db.executemany("INSERT INTO sweep_failures VALUES (?,'/gone',1,0,0,0,NULL)",
+                                   [(sweep,) for sweep in ('scratch-worktree', 'closed-copy-delete', 'idle-trim', 'cleanup')])
+                old.db.execute('PRAGMA user_version=2')
+        store = Store(root)
+        self.addCleanup(store.close)
+        self.assertEqual([key for key in dead + ('cleanup_cursor',) if store.get(key) is not None], ['cleanup_cursor'])
+        self.assertEqual([row[0] for row in store.db.execute('SELECT sweep FROM sweep_failures')], ['cleanup'])
 
     def test_upgraded_and_fresh_stores_are_at_the_schema_version(self):
         fresh = Store(self.root / 'fresh')

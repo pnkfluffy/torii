@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from coordinator import control_api, mcp, topics
 from coordinator.store import Store
+from tests.support import owner_request
 
 
 class JobIterationTests(unittest.TestCase):
@@ -52,7 +53,8 @@ class JobIterationTests(unittest.TestCase):
             self.store.db.execute('UPDATE tasks SET iteration=1 WHERE id=?', (task['id'],))
 
     def spawn(self, task, prompt):
-        return self.call('workers.spawn', task=task['id'], provider='codex', prompt=prompt).data['worker']
+        return self.call('workers.spawn', task=task['id'], provider='codex', prompt=prompt,
+                         kind='general', message=owner_request(self.store, task['id'])).data['worker']
 
     def test_new_job_records_round_zero_and_optional_metadata(self):
         with patch('coordinator.store.time.time', return_value=100):
@@ -151,13 +153,13 @@ class JobIterationTests(unittest.TestCase):
         self.round_one(task)
         second = self.spawn(task, 'Next round')
         self.assertEqual(self.call('workers.get', worker=first).text,
-                         'Worker %d: queued, job %d, effort high' % (first, task['id']))
+                         'Worker %d: queued, job %d, kind general, effort high' % (first, task['id']))
         self.assertEqual(self.call('workers.get', worker=second).text,
-                         'Worker %d: queued, job %d (405.1), effort high' % (second, task['id']))
+                         'Worker %d: queued, job %d (405.1), kind general, effort high' % (second, task['id']))
         listed = self.call('workers.list', task=task['id'])
         self.assertEqual(listed.text.splitlines(), [
-            'Worker %d: queued, job %d (405.1), effort high' % (second, task['id']),
-            'Worker %d: queued, job %d, effort high' % (first, task['id'])])
+            'Worker %d: queued, job %d (405.1), kind general, effort high, by owner_message' % (second, task['id']),
+            'Worker %d: queued, job %d, kind general, effort high, by owner_message' % (first, task['id'])])
         self.assertEqual([(row['id'], row['iteration']) for row in listed.data['workers']], [(second, 1), (first, 0)])
         for worker, label in ((first, str(task['id'])), (second, '%d (405.1)' % task['id'])):
             with self.subTest(worker=worker):
@@ -167,7 +169,7 @@ class JobIterationTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=120)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertEqual(json.loads(completed.stdout)['text'],
-                                 'Worker %d: queued, job %s, effort high' % (worker, label))
+                                 'Worker %d: queued, job %s, kind general, effort high' % (worker, label))
 
     def test_label_collision_copied_global_id_closes_only_the_intended_job(self):
         def tool(name, **arguments):

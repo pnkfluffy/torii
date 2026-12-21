@@ -8,9 +8,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from coordinator import opencode_accounts, opencode_recovery, opencode_runtime, parent_replies
+from coordinator import opencode_accounts, opencode_recovery, opencode_runtime, parent_replies, stream_stops
 from coordinator.service import Service
-from tests.support import until
+from tests.support import settle, until
 from tests import test_opencode_parent as fixtures
 from tests.test_service import FakeTelegram
 
@@ -322,6 +322,46 @@ def _dead(pid):
         return waited == pid
     except ChildProcessError:
         return False
+
+
+class StoppedRecoveryTests(fixtures.StopChecks, unittest.IsolatedAsyncioTestCase):
+    setUp = OpenCodeRecoveryTests.setUp
+    asyncTearDown = OpenCodeRecoveryTests.asyncTearDown
+    recovery, start = OpenCodeRecoveryTests.recovery, OpenCodeRecoveryTests.start
+
+    def calls(self, method=None):
+        return self.chat.calls(method)
+
+    async def test_a_host_that_exits_while_its_turn_is_stopping_closes_the_turn_without_recovery_or_replay(self):
+        self.chat.scenario(release=str(self.chat.root / 'release'), cancel_mode='ignore')
+        self.service.stream_observer = fixtures.Observed()
+        session = await self.start()
+        row = self.chat.row('Stop this request')
+        await self.chat.send(session, row)
+        found = stream_stops.request(self.store, (await self.opened(row))['turn_id'], 'owner')
+        self.assertTrue(await settle(stream_stops.dispatch(session)))
+        await session.process.stop()
+        await settle(session.wait_closed())
+        self.assert_cancelled_once(session, found)
+        self.assert_stopped(session, row, stream_stops.ENDED)
+        self.assertEqual(self.store.db.execute(
+            "SELECT count(*) FROM problems WHERE code='stopped-session-ended'").fetchone()[0], 1)
+        self.assertFalse(self.recovery())
+        self.assertIsNone(opencode_recovery.failed(session, 'disconnected', 'The host exited.', {row['id']}))
+        self.assertFalse(self.recovery())
+        self.assertEqual(opencode_recovery.unanswered(self.store, self.key, [row['id']]), [])
+        self.assertEqual(self.store.messages_pending(), [])
+        prompts = len(self.chat.calls('session/prompt'))
+        self.chat.scenario(chunks=['next answer'])
+        resumed = await self.start()
+        await self.service.feed_once()
+        later = self.chat.row('A later request')
+        await self.chat.send(resumed, later)
+        await until(resumed.idle)
+        self.assertEqual([call for call in self.chat.calls('session/prompt')[prompts:]
+                          if row['text'] in json.dumps(call['message'])], [])
+        self.assertEqual(self.answers()[-1], 'next answer')
+        self.assertEqual(self.stop_receipts(), [(stream_stops.ENDED, None, None)])
 
 
 class RecoveryRestartTests(unittest.IsolatedAsyncioTestCase):
@@ -834,6 +874,102 @@ class RecoveryRestartTests(unittest.IsolatedAsyncioTestCase):
               owner=self.chat.persisted(owner)['delivered'])
         self.assertEqual(self.chat.persisted(wake)['delivered'], 'received',
                          'a new owner message never reaches the parent after the restart')
+
+    async def test_owner_row_sent_to_a_retry_host_before_a_crash_reaches_the_reattached_host(self):
+        await self.service.start_session('chat')
+        failed = await self.crash_next_turn('FAILED-TURN')
+        self.assertEqual(self.recovery()['phase'], 'retry')
+        self.chat.scenario(unique_sessions=True)
+        retry = await self.start()
+        self.assertIsNotNone(retry)
+        later = self.chat.row('WRITTEN-BEFORE-THE-CRASH')
+        for row in self.store.messages_pending():
+            self.store.message_sending(row['id'])
+        await retry.detach()
+        self.restart()
+        before = len(self.prompts())
+        attached = await self.service.start_session('chat')
+        self.chat.parents.append(attached)
+        self.assertEqual(attached.host_id, retry.host_id)
+        self.assertTrue(await self.drain())
+        after = '\n'.join(self.prompts()[before:])
+        for row in (later, failed):
+            self.assertIn(row['text'], after, 'an owner message left unwritten by the crash never reached the agent')
+            self.assertNotEqual(self.chat.persisted(row)['delivered'], 'uncertain')
+
+    async def test_a_credit_refusal_read_just_before_a_crash_pauses_the_chat_after_the_restart(self):
+        from coordinator import parent_state
+        self.chat.scenario(unique_sessions=True, http_error=402, session_errors=[{'error': {
+            'name': 'APIError', 'data': {'statusCode': 402, 'message': 'Insufficient balance'}}}])
+        read = asyncio.Event()
+
+        async def dies_after_reading(session):
+            await session.process.wait()
+            await asyncio.gather(session.tasks[0], return_exceptions=True)
+            read.set()
+            await asyncio.Event().wait()
+        with patch.object(parent_state, 'monitor', dies_after_reading):
+            refused = await self.service.start_session('chat')
+            row = self.chat.row('REFUSED-FOR-CREDIT-BEFORE-THE-CRASH')
+            await self.chat.send(refused, row)
+            await asyncio.wait_for(read.wait(), 30)
+        await refused.detach()
+        self.restart()
+        self.assertIsNone(await self.service.start_session('chat'))
+        self.service.parent_retry.clear()
+        self.assertIsNone(await self.service.start_session('chat'))
+        reports = [item['text'] for item in self.store.db.execute("SELECT text FROM outbox")]
+        self.assertEqual(sum('out of credit at its host' in text for text in reports), 1,
+                         'the owner was not told the chat is paused for credit: %s' % reports)
+
+    async def test_a_host_that_dies_idle_after_answering_despite_a_credit_error_leaves_the_chat_running(self):
+        self.chat.scenario(unique_sessions=True, session_errors=[{'error': {
+            'name': 'APIError', 'data': {'statusCode': 402, 'message': 'Insufficient balance'}}}])
+        session = await self.service.start_session('chat')
+        self.chat.parents.append(session)
+        await self.chat.send(session, self.chat.row('ANSWERED-DESPITE-A-CREDIT-ERROR'))
+        await until(session.idle)
+        child = int((session.process.directory / 'child.pid').read_text())
+        try:
+            os.killpg(child, signal.SIGKILL)
+        except ProcessLookupError:
+            os.kill(child, signal.SIGKILL)
+        await asyncio.wait_for(session.wait_closed(), 30)
+        self.service.parent_retry.clear()
+        again = await self.service.start_session('chat')
+        if again is not None:
+            self.chat.parents.append(again)
+        reports = [item['text'] for item in self.store.db.execute("SELECT text FROM outbox")]
+        self.assertFalse([text for text in reports if 'out of credit' in text], reports)
+        self.assertIsNotNone(again, 'the chat was paused after an idle host died')
+
+    async def test_a_host_killed_before_the_next_prompt_is_written_leaves_the_chat_running(self):
+        self.chat.scenario(unique_sessions=True, session_errors=[{'error': {
+            'name': 'APIError', 'data': {'statusCode': 402, 'message': 'Insufficient balance'}}}])
+        session = await self.service.start_session('chat')
+        self.chat.parents.append(session)
+        await self.chat.send(session, self.chat.row('ANSWERED-DESPITE-A-CREDIT-ERROR'))
+        await until(session.idle)
+
+        async def never_written(wire, text):
+            await asyncio.Event().wait()
+        session.control.steer = never_written
+        asyncio.create_task(self.chat.send(session, self.chat.row('ACCEPTED-BUT-NEVER-WRITTEN')))
+        await until(lambda: session._turn_rows)
+        child = int((session.process.directory / 'child.pid').read_text())
+        try:
+            os.killpg(child, signal.SIGKILL)
+        except ProcessLookupError:
+            os.kill(child, signal.SIGKILL)
+        await asyncio.wait_for(session.wait_closed(), 30)
+        self.assertEqual(session._failure, 'disconnected')
+        self.assertFalse(self.store.get('opencode_account_blocks'))
+        self.assertEqual(self.recovery()['phase'], 'retry')
+        self.service.parent_retry.clear()
+        again = await self.start()
+        reports = [item['text'] for item in self.store.db.execute("SELECT text FROM outbox")]
+        self.assertFalse([text for text in reports if 'out of credit' in text], reports)
+        self.assertIsNotNone(again, 'the chat was paused by the answered turn\'s credit error')
 
     async def test_p7_weekly_limit_rechecks_then_quota_clears(self):
         self.chat.scenario(unique_sessions=True, context_overflow=True, provider_error=WEEKLY)

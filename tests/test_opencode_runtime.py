@@ -27,7 +27,8 @@ from coordinator.providers import ProviderRunner
 from coordinator.store import Store
 from coordinator.workers import WorkerPool, host_directory
 from tests.fake_opencode import SESSION_ID, install_fake_opencode, install_versioned_opencode
-from tests.support import SETTLE, finish_background_tasks, read_jsonl, select_added_codex_account, settle, stop_test_hosts
+from tests.support import (SETTLE, finish_background_tasks, read_jsonl, select_added_codex_account, settle,
+                           stop_test_hosts, stop_worker_storage, owner_request)
 
 
 ACCOUNT = {'base_url': 'http://127.0.0.1:1/v1', 'model': 'example-model', 'small_model': 'other-title-model',
@@ -76,6 +77,7 @@ class OpenCodeRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.binary = install_fake_opencode(self.root / 'fake')
         self.store = Store(self.root / 'state')
         self.addCleanup(self.store.close)
+        self.addAsyncCleanup(stop_worker_storage, self.store)
         self.store.put('opencode_accounts', {'one': dict(ACCOUNT)})
         self.store.put('opencode_active_account', 'one')
         self.store.put('opencode_binary', str(self.binary))
@@ -141,7 +143,8 @@ class OpenCodeRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     def spawn(self, task, **options):
         return control_api.call(self.store, 'workers.spawn', {'task': task['id'], 'provider': 'opencode',
-                                'prompt': 'short prompt', **options}, topic='1:2')
+                                'prompt': 'short prompt', **options,
+                                    'kind': 'general', 'message': owner_request(self.store, task['id'])}, topic='1:2')
 
     def shared_mcp(self, selection, entries):
         names = (selection or {}).get('mcp_servers', [])
@@ -162,12 +165,14 @@ class OpenCodeRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.shared_mcp({'mcp_servers': list(entries)}, dict(entries, unselected=entries['example-mcp']))
         expected = {name: {'type': 'remote', 'url': entry['url'], 'headers': entry['headers'], 'oauth': False}
                     for name, entry in entries.items()}
+        expected['other.mcp']['headers'] = {'X-Torii-Topic': '1:2', 'X-Torii-Task': '15240'}
         for profile in (ACCOUNT, {'provider': 'opencode-go', 'model': 'example-model'}):
             self.store.put('opencode_accounts', {'one': profile})
             for fresh in (True, False):
                 with self.subTest(provider=profile.get('provider', 'torii-host'), fresh=fresh):
                     result = await self.runner.run('opencode', 'short prompt', self.cwd,
-                        None if fresh else SESSION_ID, fresh=fresh, worker_id=31, account_alias='one', topic='1:2')
+                        None if fresh else SESSION_ID, fresh=fresh, worker_id=31, account_alias='one', topic='1:2',
+                        task=15240)
                     self.assertTrue(result.success, result)
                     path = self.launch_root(result) / 'config/opencode/opencode.json'
                     self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -180,6 +185,15 @@ class OpenCodeRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(config['permission']['other_mcp_*'], 'allow')
                     self.assertEqual(config['permission']['external_directory'], 'deny')
         self.assertEqual(self.shared_problems(), [])
+
+    async def test_pool_worker_tells_a_loopback_server_its_chat_and_job(self):
+        pool, task = self.make_pool()
+        self.shared_mcp({'mcp_servers': ['ego']}, {'ego': {'type': 'http', 'url': 'http://127.0.0.1:1/mcp', 'headers': {}}})
+        worker_id = self.spawn(task).data['worker']
+        done = await pool.run(pool.get(worker_id), self.store.topic('1:2'))
+        self.assertTrue(json.loads(done['result'])['success'])
+        self.assertEqual(self.calls()[-1]['config']['mcp']['ego']['headers'],
+                         {'X-Torii-Topic': '1:2', 'X-Torii-Task': str(task['id'])})
 
     async def test_worker_uses_only_its_chat_mcp_selection(self):
         entry = {'type': 'http', 'url': 'https://example.invalid/mcp', 'headers': {}}
@@ -459,7 +473,8 @@ console.log(JSON.stringify(output))
             with self.subTest(fresh=fresh):
                 before = len(self.shared_problems())
                 result = await self.runner.run('opencode', 'short prompt', self.cwd,
-                    None if fresh else SESSION_ID, fresh=fresh, worker_id=31, account_alias='one', topic='1:2')
+                    None if fresh else SESSION_ID, fresh=fresh, worker_id=31, account_alias='one', topic='1:2',
+                        task=15240)
                 self.assertTrue(result.success, result)
                 self.assertEqual(self.calls()[-1]['config']['mcp'], {
                     'example-mcp': {'type': 'remote', 'url': good['url'], 'headers': {}, 'oauth': False},
@@ -1393,7 +1408,7 @@ console.log(JSON.stringify(output))
         def finish(*args, **kwargs):
             original(*args, **kwargs)
             mapped.append(args[0].failure_code)
-            pool.stopping.add(worker_id)
+            pool.stopping[worker_id] = 'owner'
         with patch('coordinator.opencode_runtime.finish', finish):
             done = await pool.run(pool.get(worker_id), self.store.topic('1:2'))
         self.assertEqual(mapped, ['provider_stream_incomplete'])
@@ -1512,13 +1527,22 @@ console.log(JSON.stringify(output))
 
     async def test_pool_owner_stop_survives_stdout_close_during_cancel_grace(self):
         pool, wid, run = await self.start_cancel_case('close_stdout')
-        stop = asyncio.create_task(pool.stop(wid))
-        self.addAsyncCleanup(self.settle_run, stop)
-        await self.wait_until((self.binary.parent / 'stdout-closed').exists)
-        host = HostClient.attach(host_directory(self.store.directory, pool.get(wid)))
-        os.kill(host.child_pid, 0)
-        self.assertIsNone(host.returncode)
-        await asyncio.wait_for(stop, 10)
+        original = HostClient.request
+        observed = None
+
+        async def request(host, op, **fields):
+            nonlocal observed
+            if observed is None and op in ('close_stdin', 'stop'):
+                observed = False
+                self.assertTrue((self.binary.parent / 'stdout-closed').exists())
+                os.kill(host.child_pid, 0)
+                self.assertIsNone(host.returncode)
+                observed = True
+            return await original(host, op, **fields)
+
+        with patch.object(HostClient, 'request', request):
+            await asyncio.wait_for(pool.stop(wid), 10)
+        self.assertTrue(observed)
         self.assert_owner_stopped(await asyncio.wait_for(run, 10))
 
     async def test_pool_owner_stop_survives_stdout_close_then_exit_during_cancel_grace(self):
@@ -2153,8 +2177,8 @@ console.log(JSON.stringify(output))
             await continue_reattach.wait()
             return await original_run(*args, **kwargs)
 
-        async def observed_stop(worker_id):
-            await original_stop(worker_id)
+        async def observed_stop(worker_id, actor):
+            await original_stop(worker_id, actor)
             stop_entered.set()
 
         with patch.object(replacement.runner, 'run', gated_run), \
@@ -2163,7 +2187,7 @@ console.log(JSON.stringify(output))
             self.addAsyncCleanup(self.settle_run, reattached)
             await asyncio.wait_for(started.wait(), 10)
             self.assertFalse(reattached.done())
-            reply = control_api.call(self.store, 'workers.stop', {'worker': wid}, topic='1:2')
+            reply = control_api.call(self.store, 'workers.stop', {'worker': wid}, topic='1:2', source='telegram')
             self.assertTrue(reply.ok, reply.text)
             control = asyncio.create_task(service.controls_once())
             self.addAsyncCleanup(self.settle_run, control)

@@ -1,5 +1,6 @@
 """Offline Piece A checks with owner-file fixtures and a version-only fake."""
 
+import asyncio
 import builtins
 import io
 import json
@@ -13,7 +14,7 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-from coordinator import control_api, mcp, opencode_accounts, signin
+from coordinator import control_api, mcp, opencode_accounts, opencode_subscription, signin
 from coordinator.accounts import AccountBroker
 from coordinator.opencode_accounts import PINNED_VERSION
 from coordinator.providers import ProviderRunner
@@ -33,6 +34,10 @@ class OpenCodeAccountsTests(unittest.TestCase):
         self.environment = patch.dict(os.environ, {'HOME': str(self.home)})
         self.environment.start()
         self.addCleanup(self.environment.stop)
+        self.trash = self.root / 'Trash'
+        trash = patch('coordinator.host_os.trash_directory', return_value=self.trash)
+        trash.start()
+        self.addCleanup(trash.stop)
         self.store = Store(self.root / 'state')
         self.addCleanup(lambda: self.store.close())
 
@@ -250,7 +255,7 @@ class OpenCodeAccountsTests(unittest.TestCase):
                 self.assertEqual(self.store.get('opencode_accounts'), before)
 
     def test_account_registration_refuses_other_provider_aliases(self):
-        for key in ('accounts', 'codex_accounts'):
+        for key in ('accounts', 'codex_accounts', 'antigravity_accounts'):
             with self.subTest(provider=key):
                 self.store.put(key, {'host': {}})
                 self.assert_refused(self.register(), 'another provider')
@@ -266,12 +271,127 @@ class OpenCodeAccountsTests(unittest.TestCase):
             self.store.put('opencode_enabled', enabled)
             before = list(self.store.db.execute('SELECT key,value FROM settings ORDER BY key'))
             with patch('coordinator.signin.op_account_add') as signin_handler:
-                for provider in ('claude', 'codex'):
+                for provider in ('claude', 'codex', 'antigravity'):
                     result = self.call('account.add', alias='host', provider=provider)
                     self.assertEqual((result.ok, result.state), (False, 'refused'))
                     self.assertIn('OpenCode account', result.text)
+                self.assertEqual(self.call('account.add', provider='opencode').state, 'refused')
                 signin_handler.assert_not_called()
+            self.assertNotIn('host', signin.login_command(self.store, []))
+            self.assertIn('Unknown provider', signin.login_command(self.store, ['opencode', 'host']))
+            with self.assertRaises(control_api.Refused):
+                signin.registered_provider(self.store, 'host')
             self.assertEqual(list(self.store.db.execute('SELECT key,value FROM settings ORDER BY key')), before)
+
+    def test_remove_subscription_stops_listing_and_polling_and_keeps_selected_host(self):
+        other = self.ready_account()
+        self.assertTrue(self.call('opencode.account', alias='go', provider='opencode-go', model='example-model').ok)
+        self.store.put('opencode_enabled', True)
+        key = opencode_accounts.account_home('go') / 'key'
+        key.write_text('offline-go-placeholder')
+        self.assertIn('go:', self.call('accounts.list').text)
+        with patch.object(opencode_subscription, 'collect_status', return_value={'observed_at': 1}) as collect:
+            asyncio.run(opencode_subscription.refresh_accounts(self.store))
+            collect.assert_called_once_with('go')
+            result = self.call('account.remove', alias='go')
+            self.assertTrue(result.ok, result.text)
+            self.assertEqual(opencode_subscription.accounts(self.store), {})
+            self.assertNotIn('go:', self.call('accounts.list').text)
+            asyncio.run(opencode_subscription.refresh_accounts(self.store))
+            collect.assert_called_once_with('go')
+        self.assertFalse(key.parent.exists())
+        self.assertEqual((self.trash / 'go' / 'key').read_text(), 'offline-go-placeholder')
+        self.assertTrue(other.is_file())
+        self.assertEqual(self.store.get('opencode_active_account'), 'host')
+        self.assertEqual(set(opencode_accounts.accounts(self.store)), {'host'})
+        self.assertEqual(self.store.get('opencode_account_status'), {})
+        self.assertNotIn('go', signin.taken_aliases(self.store))
+
+    def test_remove_active_generic_host_clears_only_its_usage_and_selection_when_off(self):
+        key = self.ready_account()
+        self.assertTrue(self.register('other').ok)
+        for setting in ('opencode_account_status', 'opencode_account_blocks'):
+            self.store.put(setting, {'host': {'observed_at': 1}, 'other': {'observed_at': 2}})
+        self.store.put('opencode_credit_probed_at:host', 1)
+        self.store.put('opencode_credit_probed_at:other', 2)
+        self.store.put('account_limit_notices', {'Opencode': [['host', 'week', 3], ['other', 'week', 4],
+                                                              ['host', 'month', None]], 'Codex': [['host', 'week', 5]]})
+        result = self.call('account.remove', alias='host')
+        self.assertTrue(result.ok, result.text)
+        self.assertFalse(key.parent.exists())
+        self.assertTrue((self.trash / 'host' / 'key').is_file())
+        self.assertIsNone(self.store.get('opencode_active_account'))
+        self.assertEqual(set(opencode_accounts.accounts(self.store)), {'other'})
+        for setting in ('opencode_account_status', 'opencode_account_blocks'):
+            self.assertEqual(self.store.get(setting), {'other': {'observed_at': 2}})
+        self.assertEqual(self.store.get('opencode_credit_probed_at:host', 'missing'), 'missing')
+        self.assertEqual(self.store.get('opencode_credit_probed_at:other'), 2)
+        self.assertEqual(self.store.get('account_limit_notices'),
+                         {'Opencode': [['other', 'week', 4]], 'Codex': [['host', 'week', 5]]})
+        self.assertIsNone(self.store.get('account_dirs_removed'))
+
+    def assert_remove_refused(self, text):
+        before = list(self.store.db.execute('SELECT key,value FROM settings ORDER BY key'))
+        self.assert_refused(self.call('account.remove', alias='host'), text)
+        self.assertEqual(list(self.store.db.execute('SELECT key,value FROM settings ORDER BY key')), before)
+        self.assertTrue((opencode_accounts.account_home('host') / 'key').exists())
+        self.assertFalse(self.trash.exists())
+
+    def test_remove_refuses_running_worker(self):
+        self.ready_account()
+        self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:2',1,2,'t','',1)")
+        self.store.db.execute("INSERT INTO workers(topic,provider,prompt,status,account_alias,created,updated) "
+                              "VALUES ('1:2','opencode','x','running','host',0,0)")
+        self.assert_remove_refused('worker')
+        self.store.db.execute("UPDATE workers SET status='done'")
+        self.assertTrue(self.call('account.remove', alias='host').ok)
+
+    def test_remove_checks_live_parent_account_after_a_switch_and_ignores_exited_hosts(self):
+        self.ready_account()
+        self.assertTrue(self.register('other').ok)
+        self.assertTrue(self.call('opencode.use', alias='other').ok)
+        directory = self.store.directory / 'hosts' / 'coordinator-test'
+        directory.mkdir(parents=True)
+        (directory / 'pid').write_text(str(os.getpid()))
+        host = {'provider': 'opencode', 'account': 'host', 'id': directory.name}
+        self.store.put('coordinator_host', host)
+        self.assert_remove_refused('parent')
+        other = directory.parent / 'coordinator-other'
+        other.mkdir()
+        (other / 'pid').write_text(str(os.getpid()))
+        self.store.put('coordinator_host', dict(host, id=other.name, account='other'))
+        self.store.put('coordinator:1:2_host', host)
+        self.assert_remove_refused('parent')
+        (directory / 'exit.json').write_text('{}')
+        self.assertTrue(self.call('account.remove', alias='host').ok)
+        self.assertEqual(self.store.get('coordinator:1:2_host'), host)
+
+    def test_remove_refuses_trash_failure_and_ambiguous_alias_without_changes(self):
+        self.ready_account()
+        self.store.put('opencode_credit_probed_at:host', 123)
+        with patch('coordinator.host_os.move_to_trash', side_effect=OSError):
+            self.assert_remove_refused('Trash')
+        self.store.put('antigravity_accounts', {'host': {}})
+        self.assert_remove_refused('provider')
+
+    def test_remove_skips_missing_home_and_does_not_follow_home_or_root_links(self):
+        home = self.ready_account().parent
+        outside = self.root / 'outside'
+        home.rename(outside)
+        home.symlink_to(outside)
+        self.assertTrue(self.register('other').ok)
+        self.assertTrue(self.register('missing').ok)
+        (home.parent / 'missing').rmdir()
+        self.assertTrue(self.call('account.remove', alias='missing').ok)
+        self.assertTrue(self.call('account.remove', alias='host').ok)
+        self.assertTrue(home.is_symlink())
+        self.assertTrue((outside / 'key').exists())
+        home.parent.rename(self.root / 'profiles')
+        home.parent.symlink_to(self.root / 'profiles')
+        self.assertTrue(self.call('account.remove', alias='other').ok)
+        self.assertTrue((home.parent / 'other').is_dir())
+        self.assertFalse(self.trash.exists())
+        self.assertEqual(opencode_accounts.accounts(self.store), {})
 
     def test_account_folders_refuse_symlinks_and_unrelated_contents(self):
         outside = self.root / 'outside'

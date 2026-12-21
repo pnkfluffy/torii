@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 from coordinator import host_os
 from coordinator import antigravity_accounts, antigravity_runtime, control_api
 from coordinator.accounts import AccountBroker
+from coordinator.claude_settings import PSTACK, PSTACK_VERSION
 from coordinator.control_api import Refused
 from coordinator.extension import Native, optional
 from coordinator.host import HostClient
@@ -24,7 +25,7 @@ from coordinator.service import Service
 from coordinator.store import Store
 from coordinator.workers import WorkerPool
 from tests.fake_agy import USAGE, install_fake_agy, sign_in
-from tests.support import read_jsonl, select_added_codex_account, stop_test_hosts, until
+from tests.support import read_jsonl, select_added_codex_account, stop_test_hosts, until, owner_request
 
 
 usage_events = optional('usage_events')
@@ -91,7 +92,8 @@ class AntigravityCase(unittest.IsolatedAsyncioTestCase):
 
     def spawn(self, task, **options):
         return control_api.call(self.store, 'workers.spawn', {'task': task['id'], 'provider': 'antigravity',
-                                'prompt': 'short prompt', **options}, topic='1:2')
+                                'prompt': 'short prompt', **options,
+                                    'kind': 'general', 'message': owner_request(self.store, task['id'])}, topic='1:2')
 
     async def run_worker(self, session=None, prompt='short prompt', **options):
         options.setdefault('fresh', session is None)
@@ -445,15 +447,18 @@ class AntigravityWorkerTests(AntigravityCase):
         self.scenario(echo_headers=True)
         entries = {'notes': {'type': 'http', 'url': 'https://example.test/mcp',
                              'headers': {'Authorization': 'Bearer header-secret-value'}}}
+        asked = []
 
-        def read(store, scrub=None, *, topic=None, reserved_names=('torii',)):
+        def read(store, scrub=None, *, topic=None, task=None, reserved_names=('torii',)):
             from coordinator.shared_mcp import extend_scrubber
+            asked.append((topic, task))
             extend_scrubber(entries, scrub)
             return entries
 
         with patch('coordinator.providers.read_shared_mcp_entries', read):
-            result = await self.run_worker()
+            result = await self.run_worker(task=self.task['id'])
         self.assertTrue(result.success, result.error)
+        self.assertEqual(asked, [('1:2', self.task['id'])])
         self.assertEqual(self.calls('session/new')[0]['message']['params']['mcpServers'],
                          antigravity_runtime.mcp_servers(entries))
         self.assertNotIn('header-secret-value', result.text)
@@ -669,11 +674,6 @@ class AntigravityWorkerTests(AntigravityCase):
         broker = antigravity_accounts.AntigravityBroker(self.store)
         self.assertFalse(broker.signed_in('one'))
         self.assertIsNone(broker.select())
-
-    async def test_goals_are_refused(self):
-        result = await self.run_worker(goal='ship it')
-        self.assertEqual((result.success, result.failure_code), (False, 'start_failed'))
-        self.assertEqual(self.calls(), [])
 
     async def test_pool_runs_a_spawned_worker_and_pins_the_account(self):
         pool = WorkerPool(self.store, self.runner, AccountBroker(self.store))
@@ -909,6 +909,185 @@ class AntigravityLaunchTests(AntigravityCase):
         for path in (self.store.directory / 'hosts').rglob('*'):
             if path.is_file():
                 self.assertNotIn(b'fake-secret-4b1d', path.read_bytes(), path)
+
+
+class AntigravityGoalTests(AntigravityCase):
+    """A goal worker on Antigravity keeps Claude's steered-goal contract through the ACP prompt and steer path."""
+
+    def setUp(self):
+        super().setUp()
+        self.register()
+        self.task = self.job()
+        self.pool = WorkerPool(self.store, self.runner, AccountBroker(self.store))
+
+    async def finish(self, goal='Tests pass', **options):
+        spawned = self.spawn(self.task, goal=goal, **options)
+        self.assertTrue(spawned.ok, spawned.text)
+        worker = await asyncio.wait_for(self.pool.run(self.pool.get(spawned.data['worker']), self.store.topic('1:2')), 30)
+        return worker, json.loads(worker['result'])
+
+    def prompts(self):
+        return [call['message']['params']['prompt'][0]['text'] for call in self.calls('session/prompt')]
+
+    async def test_the_first_prompt_carries_the_goal_and_the_result_contract_and_done_succeeds(self):
+        self.scenario(report='RESULT: done')
+        worker, result = await self.finish()
+        self.assertEqual((worker['status'], result['success'], result['failure_code']), ('done', True, None))
+        prompt, = self.prompts()
+        self.assertIn('End your final reply with one line: RESULT: done, RESULT: blocked <why>', prompt)
+        self.assertTrue(prompt.endswith('short prompt\n\n/goal Tests pass\nThe line above is your goal. Keep working '
+                                        'until it is met. A later message /goal <condition> replaces it, and /goal '
+                                        'clear removes it. End with RESULT: done only when the goal is met; otherwise '
+                                        'end with RESULT: blocked <why>.'), prompt[-400:])
+        self.assertIsNone(result['goal_status'])
+
+    async def test_blocked_and_missing_results_fail_like_a_claude_goal_worker(self):
+        for report, code, detail in (('RESULT: blocked the fixture has no network', 'blocked',
+                                      'RESULT: blocked the fixture has no network'),
+                                     (None, 'goal_unmet', 'unreported')):
+            with self.subTest(report=report):
+                self.scenario(report=report)
+                worker, result = await self.finish()
+                self.assertEqual((worker['status'], result['success'], result['failure_code'], result['failure_detail']),
+                                 ('done', False, code, detail))
+        self.scenario()
+        worker, result = await self.finish(goal=None)
+        self.assertEqual((result['success'], result['failure_code'], result['goal_status']), (True, None, None))
+
+    async def test_trailing_html_goal_markers_do_not_hide_the_result_line(self):
+        for report in ('RESULT: done\n<!-- GOAL_COMPLETE -->',
+                       'RESULT: done\n\n<!-- GOAL_COMPLETE -->\n',
+                       '<!-- GOAL_COMPLETE -->\nRESULT: done'):
+            with self.subTest(report=report):
+                self.scenario(report=report)
+                worker, result = await self.finish()
+                self.assertEqual((worker['status'], result['success'], result['failure_code'], result['goal_status']),
+                                 ('done', True, None, None))
+        for report, code, detail in (
+                ('RESULT: blocked missing fixture\n<!-- GOAL_COMPLETE -->', 'blocked', 'RESULT: blocked missing fixture'),
+                ('RESULT: partial tests left\n<!-- GOAL_COMPLETE -->', 'partial', 'RESULT: partial tests left'),
+                ('RESULT: done\nExtra prose', 'goal_unmet', 'unreported'),
+                ('<!-- GOAL_COMPLETE -->', 'goal_unmet', 'unreported')):
+            with self.subTest(report=report):
+                self.scenario(report=report)
+                worker, result = await self.finish()
+                self.assertEqual((worker['status'], result['success'], result['failure_code'], result['failure_detail']),
+                                 ('done', False, code, detail))
+
+    async def test_a_running_goal_changes_through_the_queued_steer_and_a_cleared_goal_needs_no_result(self):
+        self.scenario(hold=True)
+        service = Service(self.store, None, self.runner, self.cwd)
+        spawned = self.spawn(self.task, goal='Tests pass')
+        worker_id = spawned.data['worker']
+        running = asyncio.create_task(service.workers.run(service.workers.get(worker_id), self.store.topic('1:2')))
+        await until(lambda: len(self.calls('session/prompt')) == 1)
+        await until(lambda: worker_id in service.workers.controls)
+        for count, condition in ((2, 'Docs updated'), (3, 'clear')):
+            changed = control_api.call(self.store, 'workers.goal', {'worker': worker_id, 'condition': condition})
+            self.assertTrue(changed.ok, changed.text)
+            self.assertTrue(await service.controls_once())
+            await until(lambda: len(self.calls('session/prompt')) == count)
+            steer = self.calls('session/prompt')[-1]['message']['params']
+            self.assertEqual(steer['prompt'][0]['text'], '/goal ' + condition)
+            self.assertEqual(len(steer['_meta']['toriiSteers']), 1)
+            state, receipt = self.store.db.execute(
+                "SELECT state,result FROM service_requests WHERE op='workers.goal' ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertEqual(state, 'done')
+            self.assertIn(json.loads(receipt)['receipt'], ('queued', 'received'))
+        self.assertIsNone(service.workers.get(worker_id)['goal'])
+        (self.binary.parent / 'release').touch()
+        worker = await asyncio.wait_for(running, 30)
+        result = json.loads(worker['result'])
+        self.assertEqual((worker['status'], result['success'], result['failure_code']), ('done', True, None))
+        self.assertEqual(result['text'], 'turn 3 model-a:medium /goal clear')
+
+    async def test_a_goal_changed_while_queued_reaches_the_first_prompt(self):
+        self.scenario(report='RESULT: done')
+        spawned = self.spawn(self.task, goal='Tests pass')
+        changed = control_api.call(self.store, 'workers.goal', {'worker': spawned.data['worker'], 'condition': 'Docs updated'})
+        self.assertTrue(changed.ok, changed.text)
+        worker = await asyncio.wait_for(self.pool.run(self.pool.get(spawned.data['worker']), self.store.topic('1:2')), 30)
+        self.assertTrue(json.loads(worker['result'])['success'])
+        prompt, = self.prompts()
+        self.assertIn('\n\n/goal Docs updated\nThe line above is your goal.', prompt)
+        self.assertNotIn('Tests pass', prompt)
+
+    async def test_reattach_keeps_the_goal_turn_and_sends_nothing_new(self):
+        self.scenario(hold=True, report='RESULT: done')
+        self.worker = self.spawn(self.task, goal='Tests pass').data['worker']
+        options = dict(host_id='worker-41', current_goal=lambda: 'Tests pass')
+        running = asyncio.create_task(self.run_worker(control=RunControl(), **options))
+        await until(lambda: len(self.calls('session/prompt')) == 1)
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        before = len(self.calls())
+        replacement = ProviderRunner(self.store.directory, opencode_store=self.store)
+        attached = asyncio.create_task(replacement.run(
+            'antigravity', 'short prompt', self.cwd, None, fresh=True, worker_id=self.worker, topic='1:2',
+            attach=True, control=RunControl(), **options))
+        await asyncio.sleep(0.2)
+        self.assertFalse(attached.done())
+        (self.binary.parent / 'release').touch()
+        result = await asyncio.wait_for(attached, 20)
+        self.assertTrue(result.success, result.error)
+        self.assertIsNone(result.goal_status)
+        self.assertEqual(len(self.calls()), before)
+        self.assertEqual(self.prompts()[0].count('/goal Tests pass'), 1)
+
+
+class AntigravityPstackTests(AntigravityCase):
+    """A dev chat gives an Antigravity worker a read-only pointer to the pinned pstack skills."""
+
+    def setUp(self):
+        super().setUp()
+        self.register()
+        self.task = self.job()
+        self.pool = WorkerPool(self.store, self.runner, AccountBroker(self.store))
+        self.claude = self.root / 'claude-home'
+        self.install = self.claude / 'plugins/cache/pstack-claude/pstack' / PSTACK_VERSION
+        (self.install / 'skills/poteto-mode').mkdir(parents=True)
+        (self.install / 'skills/poteto-mode/SKILL.md').write_text('# poteto-mode\n')
+        (self.claude / 'claude-login.json').write_text('{"token": "claude-login-7c1e"}')
+        self.registry = self.claude / 'plugins/installed_plugins.json'
+        self.registry.write_text(json.dumps({'plugins': {PSTACK: [
+            {'scope': 'user', 'version': PSTACK_VERSION, 'installPath': str(self.install)}]}}))
+        self.store.put('accounts', {'work': {'config_dir': str(self.claude)}})
+
+    async def launch(self, tags, work='dev'):
+        self.store.put('chat_tags:1:2', tags)
+        spawned = self.spawn(self.task, work=work)
+        self.assertTrue(spawned.ok, spawned.text)
+        worker = await asyncio.wait_for(self.pool.run(self.pool.get(spawned.data['worker']), self.store.topic('1:2')), 30)
+        self.assertEqual(worker['status'], 'done', worker['result'])
+        problem = self.store.db.execute("SELECT detail FROM problems WHERE code='pstack-missing' AND worker=?",
+                                        (worker['id'],)).fetchone()
+        return worker, self.calls('session/prompt')[-1]['message']['params']['prompt'][0]['text'], problem
+
+    async def test_dev_chats_point_at_the_pinned_skills_and_record_the_pin(self):
+        pointer = 'Skills: pstack is installed read-only at %s.' % (self.install / 'skills')
+        worker, prompt, problem = await self.launch(['dev_agent'])
+        self.assertIn(pointer, prompt)
+        self.assertIn('poteto-mode/references/agy-tools.md', prompt)
+        self.assertEqual((worker['pstack_at_pin'], problem), (1, None))
+        self.assertEqual(self.calls('initialize')[-1]['home'], str(self.account))
+        for path in [*(self.store.directory / 'hosts').rglob('*'), self.binary.parent / 'calls.jsonl']:
+            if path.is_file():
+                self.assertNotIn(b'claude-login-7c1e', path.read_bytes(), path)
+                self.assertNotIn(b'claude-login.json', path.read_bytes(), path)
+        worker, prompt, problem = await self.launch([])
+        self.assertNotIn('Skills: pstack', prompt)
+        self.assertEqual((worker['pstack_at_pin'], problem), (None, None))
+        worker, prompt, problem = await self.launch(['dev_agent'], work='research')
+        self.assertIn(pointer, prompt)
+        self.assertIsNone(worker['pstack_at_pin'])
+
+    async def test_a_dev_chat_without_the_pinned_pstack_records_it_missing(self):
+        self.registry.write_text(json.dumps({'plugins': {PSTACK: [
+            {'scope': 'user', 'version': '0.0.1', 'installPath': str(self.install)}]}}))
+        worker, prompt, problem = await self.launch(['dev_agent'])
+        self.assertNotIn('Skills: pstack', prompt)
+        self.assertEqual((worker['pstack_at_pin'], tuple(problem)), (0, ('provider=antigravity expected=%s found=none'
+                                                                         % PSTACK_VERSION,)))
 
 
 if __name__ == '__main__':

@@ -361,7 +361,8 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
         message = self.message(text='Use Claude for this job.')
         task = self.store.task_create(TOPIC, 'Build', origin=message, worktree=self.tmp.name)
         for work in (None, 'dev', 'research'):
-            params = {'task': task['id'], 'provider': 'claude', 'prompt': 'Do it', 'message': message}
+            params = {'task': task['id'], 'provider': 'claude', 'prompt': 'Do it', 'message': message,
+                      'kind': 'general'}
             if work is not None:
                 params['work'] = work
             result = self.call('workers.spawn', params)
@@ -787,7 +788,8 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
         telegram = Telegram.__new__(Telegram)
         with patch.object(telegram, '_call', return_value=[]) as call:
             await telegram.updates(42)
-        self.assertEqual(call.call_args.args[1]['allowed_updates'], ['message', 'callback_query', 'message_reaction', 'my_chat_member'])
+        self.assertEqual(call.call_args.args[1]['allowed_updates'], ['message', 'callback_query', 'message_reaction', 'my_chat_member', 'poll',
+                                                                   'poll_answer'])
 
     async def test_startup_checks_bot_membership_once_per_linked_chat(self):
         self.telegram.call.side_effect = [{'id': 99}, {'status': 'member'}, {'status': 'administrator'}]
@@ -823,3 +825,9 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(original, mcp.tools_hash())
         with patch.dict(mcp.TOOLS, dict(reversed(list(mcp.TOOLS.items()))), clear=True):
             self.assertEqual(original, mcp.tools_hash())
+
+    def test_reply_targets_read_only_whole_numbers_and_never_raise(self):
+        from coordinator.reactions import REPLY_TOOL, reply_targets
+        blocks = [{'type': 'tool_use', 'name': REPLY_TOOL, 'input': {'reply_to': value}}
+                  for value in (7, '8', '-9', '--1', '-', '', '1.0', ' 2', True, '1' * 20)]
+        self.assertEqual(reply_targets(blocks), {7, 8, -9})

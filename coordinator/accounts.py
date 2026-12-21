@@ -412,7 +412,7 @@ class AccountBroker:
         saved = self.store.get('account_blocks', {})
         kept = {alias: block for alias, block in saved.items()
                 if isinstance(block, dict) and block.get('window') != 'five_hour'
-                and (block.get('until') is None or block['until'] > now)}
+                and (block.get('until') is None or block['until'] > now >= (block.get('observed_at') or 0))}
         for alias, block in saved.items():
             snapshot = _dict(_dict(self.store.get('account_status', {})).get(alias))
             if (isinstance(block, dict) and block.get('reason') == 'threshold'

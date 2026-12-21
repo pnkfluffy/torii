@@ -4,12 +4,12 @@ import time
 
 from .accounts import AccountBroker, account_pick, signed_in
 from .codex_accounts import CodexBroker
-from .codex_session import CodexCoordinatorSession, codex_binary, codex_transcript_receipts, transcript_path
+from .codex_session import CodexCoordinatorSession, codex_binary, codex_transcript_entries, transcript_path
 from .failures import internal_detail
 from .host import HostClient
-from . import opencode_runtime, problems
-from .parent_state import (effective_agent, failed_start, missing_cli, provider_out, providers, recover_lost_turns,
-                           settle, topic_enabled)
+from . import opencode_runtime, problems, stream_stops
+from .parent_state import (effective_agent, failed_start, followups, hand_over, missing_cli, provider_out, providers,
+                           topic_enabled)
 from .session import AccountsUnavailable, CoordinatorSession
 
 
@@ -39,7 +39,7 @@ def ready(store, accounts, codex, key, provider, runner=None, model=None):
     if provider == 'claude':
         return accounts.select(model=effective_agent(store, key, 'claude', model)['model'])
     if provider == 'codex':
-        return codex.parent_account() if codex_binary(store, runner) else None
+        return codex.parent_account(effective_agent(store, key, 'codex')['model']) if codex_binary(store, runner) else None
     if provider == 'opencode':
         try:
             return opencode_runtime.parent_ready(store)
@@ -83,7 +83,9 @@ def unavailable(store, accounts, codex, key='coordinator'):
         return unavailable(store, key)
     if preference == 'codex':
         reset = codex.account_state(alias, parent=True).get('until')
-        return AccountsUnavailable(reset, provider=preference, alias=alias)
+        model = effective_agent(store, key, preference)['model']
+        return AccountsUnavailable(reset, provider=preference, alias=alias,
+                                   model=model if codex.managed() and not codex.offered(model) else None)
     resets = [reset for reset in (accounts.earliest_reset(model=effective_agent(store, key, 'claude')['model']), codex.account_state(alias, parent=True).get('until'))
               if reset is not None]
     known_codex = codex.managed()
@@ -139,7 +141,7 @@ async def retry_paused(store, pause_key):
                 blocks = store.get('codex_account_blocks', {}) or {}
                 if (blocks.get(alias, {}).get('reason') in ('quota', 'threshold')
                         and blocks[alias].get('credits') is not True and not CodexBroker(store).has_credits(alias)):
-                    blocks.pop(alias)
+                    blocks[alias] = dict(blocks[alias], owner_retry=True)
                     store.put('codex_account_blocks', blocks)
             await refresh_codex_accounts(store)
 
@@ -152,6 +154,7 @@ async def choose_parent(store, accounts, codex, key='coordinator', runner=None, 
             return host.get('provider', 'claude'), host['account']
         with store.db:
             store.put(key + '_host', None)
+        stream_stops.reconcile(store, key)
     if providers(store, key)[0] == 'codex' and not codex_binary(store, runner):
         missing_cli(store, key, 'codex', runner.binaries['codex'] if runner else 'codex')
     provider, alias = route(store, accounts, codex, key, runner, model)
@@ -160,30 +163,23 @@ async def choose_parent(store, accounts, codex, key='coordinator', runner=None, 
     return provider, alias
 
 
-def settle_previous(store, key, provider, native, accounts, codex):
-    rows = store.get(key + '_lost') or []
-    if not rows:
-        return
+def previous_followups(store, provider, native, accounts, codex):
+    """A reader of the previous conversation in transcript order, for a provider whose transcript shows confirmed
+    replies. An ACP parent ends its messages per prompt and has none."""
     if provider == 'claude':
         try:
             path = accounts.transcript(native) if native else None
         except Exception:
             path = None
-        recorded = lambda rows: CoordinatorSession.transcript_receipts(
-            path, rows, store.message_batch_ids(rows)) if path else set()
-    elif provider == 'antigravity':
-        from .antigravity_parent import journal_receipts
-        host = (store.get(key + '_antigravity') or {}).get('host')
-        path = store.directory / 'hosts' / host / 'writes.jsonl' if host else None
-        recorded = lambda rows: journal_receipts(path, rows) if path else set()
-    elif provider == 'opencode':
-        root = opencode_runtime.parent_root(store, key)
-        recorded = lambda rows: opencode_runtime.parent_receipts(root, native, rows) if native else set()
-    else:
+        return lambda rows: CoordinatorSession.transcript_followups(path, rows, store.message_batch_ids(rows))
+    if provider != 'codex' or not native:
+        return None
+
+    def followed(rows):
         path = next((path for profile in codex.accounts().values()
                      if (path := transcript_path(profile.get('config_dir'), native))), None)
-        recorded = lambda rows: codex_transcript_receipts(path, rows) if path else set()
-    settle(store, key, rows, recorded)
+        return followups(codex_transcript_entries(path, rows) if path else ())
+    return followed
 
 
 def switch_reason(store, previous, provider, accounts, codex, key='coordinator'):
@@ -198,10 +194,13 @@ def switch_reason(store, previous, provider, accounts, codex, key='coordinator')
         if failed.get('missing'):
             return 'the %s CLI is missing' % previous
         return 'the %s agent did not start' % labels[previous]
-    connected = (codex.managed() if order[0] == 'codex' else order[0] != 'claude' or any(
+    chatgpt = order[0] == 'codex'
+    connected = (codex.managed() if chatgpt else order[0] != 'claude' or any(
         signed_in(store, name, profile) for name, profile in (store.get('accounts', {}) or {}).items()))
     if provider in order[1:] and connected and provider_out(store, key, order[0], accounts):
-        return '%s is out of usage' % labels[order[0]]
+        model = chatgpt and effective_agent(store, key, order[0])['model']
+        return ('no ChatGPT account offers %s' % model if model and not codex.offered(model)
+                else '%s is out of usage' % labels[order[0]])
     if not agent['picked'] and store.get(key + '_selection_cleared'):
         return 'this chat is back on the default agent'
     if provider == order[0] and previous in order[1:] and (current or not preference):
@@ -225,6 +224,7 @@ async def start(store, runner, cwd, model, instructions, **kwargs):
     from .providers import ProviderRunner
     binary_runner = runner if isinstance(runner, ProviderRunner) else None
     key = session_key(store, cwd, kwargs.get('topic'))
+    stream_stops.reconcile(store, key)
     host = store.get(key + '_host') or {}
     factories = {'claude': CoordinatorSession.start, 'codex': CodexCoordinatorSession.start,
                  'opencode': OpenCodeParentSession.start, 'antigravity': AntigravityParentSession.start}
@@ -239,39 +239,43 @@ async def start(store, runner, cwd, model, instructions, **kwargs):
 
     async def launch(provider, alias):
         switched = provider != previous and (original_session or store.get(key + '_provider'))
-        saved_opencode = store.get(key + '_opencode') or {}
-        if (provider == previous == 'opencode' and saved_opencode.get('account')
-                and saved_opencode['account'] != opencode_accounts.active(store) and not store.get(key + '_host')):
-            switched = True
-        saved_antigravity = store.get(key + '_antigravity') or {}
-        if (provider == previous == 'antigravity' and saved_antigravity.get('account')
-                and saved_antigravity['account'] != alias and not store.get(key + '_host')):
-            switched = True
-        notice = store.get(key + '_switch')
         before = {suffix: store.get(key + suffix) for suffix in ('_session', '_fresh', '_switch', '_opencode', '_antigravity')}
+        accounts_by_provider = {'opencode': opencode_accounts.active(store), 'antigravity': alias}
+        if provider == previous and provider in accounts_by_provider and not store.get(key + '_host'):
+            saved = (before['_' + provider] or {}).get('account')
+            switched = bool(saved and saved != accounts_by_provider[provider])
+        notice = before['_switch']
+        requested = store.get(key + '_new')
+        renewed = bool(switched or (requested and not store.get(key + '_host')))
         try:
             if switched:
                 notice = {'from': previous, 'to': provider,
                           'reason': switch_reason(store, previous, provider, accounts, codex, key)}
+            if renewed:
+                followed = previous_followups(store, previous, original_session, accounts, codex)
                 with store.db:
-                    for suffix in ('_session', '_fresh', '_opencode', '_antigravity'):
+                    hand_over(store, key, followed)
+                    for suffix in ('_session', '_fresh', '_opencode', '_antigravity', '_new'):
                         store.put(key + suffix, None)
+                    if requested or provider == 'opencode':
+                        before['_opencode_recovery'] = store.get(key + '_opencode_recovery')
+                        store.put(key + '_opencode_recovery', None)
                     store.put(key + '_switch', notice)
             selected_model = effective_agent(store, key, provider, model)['model']
             session = await factories[provider](store, runner, cwd, selected_model, instructions, **kwargs)
-        except BaseException:
+        except BaseException as error:
             with store.db:
-                for suffix, value in before.items():
+                kept = not isinstance(error, Exception) and (store.get(key + '_host') or {}).get('id') not in (
+                    None, host.get('id'))
+                for suffix, value in () if kept else dict(before, _new=requested or store.get(key + '_new')).items():
                     store.put(key + suffix, value)
             raise
-        if switched:
-            settle_previous(store, key, previous, original_session, accounts, codex)
         if session is None:
             return None
         session.switched = bool(notice and notice['to'] == provider)
         session.switch = notice if session.switched else None
+        session.renewed = renewed
         with store.db:
-            recover_lost_turns(store, key, switched)
             store.put(key + '_provider', provider)
             if (store.get(key + '_start_failed') or {}).get('provider') == provider:
                 store.put(key + '_start_failed', None)

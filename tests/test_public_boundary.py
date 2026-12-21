@@ -21,7 +21,7 @@ INHERITED_CLAUDE_CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'AN
 
 
 class PublicLaunchBoundaryTests(session_tests.CoordinatorSessionTestsSupport, unittest.IsolatedAsyncioTestCase):
-    async def test_public_mode_puts_no_token_in_any_launch_env(self):
+    async def test_public_mode_keeps_account_credentials_out_of_launch_environments(self):
         self.account_service()
         forbidden = {'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'ANTHROPIC_BASE_URL',
                      'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH', 'NODE_EXTRA_CA_CERTS'}
@@ -70,7 +70,7 @@ class PublicLaunchBoundaryTests(session_tests.CoordinatorSessionTestsSupport, un
                 with self.subTest(launch=name):
                     self.assertEqual(call.args[1]['env']['TORII_ENV_KEEP'], 'kept')
                     self.assertEqual(forbidden & set(call.args[1]['env']), set())
-                    self.assertEqual(call.kwargs['private']['env'], {})
+                    self.assertEqual(set(call.kwargs['private']['env']), {'TORII_MCP_AUTHORITY'} if name == 'parent' else set())
                     self.assertEqual(call.args[1]['env'], parent.router.environment('a'))
             with self.subTest(launch='tldr'):
                 self.assertEqual(forbidden & set(native.await_args.args[1]), set())

@@ -171,10 +171,14 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def feed(self):
-        await self.service.feed_once()
-        if self.service.feed_tasks:
-            await self.service.feed_tasks[next(iter(self.service.feed_tasks))]
-        await self.service.feed_once()
+        while True:
+            started = await self.service.feed_once()
+            tasks = set(self.service.feed_tasks.values()) | {
+                task for task in self.service.audio_tasks.values() if not task.done()}
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            elif not started:
+                break
 
     async def test_unauthorized_and_disabled_media_are_not_downloaded(self):
         self.assertEqual(self.store.accept(photo(2, user=8)), 'unauthorized')
@@ -604,7 +608,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any('ffmpeg is required for Parakeet voice transcription' in text for text in self.reports()))
         launch.assert_not_called()
 
-    async def test_audio_notes_keep_later_messages_in_send_order(self):
+    async def test_audio_notes_do_not_block_later_messages(self):
         self.api.files = {'voice-2': b'first', 'voice-3': b'second'}
         gate = asyncio.Event()
         async def fake_engine(path, state=None, **kwargs):
@@ -612,19 +616,25 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 await gate.wait()
                 return 'First transcript'
             return 'Second transcript'
-        self.store.accept(update(2, '', voice={'file_id': 'voice-2', 'mime_type': 'audio/ogg'}))
-        self.store.accept(update(3, '', video_note={'file_id': 'voice-3', 'mime_type': 'video/mp4'}))
+        self.store.accept(update(2, '', voice={'file_id': 'voice-2', 'mime_type': 'audio/ogg', 'duration': 10}))
+        self.store.accept(update(3, '', video_note={'file_id': 'voice-3', 'mime_type': 'video/mp4', 'duration': 10}))
         self.store.accept(update(4, 'Text after notes'))
+        row3 = self.store.db.execute('SELECT id FROM messages WHERE telegram_message=3').fetchone()['id']
         with patch.object(media, 'transcribe_audio', side_effect=fake_engine):
             await self.service.feed_once()
-            await asyncio.sleep(0)
-            self.assertEqual(self.session.sent, [])
+            await asyncio.wait_for(self.service.audio_tasks[row3], 2)
+            await self.service.feed_once()
+            if self.service.feed_tasks:
+                await asyncio.wait_for(asyncio.gather(*set(self.service.feed_tasks.values())), 2)
+            prompts = sent_parts(self.session)
+            self.assertEqual(len(prompts), 2)
+            self.assertIn('Text after notes', prompts[0])
+            self.assertIn('Second transcript', prompts[1])
             gate.set()
-            await asyncio.gather(*self.service.feed_tasks.values())
+            await self.feed()
         prompts = sent_parts(self.session)
-        self.assertIn('First transcript', prompts[0])
-        self.assertIn('Second transcript', prompts[1])
-        self.assertIn('Text after notes', prompts[2])
+        self.assertEqual(len(prompts), 3)
+        self.assertIn('First transcript', prompts[2])
 
     async def test_audio_file_in_another_channel_is_transcribed(self):
         with self.store.db:
@@ -876,10 +886,14 @@ class PlatformVoiceHarness(unittest.IsolatedAsyncioTestCase):
                 patch.object(transcription.shutil, 'which', return_value=ffmpeg), \
                 patch.object(asyncio, 'create_subprocess_exec', side_effect=self.fake_exec), \
                 patch.object(transcription.os, 'killpg'):
-            await self.service.feed_once()
-            if self.service.feed_tasks:
-                await asyncio.wait_for(asyncio.gather(*self.service.feed_tasks.values(), return_exceptions=True), 5)
-            await self.service.feed_once()
+            while True:
+                started = await self.service.feed_once()
+                tasks = set(self.service.feed_tasks.values()) | {
+                    task for task in self.service.audio_tasks.values() if not task.done()}
+                if tasks:
+                    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
+                elif not started:
+                    break
         delivered = [entry[1] for entry in (self.session.sent if self.session else [])]
         reports = [row[0] for row in self.store.db.execute('SELECT text FROM outbox ORDER BY id')]
         outcome = ('delivered with transcript' if delivered and TRANSCRIPT in delivered[0]

@@ -1,3 +1,4 @@
+import functools
 import os
 import shlex
 import sys
@@ -41,6 +42,11 @@ def _security_guard(event, args):
 
 sys.addaudithook(_security_guard)
 
+from coordinator import host_os
+
+if host_os.macos():
+    os.environ['OPENSSL_X509_TEA_DISABLE'] = '1'
+
 from coordinator import extension
 from coordinator import accounts
 from coordinator import store
@@ -54,6 +60,9 @@ _test_local_overrides_patch = patch.object(
 _test_local_overrides_patch.start()
 _test_secret_homes_patch = patch.object(store, '_secret_homes', return_value=[])
 _test_secret_homes_patch.start()
+_tree_maker = extension.optional('tree_maker')
+if _tree_maker is not None:
+    patch.object(_tree_maker, 'trees_root', new=functools.wraps(_tree_maker.trees_root)(lambda: None)).start()
 
 install_test_host_cleanup()
 install_inprocess_scans()

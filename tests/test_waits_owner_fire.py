@@ -6,6 +6,7 @@ from coordinator.waits import owner_header
 from tests import test_waits
 from tests.test_service import TOPIC, ServiceTestsSupport, owner_update
 from tests.test_waits import BUTTONS, owner_answer
+from tests.support import owner_request
 
 
 class OwnerWaitFireTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
@@ -26,7 +27,8 @@ class OwnerWaitFireTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
                                 topic=TOPIC, source_worker=source_worker)
 
     def worker(self, task):
-        spawned = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Build')
+        spawned = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Build',
+                            kind='general', message=owner_request(self.store, task['id']))
         with self.store.db:
             self.store.db.execute("UPDATE workers SET status='running' WHERE id=?", (spawned.data['worker'],))
         return spawned.data['worker']
@@ -159,6 +161,27 @@ class OwnerWaitFireTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fired.get('isError'), fired)
         self.assertEqual((self.store.wait_get(wait['id'])['state'], self.store.wait_get(wait['id'])['outcome']),
                          ('fired', 'due'))
+
+    async def test_pending_fire_on_owner_wait_posts_lost_timer_notice_with_no_outbox(self):
+        with self.store.db:
+            self.store.put('coordinator_home_topic', None)
+            self.store.put('event_notes', True)
+        task = self.job()
+        owner_wait = self.wait(task, ask='Confirm order')
+        timer = self.wait(task, kind='time', ask='Check Gmail for vendor reply', at='2999-01-03T00:05:00Z')
+        answer = owner_answer(self.store, owner_wait, 'Confirmed', telegram_message=951)
+        result = self.fire(owner_wait, answer)
+        self.assertTrue(result.ok, result.text)
+        self.assertEqual(self.store.wait_get(owner_wait['id'])['state'], 'fired')
+        self.assertEqual(self.store.wait_get(timer['id'])['state'], 'cancelled')
+        events = [dict(row) for row in self.store.db.execute("SELECT * FROM messages WHERE kind='event' ORDER BY id")]
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual((event['topic'], event['kind'], event['from_name']), (TOPIC, 'event', 'Torii'))
+        self.assertIn('Job %d reopened.' % task['number'], event['text'])
+        self.assertIn('wait %d, 2999-01-03T00:05:00+00:00: "Check Gmail for vendor reply"' % timer['id'], event['text'])
+        self.assertIn('Re-arm it on its own job if it is still needed.', event['text'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
 
 
 if __name__ == '__main__':

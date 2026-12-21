@@ -10,12 +10,15 @@ import logging
 import re
 import time
 
+from . import job_card
 from .adapters import LABELS
+from .buttons import CHOSEN, copyable, disabled
 
 
 CANCEL_DATA = re.compile(r'envelope:(\d{1,18}):cancel\Z')
 AGAIN_DATA = re.compile(r'envelope:(\d{1,18}):again\Z')
 FILL_DATA = re.compile(r'envelope:(\d{1,18}):fill\Z')
+UPDATE_DATA = re.compile(r'update:([A-Za-z0-9_-]{1,48}):(confirm|cancel)\Z')
 NO_ARGUMENTS = 'Commands take no arguments now. Use the buttons below.'
 CARD_LIMIT = 4000
 PAGE = 8
@@ -24,6 +27,7 @@ BUTTON = 40
 LIVE_CARDS = 'account_live_cards'
 LIVE_DEBOUNCE_SECONDS = 30
 LIVE_DELIVERY_SECONDS = 15
+ONE_SHOT = frozenset(('secret.revoke', 'account.remove'))
 
 
 def _key(topic):
@@ -46,6 +50,11 @@ def _operation(label, op, page, **params):
     return label, {'op': op, 'params': params, 'page': page}
 
 
+def _styled(button, style):
+    """One button with a semantic color: primary for the next step, danger to destroy, success to confirm."""
+    return button[0], dict(button[1], style=style)
+
+
 def _back_row(name):
     """The one way back, to the parent page. Top cards have none."""
     if name.startswith('model:') or name == 'policy':
@@ -54,8 +63,6 @@ def _back_row(name):
         return [_view('Back', 'accounts:0')]
     if name == 'project':
         return [_command('Back', '/projects')]
-    if name == 'jobs':
-        return [_view('Back', 'project')]
     if name.startswith('secret:'):
         return [_view('Back', 'secrets:0')]
     if name.startswith('revoke:'):
@@ -65,27 +72,38 @@ def _back_row(name):
 
 def emit(store, topic, text, rows, reply_to=None, pending=None, where=None, in_place=False, edit_message=None):
     """Show a card. It replaces the delivered card when the owner tapped it or `in_place` answers its form."""
-    token = secrets.token_hex(8)
+    token = (job_card.TOKEN_PREFIX if where == 'jobs' else '') + secrets.token_hex(8)
     actions = []
     keyboard = []
     for row in rows:
         buttons = []
         for label, action in row:
             if 'url' in action:
-                buttons.append({'text': label, 'url': action['url']})
-                continue
-            index = len(actions)
-            actions.append(action)
-            buttons.append({'text': label, 'callback_data': f'torii:{token}:{index}'})
-        keyboard.append(buttons)
+                button = {'text': label, 'url': action['url']}
+            elif 'copy' in action:
+                if not copyable(action['copy']):
+                    continue
+                button = {'text': label, 'copy_text': {'text': action['copy']}}
+            elif 'disabled' in action:
+                button = disabled(label)
+            else:
+                button = {'text': label, 'callback_data': f'torii:{token}:{len(actions)}'}
+                actions.append({key: value for key, value in action.items() if key != 'style'})
+            buttons.append(dict(button, **({'style': action['style']} if action.get('style') else {})))
+        if buttons:
+            keyboard.append(buttons)
     previous = (store.get(_key(topic), {}) or {}).get('outbox')
     card = store.db.execute('SELECT telegram_message FROM outbox WHERE id=? AND delivered=1',
                             (previous,)).fetchone() if previous else None
     edit = edit_message or (card['telegram_message'] if card and (in_place or card['telegram_message'] == reply_to) else None)
     outbox = store.enqueue_report(topic, text, kind='status', reply_to=reply_to, edit=edit,
                                  reply_markup={'inline_keyboard': keyboard} if keyboard else None)
-    store.put(_key(topic), {'token': token, 'actions': actions, 'pending': pending,
-                            'outbox': outbox, 'where': where})
+    state = {'token': token, 'actions': actions, 'pending': pending, 'outbox': outbox, 'where': where}
+    if where in ('project', 'jobs'):
+        state['chat'] = store.chat()
+    if where == 'jobs':
+        state['digest'] = _digest(text, rows)
+    store.put(_key(topic), state)
 
 
 def clip(text, limit=300):
@@ -148,7 +166,7 @@ def setup_report(store, topic, text, reply_to=None):
         if stage in ('new', 'existing'):
             rows.append([_command('Back', '/setup back'), _command('Cancel', '/setup cancel')])
         elif not stage:
-            rows.append([_command('Start setup', '/setup')])
+            rows.append([_styled(_command('Start setup', '/setup'), 'primary')])
     rows.append([_view('Accounts', 'accounts:0'), _command('Projects', '/projects')])
     if state.get('stage') == 'first':
         previous = (store.get(_key(topic), {}) or {}).get('outbox')
@@ -201,7 +219,7 @@ def _digest(text, rows):
     return hashlib.sha256(json.dumps([text, [[label for label, _ in row] for row in rows]]).encode()).hexdigest()
 
 
-def _watch(store, topic, where, prefix, text, rows):
+def _watch(store, topic, where, prefix, text, rows, chosen=None):
     """Ask for a fresh account read, at most once per LIVE_DEBOUNCE_SECONDS, and remember the card just
     shown so `refresh_cards` can edit it when that read changes it."""
     from .account_status import COMPLETED, REQUESTED
@@ -213,7 +231,7 @@ def _watch(store, topic, where, prefix, text, rows):
     cards.pop(topic, None)
     if request > (store.get(COMPLETED, 0) or 0):
         cards[topic] = {'outbox': (store.get(_key(topic), {}) or {}).get('outbox'), 'where': where,
-                        'prefix': prefix, 'request': request, 'digest': _digest(text, rows)}
+                        'prefix': prefix, 'request': request, 'digest': _digest(text, rows), 'chosen': chosen}
     store.put(LIVE_CARDS, cards)
 
 
@@ -248,7 +266,7 @@ def _refresh_cards(store, final):
         cards.pop(topic)
         text, rows = _live(store, topic, card['where'], card['prefix'])
         if _digest(text, rows) != card['digest']:
-            emit(store, topic, text, rows, where=card['where'], in_place=True)
+            emit(store, topic, text, _selected(card.get('chosen')) + rows, where=card['where'], in_place=True)
     store.put(LIVE_CARDS, cards)
     return waiting
 
@@ -268,7 +286,7 @@ async def refresh_cards(store):
 
 _MODEL_TITLES = {'worker': 'Worker model', 'codex': 'Codex model', 'coordinator': 'Coordinator model'}
 _MODEL_UNSET = {'worker': 'native default', 'codex': 'Codex CLI default', 'coordinator': 'service default'}
-_MODEL_PRESETS = {'codex': ((('GPT-6.2 Sol (default)', 'gpt-6.2-sol'), ('GPT-6 Luna', 'gpt-6-luna')),
+_MODEL_PRESETS = {'codex': ((('GPT-6.3 Astra (default)', 'gpt-6.3-astra'), ('GPT-6 Luna', 'gpt-6-luna')),
                             (('GPT-6 Astra', 'gpt-6-astra'), ('GPT-6.2 Astra', 'gpt-6.2-astra')))}
 _AccountKind = namedtuple('_AccountKind', 'accounts_key can_turn_off trashes_profile remove_card')
 _ACCOUNT_KINDS = {'claude': _AccountKind('accounts', True, False, None),
@@ -450,11 +468,11 @@ def _account_view(store, alias):
                 f'Sign in with the same {name} account to bring it back. Its alias, history and settings stay.\n'
                 'Remove takes it off this list. ' + ('Its profile folder goes to the Trash.' if _ACCOUNT_KINDS[provider].trashes_profile
                                                      else 'Its folder stays on this Mac.'))
-        return text, [[_operation('Sign in', 'account.add', 'accounts:0', alias=alias),
+        return text, [[_styled(_operation('Sign in', 'account.add', 'accounts:0', alias=alias), 'primary'),
                        _view('Remove', 'remove:' + alias)]]
     if _ACCOUNT_KINDS[provider].can_turn_off and profile.get('enabled') is not True:
         return (f"{label} ({name}) is signed in but turned off, so Torii doesn't use it.",
-                [[_operation('Turn on', 'account.enable', 'accounts:0', alias=alias)]])
+                [[_styled(_operation('Turn on', 'account.enable', 'accounts:0', alias=alias), 'primary')]])
     return None
 
 
@@ -470,7 +488,7 @@ def _remove_view(store, alias):
             + ('New work moves to your other accounts. ' if signed else "It's signed out, so no work uses it. ")
             + ('Its profile folder goes to the Trash.' if kind.trashes_profile else
                "Its folder stays on this Mac and Torii won't re-add it on its own."))
-    return text, [[_operation('Remove', 'account.remove', 'accounts:0', alias=alias)]]
+    return text, [[_styled(_operation('Remove', 'account.remove', 'accounts:0', alias=alias), 'danger')]]
 
 
 def _opencode_line(store):
@@ -492,6 +510,8 @@ def _settings_view(store):
     from .controls import _until
     from .codex_accounts import CodexBroker
     enabled = store.get('codex_enabled', True)
+    notes = store.get('event_notes', False) is True
+    acks = store.get('delegation_acks', True) is not False
     broker = CodexBroker(store)
     quota = ''
     if enabled and broker.managed() and not broker.select() and broker.automatic():
@@ -509,9 +529,15 @@ def _settings_view(store):
                      + ['Codex: ' + ('on' if enabled else 'off') + quota]
                      + _opencode_line(store)
                      + table_lines(store)
+                     + ['Event notes: ' + ('on' if notes else 'off')]
+                     + ['Delegation acks: ' + ('on' if acks else 'off')]
                      + ['Worker and Codex changes apply to future dispatches. '
                         'The coordinator change applies at its next launch.'])
     return text, ([[_view(title, 'model:' + role)] for role, title in _MODEL_TITLES.items()]
+                  + [[_operation('Turn event notes ' + ('off' if notes else 'on'), 'events.notes', 'settings',
+                                 enabled=not notes)]]
+                  + [[_operation('Turn delegation acks ' + ('off' if acks else 'on'), 'delegation.acks', 'settings',
+                                 enabled=not acks)]]
                   + [[_view('Usage policy', 'policy')]])
 
 
@@ -602,15 +628,7 @@ def _revoke_view(store, name):
     if not row or not row['stored']:
         return None
     return ('Revoke %s? This deletes the stored value. Workers already running keep their copy until they exit.' % name,
-            [[_operation('Revoke', 'secret.revoke', 'secret:' + name, name=name)]])
-
-
-def _jobs_view(store, topic):
-    jobs = store.tasks_list(topic, 'open')
-    lines = [clip('Job %d: %s' % (job['number'], job['title']), 120) for job in jobs[:25]]
-    if len(jobs) > 25:
-        lines.append('…and %d more open jobs.' % (len(jobs) - 25))
-    return 'Open jobs\n' + ('\n'.join(lines) or 'No open jobs in this channel.'), []
+            [[_styled(_operation('Revoke', 'secret.revoke', 'secret:' + name, name=name), 'danger')]])
 
 
 def _project_view(store, topic):
@@ -643,17 +661,23 @@ def _page(name):
     return int(number) if number.isascii() and number.isdigit() and len(number) <= 6 else None
 
 
-def view(store, topic, name, reply_to=None, prefix='', in_place=False):
+def view(store, topic, name, reply_to=None, prefix='', in_place=False, chosen=None):
+    """Show a card. `chosen` keeps the label of a finished one-shot action, disabled, above the new buttons."""
     if name in ('models', 'delegation'):
         name = 'settings'
     shown = _render(store, topic, name, prefix)
     if shown is None:
         return False
     text, rows = shown
-    emit(store, topic, text, rows, reply_to, where=name, in_place=in_place)
+    emit(store, topic, text, _selected(chosen) + rows, reply_to, where=name, in_place=in_place)
     if name.startswith('accounts:'):
-        _watch(store, topic, name, prefix, text, rows)
+        _watch(store, topic, name, prefix, text, rows, chosen)
     return True
+
+
+def _selected(chosen):
+    """The disabled row that keeps a finished one-shot action's label above the card's buttons."""
+    return [[(CHOSEN + chosen, {'disabled': True})]] if chosen else []
 
 
 def _render(store, topic, name, prefix=''):
@@ -677,7 +701,7 @@ def _render(store, topic, name, prefix=''):
     elif name == 'settings':
         shown = _settings_view(store)
     elif name == 'jobs':
-        shown = _jobs_view(store, topic)
+        shown = job_card.render(store, topic)
     elif name == 'project':
         shown = _project_view(store, topic)
     elif name == 'policy':
@@ -746,6 +770,21 @@ def _new_project(store, topic, name):
     return False, reply
 
 
+def _control_markup(markup):
+    if not isinstance(markup, str) or not markup:
+        return False
+    try:
+        data = json.loads(markup)
+    except ValueError:
+        return False
+    keyboard = data.get('inline_keyboard') if isinstance(data, dict) else None
+    if not isinstance(keyboard, list) or not all(
+            isinstance(line, list) and all(isinstance(button, dict) for button in line) for line in keyboard):
+        return False
+    return any(isinstance(button.get('callback_data'), str) and button['callback_data'].startswith('torii:')
+               for line in keyboard for button in line)
+
+
 def accept_text(store, topic, text, message_id, reply_to=None):
     if (text.startswith('/goal ') or reply_to is None
             or reply_to == store.topic(topic)['thread']):
@@ -754,7 +793,7 @@ def accept_text(store, topic, text, message_id, reply_to=None):
     kind = state.get('pending')
     target = store.db.execute('SELECT id,kind,reply_markup FROM outbox WHERE topic=? AND telegram_message=?',
                               (topic, reply_to)).fetchone()
-    if not target or target['kind'] == 'wait-ask' or not target['reply_markup']:
+    if not target or target['kind'] != 'status' or not _control_markup(target['reply_markup']):
         return False
     if target['id'] != state.get('outbox'):
         store.enqueue_report(topic, 'This form has expired. Open the command again.', reply_to=message_id)
@@ -811,7 +850,8 @@ def accept_callback(store, query):
     if type(thread) is int:
         topic = f"{chat['id']}:{thread}"
     else:
-        delivered = store.db.execute('SELECT topic FROM outbox WHERE telegram_message=? AND delivered=1', (message_id,)).fetchone()
+        delivered = store.db.execute('SELECT o.topic FROM outbox o JOIN topics t ON t.id=o.topic WHERE o.telegram_message=? '
+                                     'AND o.delivered=1 AND t.chat=?', (message_id, chat['id'])).fetchone()
         topic = delivered['topic'] if delivered else ''
     state = store.get(_key(topic), {}) or {}
     data = query.get('data')
@@ -841,6 +881,10 @@ def accept_callback(store, query):
         from .control_api import call
         call(store, 'account.signin_cancel', {}, topic=topic, source='telegram', message=message_id)
         return 'control_callback'
+    update = UPDATE_DATA.fullmatch(data)
+    if update:
+        from .updates import accept_action
+        return accept_action(store, topic, message_id, {'id': update.group(1), 'action': update.group(2)})
     parts = data.split(':')
     close_card = store.get('topic_close_card:' + parts[1]) if len(parts) == 3 and parts[0] == 'torii' else None
     if close_card and close_card['topic'] == topic and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 3:
@@ -856,9 +900,14 @@ def accept_callback(store, query):
         return 'stale_callback'
     index = int(parts[2])
     actions = state.get('actions', [])
-    if index >= len(actions):
+    card = store.db.execute('SELECT * FROM outbox WHERE id=?', (state.get('outbox'),)).fetchone()
+    if index >= len(actions) or not card or (card['telegram_message'] or card['edit_message']) not in (None, message_id):
         return 'stale_callback'
     action = actions[index]
+    if state.get('where') == 'jobs' or action.get('view') == 'jobs':
+        outcome = job_card.accept(store, topic, state, card, action, message_id)
+        if outcome:
+            return outcome
     from .controls import _USAGE
     if 'command' in action and action['command'].split()[0] not in _USAGE:
         return 'stale_callback'
@@ -882,12 +931,19 @@ def accept_callback(store, query):
                 setup_status(store, force=True, prefix='' if result.ok else result.text)
             shown = True
         else:
-            shown = view(store, topic, action['page'], message_id, prefix=result.text)
+            shown = view(store, topic, action['page'], message_id, prefix=result.text,
+                         chosen=_label(card, data) if result.ok and action['op'] in ONE_SHOT else None)
     elif 'view' in action:
         shown = view(store, topic, action['view'], message_id)
     else:
         shown = prompt(store, topic, action.get('input', ''), message_id)
     return 'control_callback' if shown else 'stale_callback'
+
+
+def _label(card, data):
+    """The label of the card button that sent `data`, or None."""
+    keyboard = json.loads(card['reply_markup'] or '{}').get('inline_keyboard', []) if card else []
+    return next((button['text'] for line in keyboard for button in line if button.get('callback_data') == data), None)
 
 
 def _signin_retry(store, topic, message_id, codex=False):

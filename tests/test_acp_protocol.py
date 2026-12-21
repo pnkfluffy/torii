@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from coordinator.acp_protocol import AcpAdapter, AcpNativeSteer, AcpProtocol, INITIALIZE
+from coordinator import antigravity_runtime, opencode_runtime
+from coordinator.acp_protocol import AcpAdapter, AcpNativeSteer, AcpProtocol, AcpState, INITIALIZE
 from coordinator.host import HostClient
 from coordinator.native_protocol import RunControl, steer_wire
 from coordinator.opencode_runtime import environment
@@ -472,6 +473,21 @@ class AcpProtocolTests(unittest.IsolatedAsyncioTestCase):
         await settle(task)
         await settle(protocol.input_closed)
         self.assertEqual(protocol.text, 'turn two')
+
+    async def test_nuls_in_message_chunks_neither_count_as_work_nor_reach_the_reply(self):
+        replies = []
+        adapter = replace(self.adapter, classify_reply=lambda text, result, worked: replies.append((text, worked)))
+        protocol, agent, _ = self.build(adapter=adapter)
+        agent.auto_prompt = False
+        task = self.launch(protocol)
+        await agent.reached(3)
+        agent.emit(chunk('\n\x00\n'))
+        agent.emit(chunk('follow-up', kind='user_message_chunk'))
+        agent.emit(chunk('an\x00swer'))
+        agent.reply(3, {'stopReason': 'end_turn'})
+        await settle(task)
+        await settle(protocol.input_closed)
+        self.assertEqual(replies, [('answer', False)])
 
     async def test_worker_keeps_previous_text_when_steered_prompt_emits_no_text(self):
         protocol, agent, _ = self.build()
@@ -1272,6 +1288,46 @@ class AcpProtocolTests(unittest.IsolatedAsyncioTestCase):
         protocol.disconnect()
         self.assertEqual(await protocol.steer('late', 'text'), 'closed')
 
+    async def test_persistent_idle_steer_receipt_follows_its_prompt_write_when_the_agent_ends(self):
+        for ending, expected in (('after the write', 'received'), ('during the write', 'uncertain'),
+                                 ('before the write', 'closed')):
+            with self.subTest(ending=ending):
+                protocol, agent, _ = await self.persistent_protocol()
+                original = agent.stdin.drain
+
+                async def drain():
+                    await original()
+                    if ending == 'during the write':
+                        protocol.disconnect()
+                        raise ConnectionResetError()
+                    protocol.disconnect()
+
+                with patch.object(agent.stdin, 'drain', drain):
+                    if ending == 'before the write':
+                        await protocol.write_lock.acquire()
+                    steering = asyncio.create_task(protocol.steer('one', 'owner text'))
+                    self.tasks.append(steering)
+                    if ending == 'before the write':
+                        await asyncio.sleep(0)
+                        protocol.disconnect()
+                        protocol.write_lock.release()
+                    receipt = await settle(steering)
+                written = [event for event in agent.writes if event.get('method') == 'session/prompt']
+                self.assertEqual((receipt, len(written)), (expected, 0 if ending == 'before the write' else 1))
+
+    async def test_persistent_idle_steer_whose_line_never_left_for_the_host_is_closed(self):
+        protocol, agent, _ = await self.persistent_protocol()
+
+        async def drain():
+            agent.stdin.unsent = True
+            protocol.disconnect()
+            raise ConnectionRefusedError()
+
+        with patch.object(agent.stdin, 'drain', drain):
+            steering = asyncio.create_task(protocol.steer('one', 'owner text'))
+            self.tasks.append(steering)
+            self.assertEqual(await settle(steering), 'closed')
+
     async def test_persistent_queued_steers_go_as_one_prompt_after_turn(self):
         protocol, agent, _ = await self.persistent_protocol()
         self.assertEqual(await settle(protocol.steer('one', 'first')), 'received')
@@ -1487,6 +1543,370 @@ class AcpProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tools, TOOL_UPDATES * 2)
             self.assertEqual([event['id'] for event in events
                               if (event.get('result') or {}).get('stopReason') == 'end_turn'], [3, 4])
+
+
+    async def test_on_written_runs_once_after_the_prompt_write_with_its_wires(self):
+        calls = []
+        agent = ScriptedAgent()
+        protocol, agent, _ = self.build(agent, persistent=True, adapter=replace(self.adapter, queued_receipt='queued'),
+                                        on_written=lambda number, wires: calls.append(
+                                            (number, wires, [event['id'] for event in agent.writes
+                                                             if event.get('method') == 'session/prompt'])))
+        agent.auto_prompt = False
+        await settle(self.launch(protocol, text=''))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = agent.stdin.drain
+
+        async def held_drain():
+            entered.set()
+            await release.wait()
+            await original()
+
+        with patch.object(agent.stdin, 'drain', held_drain):
+            steering = asyncio.create_task(protocol.steer('one', 'first'))
+            self.tasks.append(steering)
+            await settle(entered.wait())
+            self.assertEqual(calls, [])
+            release.set()
+            self.assertEqual(await settle(steering), 'received')
+        self.assertEqual(calls, [(3, ('one',), [3])])
+        agent.reply(3, {'stopReason': 'end_turn'})
+        self.assertEqual(await settle(protocol.steer('two', 'second')), 'received')
+        await agent.reached(4)
+        await until(lambda: len(calls) == 2)
+        self.assertEqual(calls, [(3, ('one',), [3]), (4, ('two',), [3, 4])])
+
+    async def test_on_written_reports_the_first_prompt_of_a_worker_with_no_wires(self):
+        calls = []
+        protocol, agent, _ = self.build(on_written=lambda number, wires: calls.append((number, wires)))
+        await self.launch(protocol)
+        await settle(protocol.input_closed)
+        self.assertEqual(protocol.outcome, 'succeeded')
+        self.assertEqual(calls, [(3, ())])
+
+    async def test_on_written_is_not_called_when_the_prompt_write_fails(self):
+        calls = []
+        protocol, agent, _ = self.build(persistent=True, adapter=replace(self.adapter, queued_receipt='queued'),
+                                        on_written=lambda number, wires: calls.append((number, wires)))
+        agent.auto_prompt = False
+        await settle(self.launch(protocol, text=''))
+        original = agent.stdin.drain
+
+        async def drain():
+            await original()
+            protocol.disconnect()
+            raise ConnectionResetError()
+
+        with patch.object(agent.stdin, 'drain', drain):
+            steering = asyncio.create_task(protocol.steer('one', 'owner text'))
+            self.tasks.append(steering)
+            self.assertEqual(await settle(steering), 'uncertain')
+        self.assertEqual([event['id'] for event in agent.writes if event.get('method') == 'session/prompt'], [3])
+        self.assertEqual(calls, [])
+
+    async def test_on_written_is_not_called_for_a_replayed_prior_prompt(self):
+        writes, events = self.saved()
+        calls = []
+        protocol, agent, _ = self.build(ScriptedAgent(writes, events), reattaching=True,
+                                        on_written=lambda number, wires: calls.append((number, wires)))
+        task = self.launch(protocol)
+        await agent.reached(3)
+        await settle(task)
+        agent.reply(3, {'stopReason': 'end_turn'})
+        await task
+        await settle(protocol.input_closed)
+        self.assertEqual(protocol.outcome, 'succeeded')
+        self.assertEqual(agent.writes, writes)
+        self.assertEqual(calls, [])
+
+    async def test_on_written_after_a_persistent_reattach_reports_only_the_live_prompt(self):
+        writes = [request(1, 'initialize', INITIALIZE), request(2, 'session/new', {'cwd': CWD, 'mcpServers': []}),
+                  request(3, 'session/prompt', {**prompt_params('old'), '_meta': {'toriiSteers': ['old']}})]
+        events = [{'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': 1, 'agentInfo': {'version': 'test-1'}}},
+                  {'jsonrpc': '2.0', 'id': 2, 'result': {'sessionId': SESSION}}]
+        calls = []
+        protocol, agent, _ = self.build(ScriptedAgent(writes, events), reattaching=True, persistent=True,
+                                        adapter=replace(self.adapter, queued_receipt='queued'),
+                                        on_written=lambda number, wires: calls.append((number, wires)))
+        agent.auto_prompt = False
+        await settle(self.launch(protocol, text=''))
+        agent.reply(3, {'stopReason': 'end_turn'})
+        self.assertEqual((await settle(agent.output.get()))['messages'], ['old'])
+        self.assertEqual(calls, [])
+        self.assertEqual(await settle(protocol.steer('new', 'live')), 'received')
+        await agent.reached(4)
+        await until(lambda: calls)
+        self.assertEqual(calls, [(4, ('new',))])
+        self.assertEqual(agent.writes[:3], writes)
+
+    async def stopping_protocol(self, **kwargs):
+        stopping = set()
+        protocol, agent, _ = await self.persistent_protocol(stops=lambda request: request in stopping, **kwargs)
+        return protocol, agent, stopping
+
+    def cancels(self, agent):
+        return [event for event in agent.writes if event.get('method') == 'session/cancel']
+
+    def answers(self, agent, request_id):
+        return [event for event in agent.writes if event.get('id') == request_id and 'method' not in event]
+
+    async def turns(self, agent):
+        while True:
+            event = await settle(agent.output.get())
+            if event['type'] in ('turn.completed', 'turn.stopped'):
+                return event
+
+    async def test_interrupt_writes_one_cancel_naming_the_session_and_the_stop_only_while_the_prompt_runs(self):
+        protocol, agent, stopping = await self.stopping_protocol()
+        agent.cancel_reply = False
+        self.assertEqual(await settle(protocol.steer('one', 'first')), 'received')
+        stopping.add(3)
+        self.assertFalse(await settle(protocol.interrupt('4', 'other')))
+        self.assertTrue(await settle(protocol.interrupt('3', 'stop-marker')))
+        self.assertEqual(self.cancels(agent), [{'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {
+            'sessionId': SESSION, '_meta': {'toriiStop': 'stop-marker'}}}])
+        agent.reply(3, {'stopReason': 'cancelled'})
+        self.assertEqual((await self.turns(agent))['type'], 'turn.stopped')
+        before = list(agent.writes)
+        self.assertFalse(await settle(protocol.interrupt('3', 'again')))
+        self.assertEqual(agent.writes, before)
+        protocol.disconnect()
+        self.assertFalse(await settle(protocol.interrupt('3', 'closed')))
+        self.assertEqual(agent.writes, before)
+
+    async def test_interrupt_of_a_prompt_that_already_finished_writes_nothing(self):
+        protocol, agent, stopping = await self.stopping_protocol()
+        self.assertEqual(await settle(protocol.steer('one', 'first')), 'received')
+        stopping.add(3)
+        agent.reply(3, {'stopReason': 'end_turn'})
+        self.assertEqual((await self.turns(agent))['type'], 'turn.completed')
+        before = list(agent.writes)
+        self.assertFalse(await settle(protocol.interrupt('3', 'late')))
+        self.assertEqual(agent.writes, before)
+        self.assertEqual(self.cancels(agent), [])
+
+    async def test_an_open_permission_request_is_answered_once_cancelled_and_the_later_grant_is_not_written(self):
+        asked, granted = asyncio.Event(), asyncio.Event()
+
+        async def permission(params):
+            asked.set()
+            await granted.wait()
+            return {'outcome': {'outcome': 'selected', 'optionId': 'allow'}}
+
+        protocol, agent, stopping = await self.stopping_protocol(
+            adapter=replace(self.adapter, queued_receipt='queued', permission=permission))
+        agent.cancel_reply = False
+        self.assertEqual(await settle(protocol.steer('one', 'first')), 'received')
+        agent.emit(request('permission', 'session/request_permission', {'sessionId': SESSION}))
+        await settle(asked.wait())
+        stopping.add(3)
+        self.assertTrue(await settle(protocol.interrupt('3', 'stop-marker')))
+        granted.set()
+        await until(lambda: not protocol._answering, 'the permission hook to return')
+        self.assertEqual(self.answers(agent, 'permission'), [
+            {'jsonrpc': '2.0', 'id': 'permission', 'result': {'outcome': {'outcome': 'cancelled'}}}])
+        self.assertLess(agent.writes.index(self.cancels(agent)[0]), agent.writes.index(self.answers(agent, 'permission')[0]))
+
+    async def test_a_permission_request_arriving_while_cancelling_is_answered_cancelled_without_asking(self):
+        protocol, agent, stopping = await self.stopping_protocol()
+        agent.cancel_reply = False
+        self.assertEqual(await settle(protocol.steer('one', 'first')), 'received')
+        stopping.add(3)
+        self.assertTrue(await settle(protocol.interrupt('3', 'stop-marker')))
+        agent.emit(request('late', 'session/request_permission', {'sessionId': SESSION}))
+        await until(lambda: self.answers(agent, 'late'), 'the late permission answer')
+        self.assertEqual(self.permissions, [])
+        self.assertEqual(self.answers(agent, 'late'), [
+            {'jsonrpc': '2.0', 'id': 'late', 'result': {'outcome': {'outcome': 'cancelled'}}}])
+        agent.reply(3, {'stopReason': 'cancelled'})
+        self.assertEqual((await self.turns(agent))['type'], 'turn.stopped')
+        self.assertEqual(await settle(protocol.steer('two', 'second')), 'received')
+        await agent.reached(4)
+        agent.emit(request('after', 'session/request_permission', {'sessionId': SESSION}))
+        await until(lambda: self.answers(agent, 'after'), 'the next prompt permission answer')
+        self.assertEqual(self.permissions, [{'sessionId': SESSION}])
+
+    async def test_a_grant_decided_while_the_cancel_writes_goes_out_as_the_cancellation(self):
+        asked, granted, draining, release = (asyncio.Event() for _ in range(4))
+
+        async def permission(params):
+            asked.set()
+            await granted.wait()
+            return {'outcome': {'outcome': 'selected', 'optionId': 'allow'}}
+
+        protocol, agent, stopping = await self.stopping_protocol(
+            adapter=replace(self.adapter, queued_receipt='queued', permission=permission))
+        agent.cancel_reply = False
+        self.assertEqual(await settle(protocol.steer('one', 'first')), 'received')
+        receive = agent.receive
+
+        async def held(event):
+            if event.get('method') == 'session/cancel':
+                draining.set()
+                await release.wait()
+            await receive(event)
+
+        agent.receive = held
+        agent.emit(request('permission', 'session/request_permission', {'sessionId': SESSION}))
+        await settle(asked.wait())
+        stopping.add(3)
+        interrupt = asyncio.create_task(protocol.interrupt('3', 'stop-marker'))
+        await settle(draining.wait())
+        granted.set()
+        await asyncio.sleep(0)
+        release.set()
+        self.assertTrue(await settle(interrupt))
+        await until(lambda: not protocol._answering, 'the permission hook to return')
+        self.assertEqual([event['result'] for event in self.answers(agent, 'permission')],
+                         [{'outcome': {'outcome': 'cancelled'}}])
+
+    async def assert_replayed_permission_of_a_stopped_prompt_is_cancelled(self, hook):
+        cancel = {'jsonrpc': '2.0', 'method': 'session/cancel',
+                  'params': {'sessionId': SESSION, '_meta': {'toriiStop': 'marker'}}}
+        writes = [request(1, 'initialize', INITIALIZE), request(2, 'session/new', {'cwd': CWD, 'mcpServers': []}),
+                  request(3, 'session/prompt', {**prompt_params('held'), '_meta': {'toriiSteers': ['first']}}), cancel]
+        events = [{'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': 1, 'agentInfo': {'version': 'test-1'}}},
+                  {'jsonrpc': '2.0', 'id': 2, 'result': {'sessionId': SESSION}}]
+        protocol, agent, _ = self.build(ScriptedAgent(writes, events), reattaching=True, persistent=True,
+                                        adapter=replace(self.adapter, queued_receipt='queued', permission=hook),
+                                        stops=lambda turn: turn == 3)
+        agent.auto_prompt = False
+        await settle(self.launch(protocol, text=''))
+        self.assertTrue(protocol.outstanding('3'))
+        agent.emit(request('permission', 'session/request_permission', {
+            'sessionId': SESSION, 'toolCall': {'toolCallId': 'call-1'},
+            'options': [{'optionId': 'yes', 'kind': 'allow_once'}, {'optionId': 'no', 'kind': 'reject_once'}]}),
+            replay=True)
+        await until(lambda: self.answers(agent, 'permission'), 'the replayed permission answer')
+        answers = [event['result'] for event in self.answers(agent, 'permission')]
+        protocol.disconnect()
+        self.assertEqual(len(self.cancels(agent)), 1)
+        self.assertEqual(answers, [{'outcome': {'outcome': 'cancelled'}}])
+
+    async def test_a_reattached_antigravity_prompt_with_a_journaled_stop_cancels_a_replayed_permission(self):
+        await self.assert_replayed_permission_of_a_stopped_prompt_is_cancelled(
+            antigravity_runtime.adapter(lambda *args: None).permission)
+
+    async def test_a_reattached_opencode_prompt_with_a_journaled_stop_cancels_a_replayed_permission(self):
+        await self.assert_replayed_permission_of_a_stopped_prompt_is_cancelled(
+            opencode_runtime.parent_adapter(lambda *args: None, {}).permission)
+
+    async def assert_replayed_permission_with_cancelled_result_in_history_is_cancelled(self, hook, next_option):
+        writes, events = self.saved()
+        writes[-1]['params']['_meta'] = {'toriiSteers': ['first']}
+        writes.append({'jsonrpc': '2.0', 'method': 'session/cancel',
+                       'params': {'sessionId': SESSION, '_meta': {'toriiStop': 'marker'}}})
+        options = [{'optionId': 'yes', 'kind': 'allow_once'}, {'optionId': 'no', 'kind': 'reject_once'}]
+        events.extend([request('permission', 'session/request_permission', {
+            'sessionId': SESSION, 'toolCall': {'toolCallId': 'call-1'}, 'options': options}),
+            {'jsonrpc': '2.0', 'id': 3, 'result': {'stopReason': 'cancelled'}}])
+        protocol, agent, _ = self.build(ScriptedAgent(writes, events), reattaching=True, persistent=True,
+                                        adapter=replace(self.adapter, queued_receipt='queued', permission=hook),
+                                        stops=lambda turn: turn == 3)
+        agent.auto_prompt = False
+        for event in events:
+            protocol.handle(event, replay=True)
+        await settle(self.launch(protocol, text=''))
+        await until(lambda: self.answers(agent, 'permission'), 'the replayed permission answer')
+        self.assertEqual([event['result'] for event in self.answers(agent, 'permission')],
+                         [{'outcome': {'outcome': 'cancelled'}}])
+        self.assertEqual(len(self.cancels(agent)), 1)
+        self.assertIsNone(protocol.failure)
+        self.assertEqual(await settle(protocol.steer('second', 'next')), 'received')
+        await agent.reached(4)
+        agent.emit(request('permission-next', 'session/request_permission', {
+            'sessionId': SESSION, 'toolCall': {'toolCallId': 'call-2'}, 'options': options}))
+        await until(lambda: self.answers(agent, 'permission-next'), 'the next prompt permission answer')
+        self.assertEqual([event['result'] for event in self.answers(agent, 'permission-next')],
+                         [{'outcome': {'outcome': 'selected', 'optionId': next_option}}])
+        protocol.disconnect()
+
+    async def test_a_reattached_antigravity_cancelled_prompt_in_history_cancels_its_permission(self):
+        await self.assert_replayed_permission_with_cancelled_result_in_history_is_cancelled(
+            antigravity_runtime.adapter(lambda *args: None).permission, 'yes')
+
+    async def test_a_reattached_opencode_cancelled_prompt_in_history_cancels_its_permission(self):
+        await self.assert_replayed_permission_with_cancelled_result_in_history_is_cancelled(
+            opencode_runtime.parent_adapter(lambda *args: None, {}).permission, 'no')
+
+    async def test_a_stopped_prompt_emits_one_turn_stopped_and_the_queued_prompt_still_goes_out(self):
+        protocol, agent, stopping = await self.stopping_protocol()
+        self.assertEqual(await settle(protocol.steer('one', 'first')), 'received')
+        agent.emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': SESSION, 'update': TOOL_UPDATES[0]}})
+        agent.emit(chunk('partial answer'))
+        self.assertEqual(await settle(protocol.steer('two', 'second')), 'received')
+        self.assertEqual(await settle(protocol.steer('three', 'third')), 'received')
+        stopping.add(3)
+        self.assertTrue(await settle(protocol.interrupt('3', 'stop-marker')))
+        self.assertEqual(await self.turns(agent), {'type': 'turn.stopped', 'turn_id': 3, 'used_tools': True,
+                                                   'usage': {'observed': True}, 'messages': ['one']})
+        await agent.reached(4)
+        self.assertEqual(agent.writes[-1], request(4, 'session/prompt', {
+            **prompt_params('second\n\nthird'), '_meta': {'toriiSteers': ['two', 'three']}}))
+        self.assertEqual((protocol.state, protocol.outcome, protocol.queued), (AcpState.PROMPTING, None, []))
+        agent.emit(chunk('next answer'))
+        agent.reply(4, {'stopReason': 'end_turn'})
+        self.assertEqual(await self.turns(agent), {'type': 'turn.completed', 'messages': ['two', 'three'],
+                                                   'usage': {'observed': True}, 'text': 'next answer', 'turn_id': 4,
+                                                   'used_tools': False})
+        agent.reply(3, {'stopReason': 'cancelled'})
+        self.assertTrue(agent.output.empty())
+        self.assertEqual(len(self.cancels(agent)), 1)
+        self.assertEqual(protocol.state, AcpState.PROMPTING)
+
+    async def test_a_cancelled_prompt_nobody_stopped_still_fails_the_session(self):
+        protocol, agent, stopping = await self.stopping_protocol()
+        self.assertEqual(await settle(protocol.steer('one', 'first')), 'received')
+        self.assertEqual(await settle(protocol.steer('two', 'second')), 'received')
+        agent.reply(3, {'stopReason': 'cancelled'})
+        await settle(protocol.input_closed)
+        self.assertEqual((protocol.outcome, protocol.failure), ('failed', 'cancelled'))
+        self.assertTrue(agent.output.empty())
+        self.assertEqual([event['id'] for event in agent.writes if event.get('method') == 'session/prompt'], [3])
+
+    async def test_a_replayed_stopped_prompt_emits_turn_stopped_once_and_the_reattached_run_continues(self):
+        cancel = {'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': SESSION,
+                                                                          '_meta': {'toriiStop': 'stop-marker'}}}
+        writes = [request(1, 'initialize', INITIALIZE), request(2, 'session/new', {'cwd': CWD, 'mcpServers': []}),
+                  request(3, 'session/prompt', {**prompt_params('old'), '_meta': {'toriiSteers': ['old']}}), cancel]
+        events = [{'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': 1, 'agentInfo': {'version': 'test-1'}}},
+                  {'jsonrpc': '2.0', 'id': 2, 'result': {'sessionId': SESSION}}]
+        protocol, agent, _ = self.build(ScriptedAgent(writes, events), reattaching=True, persistent=True,
+                                        adapter=replace(self.adapter, queued_receipt='queued'),
+                                        stops=lambda request: request == 3)
+        agent.auto_prompt = False
+        await settle(self.launch(protocol, text=''))
+        cancelled = {'jsonrpc': '2.0', 'id': 3, 'result': {'stopReason': 'cancelled'}}
+        self.assertEqual(agent.emit(cancelled, replay=True), {'type': 'turn.stopped', 'turn_id': 3, 'used_tools': False,
+                                                             'usage': {'observed': True}, 'messages': ['old']})
+        self.assertIsNone(agent.emit(cancelled, replay=True))
+        self.assertEqual(await settle(protocol.steer('new', 'live')), 'received')
+        await agent.reached(4)
+        self.assertEqual(agent.writes[:4], writes)
+        self.assertEqual(len(self.cancels(agent)), 1)
+        self.assertEqual((protocol.state, protocol.outcome), (AcpState.PROMPTING, None))
+
+    async def test_a_prompt_that_ends_before_the_cancel_write_takes_the_lock_gets_no_cancel(self):
+        protocol, agent, stopping = await self.stopping_protocol()
+        agent.cancel_reply = False
+        self.assertEqual(await settle(protocol.steer('one', 'first')), 'received')
+        self.assertEqual(await settle(protocol.steer('two', 'second')), 'received')
+        stopping.add(3)
+        await protocol.write_lock.acquire()
+        interrupting = asyncio.create_task(protocol.interrupt('3', 'stop-marker'))
+        self.tasks.append(interrupting)
+        await asyncio.sleep(0)
+        agent.reply(3, {'stopReason': 'end_turn'})
+        self.assertEqual((await self.turns(agent))['messages'], ['one'])
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual([event['id'] for event in agent.writes if event.get('method') == 'session/prompt'], [3])
+        protocol.write_lock.release()
+        self.assertFalse(await settle(interrupting))
+        await agent.reached(4)
+        self.assertEqual(self.cancels(agent), [])
+        self.assertEqual(agent.writes[-1]['params']['_meta'], {'toriiSteers': ['two']})
 
 
 if __name__ == '__main__':

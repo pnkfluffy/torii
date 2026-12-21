@@ -62,7 +62,7 @@ def op_account(store, ctx, alias, model, base_url=None, context=None, output=Non
         if any(value is None for value in (base_url, context, output, price_in, price_cached, price_out)):
             raise Refused('A generic OpenCode account needs base_url, context, output and all three prices.')
         base_url = _base_url(base_url)
-    for key in ('accounts', 'codex_accounts'):
+    for key in ('accounts', 'codex_accounts', 'antigravity_accounts'):
         if alias in (store.get(key, {}) or {}):
             raise Refused('That alias belongs to another provider. Choose a different OpenCode account alias.')
     profiles = accounts(store)

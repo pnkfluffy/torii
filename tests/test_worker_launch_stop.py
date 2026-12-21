@@ -237,6 +237,8 @@ class WorkerLaunchStopTests(unittest.IsolatedAsyncioTestCase):
                 print(json.dumps(observed, sort_keys=True), flush=True)
                 self.assertNotIn('stop_error', observed, observed)
                 self.assertEqual((observed['status'], observed.get('failure')), ('interrupted', 'owner_stopped'), observed)
+                actor = 'coordinator' if service is not None else 'owner'
+                self.assertEqual(result['error'], f'The {actor} stopped this worker.')
                 self.assertEqual(observed['remaining'], [], observed)
                 self.assertFalse(observed['host_alive'], observed)
                 self.assertEqual(observed['prompt_started'], phase == 'running', observed)

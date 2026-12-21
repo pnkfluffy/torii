@@ -2,11 +2,7 @@
 
 Ids dispatch. Kinds gate. A `params` value is a type name. A trailing `?` marks the
 parameter optional.
-Types include strings, bounded text, worker briefs with their own larger bound, numbers, topics, account aliases, providers,
-task statuses, and Telegram button arrays.
-
-A handler is named `module.function` and imported when it runs, so this module still
-imports nothing from the package at load time and `policy.py` stays free of a cycle.
+Handlers named `module.function` load on demand.
 Handlers take `(store, ctx, **params)` and return owner-facing text or a `Result`.
 """
 
@@ -25,9 +21,12 @@ import time
 from typing import Optional
 
 from .telegram import MIB, document_limit
+from . import albums, stream_stops
 from .attachment_paths import attachment_paths
-from .adapters import CAPS
+from .buttons import REFUSED as BUTTONS_REFUSED, check as buttons_check, parse as buttons_parse, shown as buttons_shown
+from .adapters import CAPS, EFFORTS, PERSISTENT_MODELS, default_model, effort_refusal, safe_effort
 from .extension import active, available, local_ops
+from .rich_reports import reply_quote
 from .host_os import service_running
 
 logger = logging.getLogger(__name__)
@@ -58,6 +57,7 @@ class Context:
     from_name: object = None
     source_worker: object = None
     caller: object = None
+    turn: object = None
 
 
 @dataclass
@@ -81,7 +81,13 @@ def spawn_guard(store, task):
         pass
 
 
+LAND = dict(request_id='text', receipt='int', job='int', repo='text', pr='int', target='text', head='text')
 OPS = (
+    Op('land.register', WRITE, LAND, 'Bind a request to a coordinator GO.', handler='land_requests.register', cli_only=True),
+    Op('land.commit', WRITE, dict(LAND, holder='str?'), 'Permit one send only when allowed is true.', handler='land_requests.commit', cli_only=True),
+    Op('land.resolve', WRITE, dict(LAND, outcome='text', proof='text'), 'Record a definitive landing outcome.',
+       handler='land_requests.resolve', cli_only=True),
+    Op('land.status', READ, {'request_id': 'text'}, 'Read a landing request.', handler='land_requests.status', cli_only=True),
     Op('chat.mcp', WRITE, {'topic': 'topic', 'names': 'text?'},
        'Show or set chat MCP server names as a JSON array; this overrides the tag defaults. names=null inherits them. Names must exist in ~/.claude.json. Local CLI only.',
        handler='chat_mcp.op_chat_mcp', cli_only=True),
@@ -103,14 +109,24 @@ OPS = (
     Op('setup.chatgpt', WRITE, {}, 'Sign in to ChatGPT.', handler='setup_flow.op_setup_chatgpt'),
     Op('events.post', WRITE, {'topic': 'topic', 'text': 'text'},
        "Message another chat's coordinator. Coordinators use the events_post MCP tool, which Torii signs with "
-       "the chat's name, so the owner sees a 🤖 note. Torii workers, lanes and scripts omit --from: delivery is "
-       "silent. Programs outside Torii put --from with their own name right after call. Local CLI only.",
+       "the chat's name; when event_notes is on, the owner sees a 🤖 note. Torii workers, lanes and scripts omit --from: "
+       "delivery is silent. Programs outside Torii put --from with their own name right after call. Local CLI only.",
        handler='control_api.op_events_post'),
+    Op('events.notes', WRITE, {'enabled': 'bool'},
+       'Turn Telegram 🤖 event preview notes on or off. Off by default. events.post still delivers silently to the target coordinator.',
+       handler='controls.op_events_notes'),
+    Op('delegation.acks', WRITE, {'enabled': 'bool'},
+       'Turn brief replies when the coordinator delegates work on or off. On by default. Explicit reports still arrive.',
+       handler='controls.op_delegation_acks'),
     Op('telegram.send', WRITE, {'topic': 'topic', 'text': 'text', 'reply_to': 'int?', 'task': 'int?',
-                                'buttons': 'buttons?', 'image': 'image?', 'as_document': 'bool?'},
+                                'buttons': 'buttons?', 'image': 'image?', 'as_document': 'bool?', 'images': 'media?', 'quote': 'text?'},
        'Report with task=global job ID or chat job number; global ID wins on collision. reply_to overrides task and takes the message=N number from a message tag in the same channel. '
        'as_document=true sends image as a file with its original bytes and name.',
        handler='control_api.op_telegram_send'),
+    Op('outbox.resolve', WRITE, {'outbox': 'int', 'ids': 'str?', 'retry': 'bool?'},
+       'Settle an album held because Telegram may show it. Check the topic first. ids is the JSON list of its Telegram '
+       'message IDs in order; retry=true allows one new send.',
+       handler='albums.op_outbox_resolve', cli_only=True),
     Op('tasks.create', WRITE, {'title': 'str', 'message': 'int?', 'item': 'int?', 'topic': 'topic?', 'cross_topic': 'bool?',
                                'notes': 'text?', 'secrets': 'secret_names?', 'finish': 'finish?', 'parent': 'int?', 'blocked_by': 'int?'},
        'Create a job from message=N, or promote open item=N to a job of its own job. A different chat needs cross_topic=true. secrets lists NAME or ENV_NAME=VAULT_NAME. finish chooses merged, live, answered or delivered. parent is the global job ID.',
@@ -143,10 +159,10 @@ OPS = (
     Op('tasks.list', READ, {'topic': 'topic?', 'status': 'job_status?'},
        'List jobs with their rounds. Labels use N.k after round 0. A channel filter returns only jobs from that channel.', handler='control_api.op_tasks_list'),
     Op('tasks.wait', WRITE, {'task': 'int?', 'topic': 'topic?', 'kind': 'wait_kind', 'ask': 'text',
-                            'job': 'int?', 'on': 'str?', 'at': 'str?', 'key': 'str?', 'buttons': 'buttons?',
-                            'pr': 'str?', 'until': 'str?', 'commit': 'str?', 'signal': 'str?', 'next': 'wait_next?',
-                            'watch': 'bool?'},
-       'Arm a wait; its trigger wakes you. kind=owner is silent, so ask the owner in your reply; with buttons, Torii posts ask with them. PR: URL, until=checks|merged. Torii: full commit. at: with timezone. Chat wait: topic, no task. key joins jobs; watch: done jobs. Workers: own job, no owner wait.',
+                            'job': 'int?', 'on': 'str?', 'at': 'str?', 'every': 'str?', 'key': 'str?', 'buttons': 'buttons?',
+                            'force_reply': 'bool?', 'pr': 'str?', 'until': 'str?', 'commit': 'str?', 'signal': 'str?', 'next': 'wait_next?',
+                            'watch': 'bool?', 'poll': 'poll?'},
+       'Arm a wait. owner is silent (ask in reply); buttons/poll posts ask. PR: URL, checks|merged. Torii: commit. at: tz. Chat: topic, no task. key joins; watch: done. Workers: own job, no owner. every: repeat a chat-level time wait, such as 1h or 1d (5 min to 30 days); pending.cancel ends the series.',
        handler='waits.op_tasks_wait'),
     Op('pending.list', READ, {'topic': 'topic?', 'owner': 'bool?'},
        'List armed waits. owner=true shows owner decisions and held copies. Omit topic to show every chat.',
@@ -164,11 +180,12 @@ OPS = (
     Op('worktree.create', WRITE, {'task': 'int', 'base': 'str?'},
        'Create or return a job worktree; base selects a remote branch.',
        handler='control_api.op_worktree_create'),
-    Op('workers.spawn', WRITE, {'task': 'int', 'provider': 'worker_provider?', 'kind': 'route_kind?', 'prompt': 'brief',
-                                'model': 'model?', 'goal': 'text?', 'effort': 'effort?', 'work': 'work?', 'message': 'int?'},
-       'Queue a job worker. Pass kind (default general) so Torii picks provider and model. For Claude or Codex '
-       'overrides, cite a same-chat owner request with message=N. work=dev writes code. work=research is the default. '
-       'An exact repeat returns the active worker.',
+    Op('workers.spawn', WRITE, {'task': 'int', 'provider': 'worker_provider?', 'kind': 'route_kind', 'prompt': 'brief',
+                                'model': 'model?', 'goal': 'text?', 'effort': 'effort?', 'work': 'work?', 'message': 'int?',
+                                'reason': 'text?'},
+       'Queue a job worker. kind is required. judgment and design need reason, the policy trigger. An explicit '
+       'provider or model needs a same-chat owner request cited with message=N or a chat pin from a chat-scoped '
+       'routes.<kind> loadout swap. work=dev writes code. An exact repeat returns the active worker.',
        handler='control_api.op_workers_spawn'),
     Op('workers.steer', WRITE, {'worker': 'int', 'prompt': 'brief'}, 'Steer a worker.',
        transport=SERVICE),
@@ -191,7 +208,7 @@ OPS = (
        'Local commits are always on. Push is off by default. Local CLI only.',
        handler='controls.op_records_sync', cli_only=True),
     Op('cleanup.sessions', WRITE, {'enabled': 'bool'},
-        'Move finished native sessions older than 14 days to the Trash daily. Off by default. Local CLI only.',
+        'Delete finished native sessions 14 days after their job closes, daily. Off by default. Local CLI only.',
         handler='controls.op_cleanup_sessions', cli_only=True),
     Op('service.updates', WRITE, {'enabled': 'bool'}, 'Enable Telegram updates. Off by default.',
        handler='controls.op_service_updates'),
@@ -231,6 +248,8 @@ OPS = (
        handler='controls.op_topic_rename'),
     Op('topic.enable', WRITE, {'topic': 'topic?'}, 'Enable a channel.', handler='controls.op_topic_enable'),
     Op('topic.disable', WRITE, {'topic': 'topic?'}, 'Disable a channel.', handler='controls.op_topic_disable'),
+    Op('chat.new', WRITE, {'topic': 'topic?'}, 'Start a new native conversation in a chat after its active turns and '
+       'native background tasks finish. Earlier transcripts stay on disk. The pick stays.', handler='controls.op_chat_new'),
     Op('topic.create', WRITE, {'name': 'str', 'cwd': 'path?', 'message': 'int?',
                               'provider': 'parent_provider?', 'model': 'model?', 'effort': 'effort?', 'rules': 'text?'},
        'Create a chat and link its project. Pick provider=claude, codex or opencode; all but OpenCode accept model and effort, OpenCode uses its account model. Pass message=N for the owner request. Optional rules sets the chat rules.',
@@ -276,7 +295,7 @@ OPS = (
        'Pick or clear chat agents. MCP requires topic and owner message=N. Any agent runs any chat or home: claude, codex or opencode; OpenCode uses its account model. Omit all to clear. A chat moves to the next agent while its own is out. Changes wait for active work. Workers are unchanged.',
        handler='controls.op_model_parent'),
     Op('effort.parent', WRITE, {'provider': 'provider', 'effort': 'effort?'},
-       'Set parent thinking for claude or codex: low, medium, high, xhigh, max. Codex maps max to xhigh. '
+       'Set parent thinking for claude or codex: low, medium, high, xhigh, max, or persistent (Codex gpt-6.3-astra only). '
        'Omit effort to restore medium. Applies at the next parent launch; '
        'a changed launch fingerprint resumes the same native session after active work settles.',
        handler='controls.op_effort_parent'),
@@ -294,9 +313,9 @@ OPS = (
        'its registry determines the provider.',
        handler='signin.op_account_add'),
     Op('account.remove', WRITE, {'alias': 'alias'},
-       'Remove an account from Torii and clear its picks. Refused while a worker runs on it. Claude and Codex '
-       'folders stay on disk and are excluded from discovery; an Antigravity profile folder moves to the Trash.',
-       handler='signin.op_account_remove'),
+       'Remove an account and clear its picks unless a worker or OpenCode parent uses it. Torii keeps Claude and Codex '
+       'folders out of discovery and moves Antigravity and OpenCode profile folders to the Trash.',
+       handler='account_removal.op_account_remove'),
     Op('account.signin_cancel', WRITE, {}, 'Cancel the open account sign-in.',
        handler='signin.op_account_signin_cancel'),
     Op('account.enable', WRITE, {'alias': 'alias'}, 'Enable an account.',
@@ -348,9 +367,6 @@ OPS = (
     Op('problems.summary', READ, {'since': 'str?'},
        'Count recorded problems by area and code since an ISO time, default the last 24 hours.',
        handler='problems.op_problems_summary'),
-)
-
-OPS += (
     Op('effort.worker', WRITE, {'provider': 'provider', 'effort': 'effort?'}, 'Set or clear the default worker effort for a provider. Local CLI only.', handler='loadout.op_effort_worker', cli_only=True),
     Op('loadout.show', READ, {'topic': 'topic?'}, 'Show effective model and effort defaults and active swaps for your own chat. Omit topic to use the calling chat.', handler='loadout.op_show'),
     Op('loadout.swap', WRITE, {'key': 'str', 'value': 'str', 'until': 'str', 'reason': 'text', 'message': 'int', 'topic': 'topic?'},
@@ -387,7 +403,7 @@ WORKER_PROVIDERS = ('claude', 'codex', 'opencode', 'antigravity')
 
 TYPES = ('str', 'text', 'brief', 'int', 'number', 'bool', 'path', 'image', 'topic', 'alias', 'model', 'provider', 'parent_provider', 'account_provider', 'worker_provider', 'route_kind', 'effort', 'work', 'project', 'status', 'stage',
          'buttons', 'secret_name', 'secret_names', 'close_folder', 'finish', 'job_status', 'wait_kind', 'wait_next', 'model_group', 'tag_list',
-         'decisions', 'open_items')
+         'decisions', 'open_items', 'media', 'poll')
 
 
 ITEM_LIMIT = 20
@@ -441,19 +457,13 @@ def _coerce(store, kind, value):
         except ValueError:
             return None, 'a follow-up trigger object'
         return (value, None) if isinstance(value, dict) else (None, 'a follow-up trigger object')
-    if kind == 'buttons':
-        try:
-            buttons = json.loads(value) if isinstance(value, str) else value
-        except ValueError:
-            return None, 'a button list'
-        if (not isinstance(buttons, list) or not all(isinstance(row, list) and all(
-                isinstance(button, dict) and isinstance(button.get('text'), str) and button['text'] and
-                isinstance(button.get('callback_data'), str) and
-                1 <= len(button['callback_data'].encode('utf-8')) <= 64 for button in row) for row in buttons)):
-            return None, 'a button list'
-        return buttons, None
     if kind in ('decisions', 'open_items'):
         return close_list(kind, value)
+    if kind == 'media':
+        return albums.parse(value)
+    if kind == 'poll':
+        from .polls import parse
+        return parse(value)
     if kind == 'secret_names':
         from .envelopes import parse_declarations
         try:
@@ -526,7 +536,7 @@ def _coerce(store, kind, value):
     if kind == 'work':
         return (value, None) if value in ('dev', 'research') else (None, 'dev or research')
     if kind == 'effort':
-        return (value, None) if value in ('low', 'medium', 'high', 'xhigh', 'max') else (None, 'low, medium, high, xhigh, or max')
+        return (value, None) if value in EFFORTS else (None, 'low, medium, high, xhigh, max, or persistent')
     if kind == 'close_folder':
         return (value, None) if value in ('trash', 'keep') else (None, 'trash or keep')
     if kind == 'model_group':
@@ -570,8 +580,8 @@ def validate(store, op, params, ctx):
             return None, '%s does not take a parameter named %s.' % (op.id, name)
         if value is None:
             continue
-        kind = op.params[name].rstrip('?')
-        coerced, problem = _coerce(store, kind, value)
+        kind = 'text' if op.id == 'land.commit' and name == 'holder' else op.params[name].rstrip('?')
+        coerced, problem = buttons_parse(value, op.id) if kind == 'buttons' else _coerce(store, kind, value)
         if problem:
             return None, 'Send %s for %s.' % (problem, name)
         clean[name] = coerced
@@ -603,7 +613,15 @@ def validate(store, op, params, ctx):
         if clean['provider'] == 'claude' and not claude_model:
             return None, 'Send a Claude model with provider=claude, for example claude-opus-5-5.'
         if clean['provider'] == 'codex' and claude_model:
-            return None, 'Send a ChatGPT model with provider=codex, for example gpt-6.2-sol.'
+            return None, 'Send a ChatGPT model with provider=codex, for example gpt-6.3-astra.'
+    if op.id in ('model.parent', 'topic.create') and clean.get('provider') and 'effort' in clean:
+        provider, model = clean['provider'], clean.get('model')
+        if model is None and provider in PERSISTENT_MODELS:
+            from . import loadout
+            base = {'coordinators.' + provider + '.model': default_model(store, provider)}
+            model = loadout.effective(store, clean.get('topic'), base=base)[0]['coordinators'][provider]['model']
+        if (problem := effort_refusal(provider, model, clean['effort'])):
+            return None, problem
     if op.id == 'account.add' and clean.get('alias') in (store.get('opencode_accounts', {}) or {}):
         return None, 'That alias belongs to an OpenCode account. OpenCode keys are configured locally.'
     return clean, None
@@ -615,14 +633,17 @@ def _handler(op):
 
 
 def call(store, op, params=None, topic=None, source='cli', message=None, from_name=None, source_worker=None,
-         caller=None):
-    """Run one owner operation and return its result synchronously."""
-    return _call(store, op, params, topic, source, message, from_name, source_worker=source_worker, caller=caller)
+         caller=None, turn=None):
+    """Run one owner operation and return its result synchronously. An MCP call carries the parent `turn` its
+    server captured as the call arrived."""
+    return _call(store, op, params, topic, source, message, from_name, source_worker=source_worker, caller=caller,
+                 turn=turn)
 
 
-def _call(store, op, params, topic, source, message, from_name, source_worker=None, caller=None):
+def _call(store, op, params, topic, source, message, from_name, source_worker=None, caller=None, turn=None):
     ctx = Context(source, resolve_topic(store, topic), message, from_name if source == 'cli' else None,
-                  source_worker if source == 'cli' else None, caller if source == 'mcp' else None)
+                  source_worker if source == 'cli' else None, caller if source == 'mcp' else None,
+                  turn if source == 'mcp' else None)
     params = {} if params is None else params
     found = find(op)
     op_id = op if isinstance(op, str) else str(op)
@@ -646,7 +667,7 @@ def _call(store, op, params, topic, source, message, from_name, source_worker=No
         origin = store.topic(ctx.topic) if ctx.topic else None
         if not origin or not origin['enabled'] or origin['chat'] != store.chat():
             return _record(ctx, op_id, Result(False, 'An enabled calling chat is required.', state='refused'))
-        ctx = Context(ctx.source, ctx.topic, ctx.message, origin['name'] + ' coordinator')
+        ctx = Context(ctx.source, ctx.topic, ctx.message, origin['name'] + ' coordinator', turn=ctx.turn)
     if source == 'mcp' and op_id in ('model.parent', 'policy.chat'):
         from .topics import _asking
         try:
@@ -665,14 +686,14 @@ def _call(store, op, params, topic, source, message, from_name, source_worker=No
             result = Result(False, str(refusal), state='refused')
         return _record(ctx, op_id, result)
     if clean.get('topic') and op_id not in ('topic.rename', 'loadout.swap', 'loadout.show') and (op_id != 'policy.chat' or source != 'mcp'):
-        ctx = Context(ctx.source, clean['topic'], ctx.message, ctx.from_name, ctx.source_worker, ctx.caller)
+        ctx = Context(ctx.source, clean['topic'], ctx.message, ctx.from_name, ctx.source_worker, ctx.caller, ctx.turn)
     try:
         outcome = _handler(found)(store, ctx, **clean)
     except Refused as refusal:
         return _record(ctx, op_id, Result(False, str(refusal), state='refused'))
     except Exception as error:
-        from . import problems
-        problems.record(store, 'control', 'handler-failed', found.id + ': ' + type(error).__name__, level=logging.ERROR, every=3600)
+        from . import failures, problems
+        problems.record(store, 'control', 'handler-failed', found.id + ': ' + failures.internal_detail(error), level=logging.ERROR, every=3600)
         return _record(ctx, op_id,
                        Result(False, found.id + ' could not finish.',
                               {'error': type(error).__name__}, state='failed'))
@@ -710,26 +731,26 @@ def _service_call(store, op, params, ctx=None):
                                   (params['worker'],)).fetchone()
         if not worker:
             raise Refused('Unknown worker.')
-        if op == 'workers.stop' and worker['status'] not in (
-                'queued', 'running', 'waiting_for_secret', 'waiting_for_quota'):
-            raise Refused('Worker is not running. Status: %s.' % worker['status'])
+        active = worker['status'] in ('queued', 'running', 'waiting_for_secret', 'waiting_for_quota')
+        if op == 'workers.stop':
+            if not active:
+                raise Refused('Worker is not running. Status: %s.' % worker['status'])
+            if ctx and ctx.source in ('mcp', 'cli'):
+                params = dict(params, _actor='coordinator')
         if op == 'workers.steer':
             if worker['provider'] not in WORKER_PROVIDERS:
                 raise Refused('Worker provider is not supported.')
             from .workers import can_resume_finished
-            if (CAPS[worker['provider']].switched and worker['status'] not in (
-                    'queued', 'running', 'waiting_for_secret', 'waiting_for_quota')
+            if (CAPS[worker['provider']].switched and not active
                     and store.get(worker['provider'] + '_enabled', False) is not True):
                 raise Refused('%s workers are off.' % CAPS[worker['provider']].label)
-            if worker['task'] is None or (worker['status'] not in (
-                    'queued', 'running', 'waiting_for_secret', 'waiting_for_quota')
-                    and not can_resume_finished(store, worker)):
+            if worker['task'] is None or (not active and not can_resume_finished(store, worker)):
                 raise Refused('Worker cannot receive input. Status: %s.' % worker['status'])
             params = dict(params, _topic=worker['topic'])
         if op == 'workers.goal':
             if CAPS.get(worker['provider']) is None or CAPS[worker['provider']].goals is None:
                 raise Refused('Worker goals require Claude or Codex.')
-            if worker['status'] not in ('queued', 'running', 'waiting_for_secret', 'waiting_for_quota'):
+            if not active:
                 raise Refused('This worker cannot receive a goal.')
             condition = params['condition']
             if condition != 'clear' and not condition.strip():
@@ -815,7 +836,11 @@ def op_events_post(store, ctx, topic, text):
     return Result(True, 'Event stored for the channel coordinator.', {'message': event['id']})
 
 
-def op_telegram_send(store, ctx, topic, text, reply_to=None, buttons=None, image=None, task=None, as_document=False):
+def op_telegram_send(store, ctx, topic, text, reply_to=None, buttons=None, image=None, task=None, as_document=False,
+                     images=None, quote=None):
+    """Queue a message for the owner. Its write waits up to 55 s for another process's lock:
+    past the 30 s busy timeout, so a held lock does not cost the owner a reply the agent never resends, and
+    under Codex's default 60 s MCP tool timeout, so a call the provider gave up on never lands later."""
     if ctx.source_worker is not None:
         raise Refused('Workers do not message the owner. Report in your final result, or use events.post '
                       "to reach this or another chat's coordinator.")
@@ -824,13 +849,28 @@ def op_telegram_send(store, ctx, topic, text, reply_to=None, buttons=None, image
     from .topics import lifecycle
     if lifecycle(store, topic):
         raise Refused('This chat is closing or closed.')
+    text = text.replace('\x00', '')
+    if not text.strip() and not image and not images:
+        raise Refused('Supply text or an image.')
+    try:
+        buttons_check(store, buttons or [])
+    except ValueError as error:
+        raise Refused(str(error)) from None
+    if quote is not None and reply_to is None:
+        raise Refused('quote needs reply_to, the message=N number of the message it comes from.')
+    if quote is not None and 'reply_quote' not in store._columns('outbox'):
+        raise Refused('quote needs the updated Torii database. Send without quote, or retry after Torii restarts.')
+    if quote is not None and images:
+        raise Refused('quote cannot go with images, because an album carries no quote. '
+                      'Send the quote as its own reply.')
+    if images and (refusal := albums.refusal(store, text, image, as_document, buttons)):
+        raise Refused(refusal)
     job_id = None
     if reply_to is not None:
         job = store.db.execute("""SELECT t.id FROM tasks t LEFT JOIN task_iterations i
             ON i.task=t.id AND i.k=t.iteration WHERE t.topic=? AND (t.origin=? OR i.origin=?)
             ORDER BY t.id DESC LIMIT 1""", (topic, reply_to, reply_to)).fetchone()
-        if job:
-            job_id = job['id']
+        job_id = job['id'] if job else None
     quoted = False
     quote_requested = reply_to is not None or task is not None
     if reply_to is None and task is not None:
@@ -849,20 +889,27 @@ def op_telegram_send(store, ctx, topic, text, reply_to=None, buttons=None, image
             reply_to = origin['telegram_message']
             quoted = True
     if reply_to is not None and not quoted:
-        message = store.db.execute('SELECT topic,telegram_message FROM messages WHERE id=?', (reply_to,)).fetchone()
+        message = store.db.execute('SELECT topic,telegram_message,text FROM messages WHERE id=?', (reply_to,)).fetchone()
         if not message or message['topic'] != topic:
             raise Refused('reply_to must be the message=N number of a Telegram message in this channel; '
                           'send without reply_to or use another number.')
         reply_to = message['telegram_message']
         quoted = reply_to is not None
+        try:
+            quote = reply_quote(store, quote, message['text']) if quote is not None and quoted else None
+        except ValueError as error:
+            raise Refused(str(error)) from None
     if as_document and not image:
         raise Refused('as_document needs image.')
     source = resolve_image(store, image) if image else None
-    target = None
-    upload = None
+    target = upload = media = None
     root = store.directory / 'outbox-attachments'
+    timeout = store.db.execute('PRAGMA busy_timeout').fetchone()[0]
     try:
-        if source:
+        if images:
+            directory, media, size = albums.stage(store, images, root)
+            image = str(target := directory / media[0]['path'])
+        elif source:
             root.mkdir(mode=0o700, exist_ok=True)
             directory = Path(tempfile.mkdtemp(dir=root))
             target = directory / Path(source).name
@@ -870,19 +917,26 @@ def op_telegram_send(store, ctx, topic, text, reply_to=None, buttons=None, image
             target.chmod(0o600)
             image = str(target)
         markup = {'inline_keyboard': buttons} if buttons else None
+        store.db.execute('PRAGMA busy_timeout=%d' % max(timeout, 55000))
         if not store.db.in_transaction:
-            store.db.execute('BEGIN')
+            store.db.execute('BEGIN IMMEDIATE')
         with store.transaction():
+            if ctx and (refusal := stream_stops.arbitrate(store, ctx.turn, topic)):
+                raise Refused(refusal)
             row_id = store.enqueue_report(topic, text, reply_to=reply_to, reply_markup=markup, image=image,
-                                          as_document=bool(as_document), image_source=source, task=job_id,
-                                          sender=ctx.caller if ctx else None)
+                                          as_document=bool(as_document), image_source=image if media else source,
+                                          task=job_id, sender=ctx.caller if ctx else None, media=media,
+                                          reply_quote=quote)
+            if buttons and not buttons_shown(buttons, store.db.execute('SELECT text FROM outbox WHERE id=?',
+                                                                       (row_id,)).fetchone()[0]):
+                raise Refused(BUTTONS_REFUSED)
             if target:
                 store.db.track_outbox_file(target, root)
                 if active().telegram_upload_timeout() is not None:
                     receipt = store.db.execute('SELECT id FROM outbox WHERE id<=? AND image=? ORDER BY id DESC LIMIT 1',
                                                (row_id, image)).fetchone()['id']
                     store.db.execute("INSERT INTO outbox_uploads(outbox,error) VALUES (?, '')", (receipt,))
-                    upload = (receipt, target.stat().st_size)
+                    upload = (receipt, size if media else target.stat().st_size)
             if job_id is not None:
                 from .records_journal import system_entry
                 system_entry(store, store.task_get(job_id), 'report', text, outbox=row_id)
@@ -893,6 +947,8 @@ def op_telegram_send(store, ctx, topic, text, reply_to=None, buttons=None, image
         if isinstance(error, FileNotFoundError):
             raise Refused('Image file does not exist.') from None
         raise
+    finally:
+        store.db.execute('PRAGMA busy_timeout=%d' % timeout)
     return Result(True, 'Telegram message queued.' + (' Sent without a quote.' if quote_requested and not quoted else ''),
                   {'outbox': row_id, 'quoted': quoted}, upload=upload)
 
@@ -980,12 +1036,18 @@ def worker_job_label(task, number, iteration):
 
 def author(store, ctx):
     if ctx.source == 'mcp':
-        return 'coordinator:' + ((store.topic(ctx.topic) or {}).get('name') or str(ctx.topic))
+        return 'coordinator:' + ((store.topic(ctx.caller or ctx.topic) or {}).get('name') or str(ctx.caller or ctx.topic))
     if ctx.source_worker is not None:
         return 'worker:%d' % ctx.source_worker
     if ctx.from_name:
         return 'program:' + ctx.from_name
     return ctx.source
+
+
+def note_result(text, data):
+    if any(stop['state'] == 'stop_pending' for stop in data.get('land_stops', ())):
+        text += ' Stop pending. A committed attempt may still land.'
+    return Result(True, text, data)
 
 
 def op_tasks_note(store, ctx, task, text):
@@ -996,7 +1058,7 @@ def op_tasks_note(store, ctx, task, text):
     text = 'Note added to the journal of job %d.' % task
     if entry['redacted']:
         text += ' %d secret-like values were redacted.' % entry['redacted']
-    return Result(True, text, entry)
+    return note_result(text, entry)
 
 
 def op_tasks_link(store, ctx, task, kind, to, remove=False):
@@ -1007,9 +1069,7 @@ def op_tasks_link(store, ctx, task, kind, to, remove=False):
     return Result(True, 'Job link updated.', {'task': task, 'to': to, 'kind': kind, 'removed': remove})
 
 
-def _apply_task_update(store, ctx, task, fields):
-    """The one path of every tasks.update call, sync or async: the agent checks, then the update.
-    Torii's own closes call store.task_update and skip these checks."""
+def op_tasks_update(store, ctx, task, **fields):
     if ctx.source_worker is not None and 'secrets' in fields:
         raise Refused('Workers do not declare secrets. Ask the coordinator to declare a stored name on your job.')
     if ctx.source_worker is not None and set(fields) & {'title', 'status', 'stage', 'finish', 'pr'}:
@@ -1024,10 +1084,7 @@ def _apply_task_update(store, ctx, task, fields):
         updated = store.task_update(task, author(store, ctx), **fields)
     except ValueError as error:
         raise Refused(str(error)) from error
-    text = 'Job %s updated.' % job_number(updated['number'], updated['iteration'])
-    if fields.get('status') in ('done', 'dropped'):
-        text += '\nIts work is queued for saving before its owned folders are cleared.'
-    return Result(True, text, updated)
+    return note_result('Job %s updated.' % job_number(updated['number'], updated['iteration']), updated)
 
 
 CLOSE_PROOF = ('A %s job needs proof of the change to close. Put one of these in delivered=: the PR URL, the full 40-hex commit, '
@@ -1055,10 +1112,6 @@ def close_check(store, task, fields):
         'SELECT ref FROM task_refs WHERE task=?', (task,))]
     if not any(ref and PROOF.fullmatch(ref) for ref in refs) and not NO_PR.search(delivered):
         raise Refused(CLOSE_PROOF % finish)
-
-
-def op_tasks_update(store, ctx, task, **fields):
-    return _apply_task_update(store, ctx, task, fields)
 
 
 def stamp(created):
@@ -1189,7 +1242,7 @@ RESULTS_FLAG_BYTES = 2 * 1024 ** 3
 
 
 def results_size(store, task):
-    """The last hourly results size of an open job, flagged over RESULTS_FLAG_BYTES. A note only: nothing acts on it."""
+    """The last daily results size of an open job, flagged over RESULTS_FLAG_BYTES. A note only: nothing acts on it."""
     if task['status'] not in ('open', 'waiting', 'interrupted'):
         return None
     row = store.db.execute('SELECT bytes FROM job_results_sizes WHERE task=?', (task['id'],)).fetchone()
@@ -1249,31 +1302,32 @@ def op_worktree_create(store, ctx, task, base=None):
     return Result(True, text, data)
 
 
-def op_workers_spawn(store, ctx, task, provider=None, prompt=None, model=None, goal=None, effort=None, work='research',
-                     message=None, kind=None):
+def op_workers_spawn(store, ctx, task, kind, provider=None, prompt=None, model=None, goal=None, effort=None,
+                     work='research', message=None, reason=None):
     from .workers import spawn_refusal
     row = store.task_get(task)
     if not row:
         raise Refused('Unknown job.')
     from . import routing
-    origin = store.db.execute('SELECT topic,kind FROM messages WHERE id=?', (message,)).fetchone() if message is not None else None
-    if ctx.source == 'mcp' and (provider in ('claude', 'codex') or provider is None and model is not None):
-        if not (ctx.caller or ctx.topic) or not origin or origin['kind'] != 'owner' or origin['topic'] != row['topic']:
-            raise Refused('Pass kind and let Torii pick, or cite the owner request from this chat with message=N.')
-    if kind is not None or provider is None:
-        if provider is None:
-            if model is not None:
-                raise Refused('Give model only with provider.')
-            kind = kind or 'general'
-            route = routing.pick(store, kind, row, goal)
-            provider, model, effort = route['provider'], route['model'], effort or route['effort']
-        else:
-            routing.check_kind(kind)
+    reason = (reason or '').strip() or None
+    if kind in routing.REASONED and reason is None:
+        raise Refused('kind=%s needs reason=... naming its policy trigger: %s' % (kind, routing.KINDS[kind]))
+    if provider is None and model is not None:
+        raise Refused('Give model only with provider.')
+    origin = store.db.execute('SELECT id,topic,kind FROM messages WHERE id=?', (message,)).fetchone() if message is not None else None
+    override_source, override_message = routing.authority(store, row['topic'], kind, provider, model, origin)
+    requested_effort = effort
+    if provider is None:
+        route = routing.pick(store, kind, row, goal)
+        provider, model, effort = route['provider'], route['model'], effort or route['effort']
     if provider in ('claude', 'codex'):
         from .loadout import effective
         defaults = effective(store, row['topic'])[0]['workers'][provider]
         model = model if model is not None else defaults['model']
         effort = effort if effort is not None else defaults['effort']
+    if requested_effort is not None and (problem := effort_refusal(provider, model, requested_effort)):
+        raise Refused(problem)
+    effort = safe_effort(provider, model, effort)
     from .topics import lifecycle
     if lifecycle(store, row['topic']):
         raise Refused('This chat is closing or closed.')
@@ -1349,13 +1403,18 @@ def op_workers_spawn(store, ctx, task, provider=None, prompt=None, model=None, g
                           {'worker': twin['id'], 'existing': True, 'results': results})
         if pending_steer:
             raise Refused('A steer is still queued for this job. Wait for it to settle before spawning a worker.')
+        from .moves import text as route_text
         cursor = store.db.execute('''INSERT INTO workers
-            (task,topic,provider,prompt,cwd,workspace,goal,model,effort,work,created,updated,iteration,kind)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,(SELECT iteration FROM tasks WHERE id=?),?)''',
+            (task,topic,provider,prompt,cwd,workspace,goal,model,effort,work,created,updated,iteration,kind,
+             launch_source,route_reason,resolved_route,override_source,override_message)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,(SELECT iteration FROM tasks WHERE id=?),?,?,?,?,?,?)''',
                                   (task, row['topic'], provider, prompt, cwd,
-                                   workspace, goal, model, effort or 'medium', work, now, now, task, kind))
+                                   workspace, goal, model, effort or 'medium', work, now, now, task, kind,
+                                   author(store, ctx), reason,
+                                   route_text({'provider': provider, 'model': model, 'effort': effort or 'medium'}),
+                                   override_source, override_message))
         from .records_journal import add_refs, folder_refs
-        add_refs(store, task, folder_refs(prompt))
+        add_refs(store, task, folder_refs(prompt), renew=True)
         from .worker_storage import handoff_brief
         store.db.execute('UPDATE workers SET handoff=? WHERE id=?',
                          (handoff_brief(store, task), cursor.lastrowid))
@@ -1373,6 +1432,7 @@ WORKER_PAGE = 20
 WORKER_PAGE_LIMIT = 100
 HEAD = 200
 WORKER_STATUSES = ('queued', 'waiting_for_secret', 'waiting_for_quota', 'running', 'done', 'interrupted')
+OVERRIDES = ('owner_message', 'chat_pin')
 
 
 def _head(text):
@@ -1402,7 +1462,7 @@ def op_workers_list(store, ctx, task=None, status=None, limit=None, before=None)
         raise Refused('Send a status of ' + ', '.join(WORKER_STATUSES) + '.')
     rows = store.db.execute(
         '''SELECT w.id,w.task,w.topic,w.provider,w.model,w.effort,w.work,w.status,w.pid,w.created,w.updated,
-                  w.prompt,w.result,w.iteration,t.number FROM workers w JOIN tasks t ON t.id=w.task
+                  w.prompt,w.result,w.iteration,w.kind,w.override_source,t.number FROM workers w JOIN tasks t ON t.id=w.task
         WHERE (? IS NULL OR w.task=?) AND (? IS NULL OR w.status=?) AND (? IS NULL OR w.id<?)
         ORDER BY w.id DESC LIMIT ?''', (task, task, status, status, before, before, limit + 1)).fetchall()
     page = rows[:limit]
@@ -1414,7 +1474,8 @@ def op_workers_list(store, ctx, task=None, status=None, limit=None, before=None)
             "AND work='dev' AND status='running' GROUP BY task" % ','.join('?' for _ in queued_jobs),
             tuple(queued_jobs))}
     workers = [{'id': row['id'], 'task': row['task'], 'topic': row['topic'], 'provider': row['provider'],
-                'model': row['model'], 'effort': row['effort'], 'work': row['work'], 'status': row['status'], 'pid': row['pid'],
+                'model': row['model'], 'effort': row['effort'], 'work': row['work'], 'kind': row['kind'],
+                'override_source': row['override_source'], 'status': row['status'], 'pid': row['pid'],
                 'created': row['created'], 'updated': row['updated'], 'iteration': row['iteration'],
                 'prompt_head': _head(row['prompt']), 'result_head': _head(_result_text(row['result']))}
                for row in page]
@@ -1422,8 +1483,9 @@ def op_workers_list(store, ctx, task=None, status=None, limit=None, before=None)
         if worker['status'] == 'queued' and worker['work'] == 'dev' and worker['task'] in writing_workers:
             worker['waits_for'] = writing_workers[worker['task']]
     next_before = page[-1]['id'] if len(rows) > limit else None
-    lines = ['Worker %d: %s, job %s, effort %s' % (
-        row['id'], row['status'], worker_job_label(row['task'], saved['number'], row['iteration']), row['effort']) +
+    lines = ['Worker %d: %s, job %s, kind %s, effort %s' % (
+        row['id'], row['status'], worker_job_label(row['task'], saved['number'], row['iteration']), row['kind'],
+        row['effort']) + (', by %s' % row['override_source'] if row['override_source'] in OVERRIDES else '') +
         (', waits for worker %d' % row['waits_for'] if 'waits_for' in row else '') for row, saved in zip(workers, page)]
     if next_before is not None:
         lines.append('More workers: pass before=%d.' % next_before)
@@ -1444,5 +1506,6 @@ def op_workers_get(store, ctx, worker):
         data['account'] = account_label(store, alias)
         if not authenticated(store, alias, profile):
             data['account'] += ' · not signed in'
-    return Result(True, 'Worker %d: %s, job %s, effort %s' %
-                  (row['id'], row['status'], worker_job_label(row['task'], number, row['iteration']), row['effort']), data)
+    return Result(True, 'Worker %d: %s, job %s, kind %s, effort %s' %
+                  (row['id'], row['status'], worker_job_label(row['task'], number, row['iteration']), row['kind'],
+                   row['effort']), data)

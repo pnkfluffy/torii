@@ -151,22 +151,21 @@ class IntakeBatchingTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(session.next_turn(), [large['id']])
         self.assertIn(large['text'], session.sent[-1][1])
 
-    async def test_media_preparation_is_included_in_cap_and_audio_stays_a_barrier(self):
+    async def test_media_preparation_is_included_in_cap_and_image_stays_a_barrier(self):
         session = await self.parent()
-        audio = self.store.message_save(TOPIC, 'owner', 'Audio ask.', images=[{'file_id': 'fake-audio'}])
+        image = self.store.message_save(TOPIC, 'owner', 'Image ask.', images=[{'file_id': 'fake-image'}])
         release = asyncio.Event()
         preparing = asyncio.Event()
         original = self.service._prepare_message
 
         async def prepare(row, parent=None, batch=False):
-            if row['id'] == audio['id']:
+            if row['id'] == image['id']:
                 preparing.set()
                 await release.wait()
                 return await original(dict(row, images=None, text='prepared ' + 'a' * 7300), parent, batch=batch)
             return await original(row, parent, batch=batch)
 
         with patch.object(self.service, '_prepare_message', side_effect=prepare):
-            self.service.audio_tasks[audio['id']] = asyncio.create_task(asyncio.sleep(0))
             await self.service.feed_once()
             await asyncio.wait_for(preparing.wait(), 2)
             later = self.store.message_save(TOPIC, 'owner', 'Later ask.')

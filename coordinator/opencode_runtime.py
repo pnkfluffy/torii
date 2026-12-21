@@ -217,7 +217,8 @@ def write_parent_config(root, account, key_path, cwd, instructions_path, mcp_ent
     return path
 
 
-def parent_receipts(root, session_id, rows, *, all_sessions=False):
+def parent_receipts(root, session_id, rows, *, earlier=()):
+    """The rows the chat's OpenCode session holds, plus the rows in `earlier` that any session in its root holds."""
     root = Path(root).resolve()
     directory = root / 'data' / 'opencode'
     try:
@@ -231,13 +232,14 @@ def parent_receipts(root, session_id, rows, *, all_sessions=False):
             if wal.is_file():
                 shutil.copyfile(wal, Path(temporary) / wal.name)
             with sqlite3.connect(snapshot.as_uri() + '?mode=rw', uri=True) as db:
-                parts = db.execute("SELECT p.id, p.message_id, json_extract(p.data, '$.text') "
+                wanted, earlier = set(rows), set(earlier)
+                parts = db.execute("SELECT p.session_id, json_extract(p.data, '$.text') "
                     "FROM part AS p JOIN message AS m ON m.id = p.message_id AND m.session_id = p.session_id "
                     "WHERE (? OR p.session_id = ?) AND json_extract(m.data, '$.role') = 'user' "
-                    "AND json_extract(p.data, '$.type') = 'text'", (all_sessions, session_id))
-                wanted = set(rows)
-                return {int(row) for _, _, text in parts if isinstance(text, str)
-                        for row in re.findall(r'\bmessage=(\d+) kind=', text) if int(row) in wanted}
+                    "AND json_extract(p.data, '$.type') = 'text'", (bool(earlier), session_id))
+                return {int(row) for session, text in parts if isinstance(text, str)
+                        for row in re.findall(r'\bmessage=(\d+) kind=', text)
+                        if int(row) in wanted and (session == session_id or int(row) in earlier)}
     except (OSError, ValueError, sqlite3.Error, TypeError):
         return set()
 

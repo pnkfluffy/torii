@@ -146,10 +146,19 @@ class CodexModelTests(unittest.IsolatedAsyncioTestCase):
     async def test_effort_levels_reach_both_native_commands(self):
         for level in ('low', 'medium', 'high', 'xhigh', 'max'):
             codex = await self.argv('codex', effort=level)
-            self.assertEqual(codex[1:3], ['-c', 'model_reasoning_effort=' +
-                                            ('xhigh' if level == 'max' else level)])
+            self.assertEqual(codex[1:3], ['-c', 'model_reasoning_effort=' + level])
             claude = await self.argv('claude', effort=level)
             self.assertEqual(claude[claude.index('--effort') + 1], level)
+
+    async def test_persistent_effort_reaches_codex_exec_and_app_server(self):
+        codex_exec = await self.argv('codex', model='gpt-6.3-astra', effort='persistent')
+        self.assertEqual(codex_exec[1:3], ['-c', 'model_reasoning_effort=persistent'])
+        self.binary.write_text(_APP_SERVER.replace('model_reasoning_effort=medium', 'model_reasoning_effort=persistent') % self.sid)
+        self.binary.chmod(0o700)
+        recorded = await self.argv('codex', model='gpt-6.3-astra', effort='persistent',
+                                   control=RunControl(receipt_timeout=.3), key='resume')
+        self.assertEqual(recorded['model'], 'gpt-6.3-astra')
+        self.assertEqual(recorded['threadId'], self.sid)
 
 
 if __name__ == '__main__':
@@ -183,6 +192,50 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             result = json.loads((await pool.run(worker, store.topic('-10042:4')))['result'])
             store.close()
         self.assertTrue(result['success'], result.get('error'))
+
+    async def test_gpt_6_luna_max_route_launches_codex_with_max_effort(self):
+        from coordinator import control_api
+        from tests.support import fake_codex_hook_trust
+        fake_codex_hook_trust(self)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            isolate_shared_mcp_home(self, root)
+            store = Store(root / 'state')
+            binary = root / 'codex'
+            binary.write_text((_APP_SERVER % str(uuid.uuid4())).replace(
+                'model_reasoning_effort=medium', 'model_reasoning_effort=max').replace(
+                "'app-server',", "'-c', 'skills.include_instructions=false', "
+                "'-c', 'plugins.pstack@pstack-claude.enabled=false', 'app-server',"))
+            binary.chmod(0o700)
+            with store.db:
+                store.db.execute('''INSERT INTO topics(id,chat,thread,name,cwd,enabled)
+                    VALUES ('-10042:4',-10042,4,'Torii',?,1)''', (str(root),))
+                set_route = control_api.call(store, 'routing.set',
+                                             {'kind': 'small', 'order': 'codex/gpt-6-luna@max'})
+            self.assertTrue(set_route.ok, set_route.text)
+            task = store.task_create('-10042:4', 'Small task', worktree=str(root))
+            with store.db:
+                spawned = control_api.call(store, 'workers.spawn',
+                                           {'task': task['id'], 'kind': 'small', 'prompt': 'check this'},
+                                           topic='-10042:4')
+            self.assertTrue(spawned.ok, spawned.text)
+            worker = dict(store.db.execute('SELECT * FROM workers WHERE id=?',
+                                           (spawned.data['worker'],)).fetchone())
+            self.assertEqual((worker['provider'], worker['model'], worker['effort']),
+                             ('codex', 'gpt-6-luna', 'max'))
+            pool = WorkerPool(store, ProviderRunner(store.directory, binaries={'codex': str(binary)}),
+                              AccountBroker(store))
+            completed = await pool.run(worker, store.topic('-10042:4'))
+            result = json.loads(completed['result'])
+            host_dir = Path(result['log_path']).parent
+            spec = json.loads((host_dir / 'spec.json').read_text())
+            recorded = next(json.loads(line) for line in (host_dir / 'stderr.log').read_text().splitlines()
+                            if line.startswith('{'))
+            store.close()
+        self.assertTrue(result['success'], result.get('error'))
+        self.assertIn('model_reasoning_effort=max', spec['argv'])
+        self.assertNotIn('model_reasoning_effort=xhigh', spec['argv'])
+        self.assertEqual(recorded['resume']['model'], 'gpt-6-luna')
 
 
 class CodexSkillCatalogTests(unittest.IsolatedAsyncioTestCase):
@@ -239,6 +292,69 @@ print(json.dumps({'type':'turn.completed'}),flush=True)
         for path in host.iterdir():
             if path.is_file():
                 self.assertNotIn(value, path.read_text(errors='replace'))
+
+    async def test_loopback_mcp_context_headers_reach_codex_without_scrubbing_worker_output(self):
+        from coordinator.shared_mcp import codex_launch
+        auth = 'DUMMY-LOOPBACK-AUTH-CODEX'
+        custom = 'DUMMY-LOOPBACK-CUSTOM-CODEX'
+        remote_context = 'DUMMY-REMOTE-OWNER-TOPIC'
+        entries = {
+            'ego': {'type': 'http', 'url': 'http://127.0.0.1:8791/mcp',
+                    'headers': {'Authorization': auth, 'X-Custom': custom}},
+            'remote': {'type': 'http', 'url': 'https://example.invalid/mcp',
+                       'headers': {'Authorization': 'DUMMY-REMOTE-AUTH', 'X-Torii-Topic': remote_context}},
+        }
+        (Path.home() / '.claude.json').write_text(json.dumps({'mcpServers': entries}))
+        self.store.put('chat_config:1:2', {'mcp_servers': ['ego', 'remote']})
+        self.runner.opencode_store = self.store
+        expected_entries = {
+            'ego': dict(entries['ego'], headers=dict(entries['ego']['headers'],
+                                                     **{'X-Torii-Topic': '1:2', 'X-Torii-Task': '15240'})),
+            'remote': entries['remote'],
+        }
+        configs, private = codex_launch(expected_entries)
+        topic_env = configs['ego']['env_http_headers']['X-Torii-Topic']
+        task_env = configs['ego']['env_http_headers']['X-Torii-Task']
+        auth_env = configs['ego']['env_http_headers']['Authorization']
+        custom_env = configs['ego']['env_http_headers']['X-Custom']
+        remote_env = configs['remote']['env_http_headers']['X-Torii-Topic']
+        line = 'Report: results/task-15240/REPORT.md in chat 1:2.'
+        self.binary.write_text('''#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+sys.stdin.read()
+captured={k:os.environ[k] for k in %r}
+(Path(__file__).parent/'mcp-env.json').write_text(json.dumps(captured))
+emitted=%r+' '+os.environ[%r]+' '+os.environ[%r]+' '+os.environ[%r]
+print(emitted,file=sys.stderr,flush=True)
+print(json.dumps({'type':'thread.started','thread_id':%r}),flush=True)
+print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':emitted}}),flush=True)
+print(json.dumps({'type':'turn.completed'}),flush=True)
+''' % ([topic_env, task_env, auth_env, custom_env, remote_env], line, auth_env, custom_env, remote_env, self.sid))
+        self.binary.chmod(0o700)
+        with patch('coordinator.providers.codex_inherited', new_callable=AsyncMock, return_value={}), \
+                patch.object(self.runner, '_external_writer', AsyncMock(return_value=False)):
+            result = await self.runner.run('codex', 'task', self.root, None, fresh=True, topic='1:2', task=15240)
+        self.assertTrue(result.success, result.error)
+        captured = json.loads((self.root / 'mcp-env.json').read_text())
+        self.assertEqual(captured, {topic_env: '1:2', task_env: '15240',
+                                    auth_env: auth, custom_env: custom, remote_env: remote_context})
+        self.assertTrue(result.text.startswith(line + ' '))
+        host = Path(result.log_path).parent
+        spec = json.loads((host / 'spec.json').read_text())
+        for key in private:
+            self.assertNotIn(key, spec['env'])
+        argv_text = json.dumps(spec['argv'])
+        for key in (topic_env, task_env, auth_env, custom_env, remote_env):
+            self.assertIn(key, argv_text)
+        for secret in (auth, custom, 'DUMMY-REMOTE-AUTH', remote_context):
+            self.assertNotIn(secret, result.text)
+            self.assertNotIn(secret, json.dumps(spec))
+            for path in host.iterdir():
+                if path.is_file():
+                    self.assertNotIn(secret, path.read_text(errors='replace'))
+        self.assertIn(line, (host / 'events.jsonl').read_text())
+        self.assertIn(line, Path(result.log_path).read_text())
 
     async def test_native_codex_servers_stay_on_and_the_chat_adds_its_own(self):
         entry = {'type': 'http', 'url': 'https://example.invalid/mcp', 'headers': {}}

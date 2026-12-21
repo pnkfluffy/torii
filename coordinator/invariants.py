@@ -42,27 +42,40 @@ def recent(now):
     return now - sweeps.LIMIT - 3600
 
 
+def summary(labels):
+    return ', '.join([*labels[:3], *(['and %d more' % (len(labels) - 3)] if len(labels) > 3 else [])])
+
+
 def job_list(rows):
-    labels = ['#%s (%s)' % (row['number'], row['name']) for row in rows[:3]]
-    if len(rows) > 3:
-        labels.append('and %d more' % (len(rows) - 3))
-    return ', '.join(labels)
+    return summary(['#%s (%s)' % (row['number'], row['name']) for row in rows])
+
+
+def sweep_item(store, item):
+    path, directory = Path(item), Path(store.directory)
+    if not path.is_absolute():
+        return item
+    base = next((root for root in (directory, directory.resolve()) if path != root and path.is_relative_to(root)), None)
+    return str(path.relative_to(base)) if base else (path.name or item)
 
 
 def pending_text(store, code, budget, now):
     text = PENDING_TEXT.get(code, code + ' has exceeded its time budget')
     if code == 'sweep':
-        names = [row[0] for row in store.db.execute(
-            'SELECT DISTINCT sweep FROM sweep_failures WHERE failed>? AND since<=? ORDER BY sweep', (recent(now), now - budget)).fetchall()]
-        return text + (': ' + ', '.join(names) if names else '') + '.'
-    query = PENDING_JOBS.get(code)
-    if query:
-        query = ('SELECT t.number, p.name FROM (' + query + ') pending '
-                 'JOIN tasks t ON t.id=pending.id JOIN topics p ON p.id=t.topic '
-                 'WHERE pending.since<=? ORDER BY pending.since, t.id')
-        labels = job_list(store.db.execute(query, (now - budget,)).fetchall())
-        if labels:
-            return text + ': ' + labels
+        grouped = {}
+        for sweep, item in store.db.execute(
+                'SELECT sweep, item FROM sweep_failures WHERE failed>? AND since<=? ORDER BY sweep, since, item',
+                (recent(now), now - budget)).fetchall():
+            grouped.setdefault(sweep, []).append(sweep_item(store, item))
+        parts = ['%s (%d %s: %s)' % (name, len(items), 'item' if len(items) == 1 else 'items', summary(items))
+                 for name, items in grouped.items()]
+        return text + (': ' + ', '.join(parts) if parts else '') + '.'
+    if query := PENDING_JOBS.get(code):
+        rows = store.db.execute(
+            'SELECT t.number, p.name FROM (' + query + ') pending JOIN tasks t ON t.id=pending.id '
+            'JOIN topics p ON p.id=t.topic WHERE pending.since<=? ORDER BY pending.since, t.id',
+            (now - budget,)).fetchall()
+        if rows:
+            return text + ': ' + job_list(rows)
     return text + '.'
 
 
@@ -73,9 +86,7 @@ def notice(store, code, text, now):
     key = 'invariant_alarm:' + code
     with store.transaction():
         previous = store.get(key)
-        if previous is not None and now - previous < DAY:
-            return False
-        if problems.record(store, 'invariants', code, text, every=DAY) is None:
+        if previous is not None and now - previous < DAY or problems.record(store, 'invariants', code, text, every=DAY) is None:
             return False
         store.enqueue_report(topic, 'Torii alert: ' + text)
         store.put(key, now)
@@ -85,16 +96,11 @@ def notice(store, code, text, now):
 def pending_since(store, key, active, now):
     setting = 'invariant_pending:' + key
     previous = store.get(setting)
-    if not active:
-        if previous is not None:
-            with store.transaction():
-                store.put(setting, None)
-        return None
-    if previous is None:
+    value = None if not active else (now if previous is None else previous)
+    if value != previous:
         with store.transaction():
-            store.put(setting, now)
-        return now
-    return previous
+            store.put(setting, value)
+    return value
 
 
 def large_tree(path, limit):
@@ -107,11 +113,8 @@ def large_tree(path, limit):
         directories[:] = [name for name in directories if not (Path(root) / name).is_symlink()]
         for name in files:
             item = Path(root) / name
-            try:
-                if not item.is_symlink():
-                    total += item.stat().st_size
-            except OSError:
-                raise
+            if not item.is_symlink():
+                total += item.stat().st_size
             if total > limit:
                 return True
     return False
@@ -141,8 +144,7 @@ def check_missing_records(store, now, budget):
         if row['id'] not in missing and (row['record'] is None or not (store.directory / row['record']).is_file()):
             missing[row['id']] = row
     if missing:
-        code = 'record-missing'
-        notice(store, code, PENDING_TEXT[code] + ': ' + job_list(list(missing.values())), now)
+        notice(store, 'record-missing', PENDING_TEXT['record-missing'] + ': ' + job_list(list(missing.values())), now)
 
 
 def check_git(store, now):
@@ -182,29 +184,39 @@ def check_idle(store, now):
         ('queued','running','waiting_for_secret','waiting_for_quota')) ORDER BY t.updated, t.id""", (now - DAY, now - DAY)).fetchall()
     large = []
     for row in rows:
-        task = dict(row)
-        name = 'task-' + str(task['id'])
+        name = 'task-' + str(row['id'])
         paths = [store.directory / 'scratch' / name, store.directory / 'results' / name,
-                 Path(task.get('worktree') or store.directory / 'worktrees' / name)]
+                 Path(row['worktree'] or store.directory / 'worktrees' / name)]
         errors = []
         sizes = [records_journal.storage_bytes(path, errors) if os.path.lexists(path) else 0 for path in paths]
         if any(size is None for size in sizes):
             detail = '; '.join('%s (%s)' % (error.filename, errno.errorcode.get(error.errno, type(error).__name__))
                                for error in errors)
             problems.record(store, 'invariants', 'idle-size-failed', 'Job storage could not be measured: ' + detail,
-                            task=task['id'], every=3600)
+                            task=row['id'], every=3600)
             continue
         if sum(sizes) > 5 * GIB:
-            topic = store.topic(task['topic'])
-            large.append({'number': task['number'], 'name': '%s, %.1f GiB' % (topic['name'], sum(sizes) / GIB)})
+            large.append({'number': row['number'], 'name': '%s, %.1f GiB' % (store.topic(row['topic'])['name'], sum(sizes) / GIB)})
     if large:
         notice(store, 'idle-large', 'Idle open jobs over 5 GiB: ' + job_list(large), now)
 
 
+def check_growth(store, now):
+    """Alarm when storage roots' last two daily samples, the newer one under a day old, show over 10 GiB a day."""
+    rows = store.db.execute("""SELECT n.root,n.taken,n.bytes,o.taken,o.bytes FROM storage_samples n
+        JOIN storage_samples o ON o.root=n.root AND o.taken=(SELECT MAX(taken) FROM storage_samples WHERE root=n.root AND taken<n.taken)
+        WHERE n.taken>? AND n.taken=(SELECT MAX(taken) FROM storage_samples WHERE root=n.root)""", (now - DAY,))
+    growing = sorted(((rate, root, size) for root, taken, size, before, old in rows
+                      if (rate := (size - old) * DAY / (taken - before)) > 10 * GIB), key=lambda item: (-item[0], item[1]))
+    if growing:
+        detail = ', '.join('%s (+%.1f GiB/day to %.1f GiB)' % (root, rate / GIB, size / GIB) for rate, root, size in growing)
+        notice(store, 'root-growth', 'Storage roots grew over 10 GiB a day: ' + detail + '.', now)
+
+
 def check_storage(store, now):
-    """Disk space each run; Trash size and idle job sizes at most once an hour."""
+    """Disk space each run; Trash size, idle job sizes and storage root growth at most once an hour."""
     hourly = now - (store.get('invariant_storage_checked', 0) or 0) >= 3600
-    sweeps.run(store, 'check', [('disk', check_disk)] + ([('trash', check_trash), ('idle', check_idle)] if hourly else []),
+    sweeps.run(store, 'check', [('disk', check_disk)] + ([('trash', check_trash), ('idle', check_idle), ('growth', check_growth)] if hourly else []),
                lambda check: check[1](store, now), area='invariants', key=lambda check: check[0])
     if hourly:
         with store.transaction():

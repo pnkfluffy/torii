@@ -22,9 +22,6 @@ import sys
 import time
 
 SYSTEM = sys.platform
-TRASH_SECONDS = 86400
-TRIM_TRASH_PREFIX = 'torii-trim-task-'
-ORPHAN_TRASH_PREFIX = 'torii-orphan-'
 SIPS_COMMAND = '/usr/bin/sips'
 PROTECTED_SCAN_DIRECTORIES = frozenset(('.claude-accounts', '.claude', '.codex', '.codex-accounts',
                                        '.grok-accounts', '.grok', '.opencode-accounts'))
@@ -258,16 +255,12 @@ def trash_directory():
     return home / ('.local/share/Trash/files' if linux() else '.Trash')
 
 
-def rename_exclusive(source, destination, *, source_fd=None):
+def rename_exclusive(source, destination):
     libc = C.CDLL(None, use_errno=True)
-    if source_fd is not None and hasattr(libc, 'renameatx_np'):
-        result = libc.renameatx_np(source_fd, os.fsencode(source), -2, os.fsencode(destination), 4)
-    elif source_fd is None and hasattr(libc, 'renamex_np'):
-        function = libc.renamex_np
-        result = function(os.fsencode(source), os.fsencode(destination), 4)
+    if hasattr(libc, 'renamex_np'):
+        result = libc.renamex_np(os.fsencode(source), os.fsencode(destination), 4)
     elif hasattr(libc, 'renameat2'):
-        function = libc.renameat2
-        result = function(-100 if source_fd is None else source_fd, os.fsencode(source), -100, os.fsencode(destination), 1)
+        result = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
     else:
         raise OSError(errno.ENOTSUP, 'Exclusive rename is unavailable')
     if result:
@@ -275,10 +268,10 @@ def rename_exclusive(source, destination, *, source_fd=None):
         raise OSError(number, os.strerror(number), str(destination))
 
 
-def move_to_trash(path, directory=None, *, name=None, allow_files=False, source_fd=None):
+def move_to_trash(path, directory=None, *, name=None, allow_files=False):
     """Rename into this filesystem's Trash without replacing a namesake."""
     path = Path(path)
-    source = path.lstat() if source_fd is None else os.stat(path.name, dir_fd=source_fd, follow_symlinks=False)
+    source = path.lstat()
     if not allow_files and not stat.S_ISDIR(source.st_mode):
         raise OSError(errno.ENOTDIR, 'Trash source must be a directory', str(path))
     directory = Path(directory) if directory is not None else trash_directory()
@@ -295,41 +288,11 @@ def move_to_trash(path, directory=None, *, name=None, allow_files=False, source_
     suffix = 1
     while True:
         try:
-            if source_fd is None:
-                rename_exclusive(path, target)
-            else:
-                rename_exclusive(path.name, target, source_fd=source_fd)
+            rename_exclusive(path, target)
             return target
         except FileExistsError:
             target = directory / (name + '-' + str(suffix))
             suffix += 1
-
-
-def expire_trash(now=None, directory=None):
-    """Delete trim and orphan Trash entries once their move into the Trash is TRASH_SECONDS old.
-    Age is the ctime of the top-level entry, which the move sets. Other entries are never touched. Return bytes freed."""
-    now = time.time() if now is None else now
-    directory = Path(directory) if directory is not None else trash_directory()
-    counts = {'bytes': 0, 'files': 0}
-    try:
-        entries = list(os.scandir(directory))
-    except FileNotFoundError:
-        return 0
-    metadata = directory.parent / 'info' if directory.name == 'files' else None
-    for entry in entries:
-        if not entry.name.startswith((TRIM_TRASH_PREFIX, ORPHAN_TRASH_PREFIX)):
-            continue
-        info = entry.stat(follow_symlinks=False)
-        if info.st_ctime > now - TRASH_SECONDS:
-            continue
-        if stat.S_ISDIR(info.st_mode):
-            asyncio.run(delete_tree(entry.path, progress=counts, paced=True))
-        else:
-            os.unlink(entry.path)
-            counts['bytes'] += info.st_size
-        if metadata is not None and not metadata.is_symlink():
-            (metadata / (entry.name + '.trashinfo')).unlink(missing_ok=True)
-    return counts['bytes']
 
 
 def prepare_trash():
@@ -964,17 +927,22 @@ def short_socket_directory():
     return Path('/tmp')
 
 
-def chmod_directory(name, mode, parent):
+def chmod_nofollow(name, mode, parent, check, expected=None):
     try:
         os.chmod(name, mode, dir_fd=parent, follow_symlinks=False)
     except (NotImplementedError, ValueError):
         capability = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
         try:
-            if not stat.S_ISDIR(os.fstat(capability).st_mode):
-                raise OSError('Host deletion directory changed')
+            current = os.fstat(capability)
+            if not check(current.st_mode) or (expected is not None and (current.st_dev, current.st_ino, current.st_uid) != expected):
+                raise OSError('Target changed during permission restore')
             os.chmod('/proc/self/fd/%d' % capability, mode)
         finally:
             os.close(capability)
+
+
+def chmod_directory(name, mode, parent):
+    chmod_nofollow(name, mode, parent, stat.S_ISDIR)
 
 
 def user_lsof_paths(owners=False):
@@ -1323,17 +1291,6 @@ def process_commands(*, include_linux=False):
 
 def process_command_references(commands):
     return () if linux() else commands
-
-
-async def worktree_process_paths(run_command):
-    if linux():
-        return {Path(path).resolve() for path in await asyncio.to_thread(open_paths, '/')}
-    _, listing = await asyncio.wait_for(run_command(
-        '/usr/sbin/lsof', '-nP', '-Fpn', reject_stderr=True, strip=False), 30)
-    if '\ufffd' in listing:
-        raise ValueError('Process paths could not be decoded safely')
-    return {Path(line[1:]).resolve() for line in listing.splitlines()
-            if line.startswith('n/')}
 
 
 def browser_stub_names():

@@ -9,6 +9,7 @@ import re
 import time
 import unicodedata
 
+from .adapters import effort_refusal
 from .control_api import Refused, Result
 
 
@@ -78,6 +79,10 @@ def render(store, topic):
 
 
 def op_effort_worker(store, ctx, provider, effort=None):
+    if effort is not None:
+        model = effective(store)[0]['workers'][provider]['model']
+        if (problem := effort_refusal(provider, model, effort)):
+            raise Refused(problem)
     store.put(provider + '_worker_effort', effort)
     return 'Worker effort for %s: %s.' % (provider, effort or 'template default')
 
@@ -124,6 +129,11 @@ def op_swap(store, ctx, key, value, until, reason, message, topic=None):
             claude = value.startswith('claude-') or value in ('opus', 'sonnet', 'haiku', 'fable')
             if claude != ('.claude.' in key):
                 raise Refused('Model must match the provider.')
+        elif kind == 'effort':
+            group, provider, _ = key.split('.')
+            model = effective(store, topic)[0][group][provider]['model']
+            if (effort_problem := effort_refusal(provider, model, value)):
+                raise Refused(effort_problem)
     if len(reason) > 160 or '\n' in reason or '\r' in reason:
         raise Refused('Reason must be at most 160 characters on one line.')
     now = time.time()

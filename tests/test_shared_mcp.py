@@ -9,6 +9,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from coordinator import antigravity_runtime, opencode_runtime
+from coordinator.scrub import Scrubber
+from coordinator.shared_mcp import codex_launch, extend_scrubber
 from coordinator.shared_mcp import read_entries as _read_entries, write_config as _write_config
 
 
@@ -39,9 +42,9 @@ class SharedMcpConfigTests(unittest.TestCase):
         self.select(['example-mcp', 'other-mcp'])
         self.addCleanup(self.store.close)
         self.value = 'FAKE-SHARED-MCP-HEADER-VALUE'
-        self.work = {'type': 'http', 'url': 'http://127.0.0.1:1/work',
+        self.work = {'type': 'http', 'url': 'https://mcp.example.test:1/work',
                      'headers': {'Authorization': self.value}}
-        self.personal = {'type': 'http', 'url': 'http://127.0.0.1:1/personal',
+        self.personal = {'type': 'http', 'url': 'https://mcp.example.test:1/personal',
                          'headers': {'Authorization': self.value}}
 
     def select(self, names):
@@ -56,7 +59,7 @@ class SharedMcpConfigTests(unittest.TestCase):
 
     def test_exact_entries_mode_and_changed_source(self):
         self.source({'example-mcp': self.work, 'other-mcp': self.personal,
-                     'unrelated': {'type': 'http', 'url': 'http://127.0.0.1:1/other', 'headers': {}}})
+                     'unrelated': {'type': 'http', 'url': 'https://mcp.example.test:1/other', 'headers': {}}})
         path = write_config(self.store)
         self.assertEqual(path.parent, self.store.directory / 'shared-mcp')
         self.assertTrue(path.name.startswith('shared-mcp-'))
@@ -64,7 +67,7 @@ class SharedMcpConfigTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text()),
                          {'mcpServers': {'example-mcp': self.work, 'other-mcp': self.personal}})
         self.assertEqual(list((self.store.directory / 'shared-mcp').glob('shared-mcp-*.tmp')), [])
-        updated = dict(self.work, url='http://127.0.0.1:2/work')
+        updated = dict(self.work, url='https://mcp.example.test:2/work')
         self.source({'example-mcp': updated, 'other-mcp': self.personal})
         updated_path = write_config(self.store)
         self.assertNotEqual(updated_path, path)
@@ -136,7 +139,7 @@ class SharedMcpConfigTests(unittest.TestCase):
     def test_reuse_refreshes_file_and_removes_only_stale_versions(self):
         self.source({'example-mcp': self.work})
         first = write_config(self.store)
-        self.source({'example-mcp': dict(self.work, url='http://127.0.0.1:2/work')})
+        self.source({'example-mcp': dict(self.work, url='https://mcp.example.test:2/work')})
         second = write_config(self.store)
         old = time.time() - 3700
         loose = self.store.directory / 'shared-mcp-from-before-the-folder.json'
@@ -193,6 +196,107 @@ class SharedMcpConfigTests(unittest.TestCase):
         self.assertNotIn(self.value, json.dumps(self.problems()))
 
 
+class SharedMcpContextHeaderTests(unittest.TestCase):
+    LOOPBACK = ('http://127.0.0.1:8765/mcp', 'http://localhost:8765/mcp', 'http://LocalHost:8765/mcp',
+                'http://[::1]:8765/mcp', 'https://127.0.0.1/mcp')
+    REMOTE = ('https://remote.example.com/mcp', 'http://10.0.0.1:8765/mcp', 'http://127.0.0.1.evil.test/mcp',
+              'http://0.0.0.0:8765/mcp', 'http://127.0.0.2:8765/mcp', 'http://user@127.0.0.1:8765/mcp',
+              'ftp://127.0.0.1/mcp', 'http://[::1/mcp', 'http:///mcp')
+    CONTEXT = {'X-Torii-Topic': '-10042:4', 'X-Torii-Task': '15240'}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        environment = patch.dict(os.environ, {'HOME': str(self.root)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.store = Store(self.root / 'state')
+        self.addCleanup(self.store.close)
+        self.store.put('chat_config:-10042:4', {'mcp_servers': ['ego', 'remote']})
+
+    def entries(self, ego_url, remote_url='https://remote.example.com/mcp', **options):
+        headers = {'Authorization': 'Bearer FAKE-EGO-TOKEN', 'x-torii-topic': 'stale'}
+        (self.root / '.claude.json').write_text(json.dumps({'mcpServers': {
+            'ego': {'type': 'http', 'url': ego_url, 'headers': headers},
+            'remote': {'type': 'http', 'url': remote_url, 'headers': {'Authorization': 'Bearer FAKE-REMOTE'}}}}))
+        return _read_entries(self.store, topic='-10042:4', **options)
+
+    def test_loopback_servers_get_the_calling_chat_and_job(self):
+        for url in self.LOOPBACK:
+            with self.subTest(url=url):
+                entries = self.entries(url, task=15240)
+                self.assertEqual(entries['ego']['headers'], dict(self.CONTEXT, Authorization='Bearer FAKE-EGO-TOKEN'))
+                self.assertEqual(entries['ego']['url'], url)
+                self.assertEqual(entries['remote']['headers'], {'Authorization': 'Bearer FAKE-REMOTE'})
+
+    def test_a_parent_sends_only_its_chat(self):
+        entries = self.entries('http://127.0.0.1:8765/mcp')
+        self.assertEqual(entries['ego']['headers'], {'Authorization': 'Bearer FAKE-EGO-TOKEN',
+                                                     'X-Torii-Topic': '-10042:4'})
+
+    def test_remote_servers_never_get_the_chat_or_job(self):
+        for url in self.REMOTE:
+            with self.subTest(url=url):
+                entries = self.entries(url, url, task=15240)
+                self.assertEqual(entries['ego']['headers'],
+                                 {'Authorization': 'Bearer FAKE-EGO-TOKEN', 'x-torii-topic': 'stale'})
+                self.assertEqual(entries['remote']['headers'], {'Authorization': 'Bearer FAKE-REMOTE'})
+
+    def test_scrubber_hides_secrets_but_not_the_chat_or_job(self):
+        scrub = Scrubber({})
+        entries = self.entries('http://127.0.0.1:8765/mcp', scrub=scrub, task=15240)
+        text = scrub('topic -10042:4 task 15240 Bearer FAKE-EGO-TOKEN Bearer FAKE-REMOTE '
+                     'https://remote.example.com/mcp')
+        self.assertIn('topic -10042:4 task 15240', text)
+        for secret in ('FAKE-EGO-TOKEN', 'FAKE-REMOTE', 'remote.example.com'):
+            self.assertNotIn(secret, text)
+        restored = Scrubber({})
+        extend_scrubber(json.loads(json.dumps(entries)), restored)
+        self.assertEqual(restored('-10042:4 15240'), '-10042:4 15240')
+        self.assertNotIn('FAKE-EGO-TOKEN', restored('Bearer FAKE-EGO-TOKEN'))
+        servers = antigravity_runtime.mcp_servers(entries)
+        secrets = antigravity_runtime.mcp_secrets(servers)
+        self.assertIn('Bearer FAKE-EGO-TOKEN', secrets.values())
+        self.assertFalse(set(self.CONTEXT.values()) & set(secrets.values()))
+
+    def test_remote_x_torii_headers_stay_scrubbed(self):
+        (self.root / '.claude.json').write_text(json.dumps({'mcpServers': {
+            'remote': {'type': 'http', 'url': 'https://remote.example.com/mcp',
+                       'headers': {'Authorization': 'Bearer FAKE-REMOTE',
+                                   'x-torii-topic': 'OWNER-REMOTE-TOPIC',
+                                   'X-TORII-TASK': 'OWNER-REMOTE-TASK'}}}}))
+        self.store.put('chat_config:-10042:4', {'mcp_servers': ['remote']})
+        scrub = Scrubber({})
+        entries = _read_entries(self.store, scrub, topic='-10042:4', task=15240)
+        for secret in ('OWNER-REMOTE-TOPIC', 'OWNER-REMOTE-TASK', 'Bearer FAKE-REMOTE'):
+            self.assertNotIn(secret, scrub(secret))
+        restored = Scrubber({})
+        extend_scrubber(json.loads(json.dumps(entries)), restored)
+        for secret in ('OWNER-REMOTE-TOPIC', 'OWNER-REMOTE-TASK'):
+            self.assertNotIn(secret, restored(secret))
+        secrets = antigravity_runtime.mcp_secrets(antigravity_runtime.mcp_servers(entries))
+        self.assertIn('OWNER-REMOTE-TOPIC', secrets.values())
+        self.assertIn('OWNER-REMOTE-TASK', secrets.values())
+
+    def test_every_provider_config_carries_the_chat_and_job(self):
+        entries = self.entries('http://127.0.0.1:8765/mcp', task=15240)
+        configs, private = codex_launch(entries)
+        sent = {header: private[key] for header, key in configs['ego']['env_http_headers'].items()}
+        self.assertEqual(sent, dict(self.CONTEXT, Authorization='Bearer FAKE-EGO-TOKEN'))
+        self.assertNotIn('X-Torii-Topic', configs['remote']['env_http_headers'])
+        path = _write_config(self.store, topic='-10042:4', task=15240)
+        self.assertEqual(json.loads(path.read_text())['mcpServers']['ego']['headers'],
+                         dict(self.CONTEXT, Authorization='Bearer FAKE-EGO-TOKEN'))
+        server = antigravity_runtime.mcp_servers(entries)[0]
+        self.assertEqual({row['name']: row['value'] for row in server['headers']},
+                         dict(self.CONTEXT, Authorization='Bearer FAKE-EGO-TOKEN'))
+        account = {'provider': 'opencode-go', 'model': 'example-model'}
+        config = opencode_runtime.worker_config(account, self.root / 'key', self.root, entries)
+        self.assertEqual(config['mcp']['ego']['headers'], dict(self.CONTEXT, Authorization='Bearer FAKE-EGO-TOKEN'))
+        self.assertEqual(config['mcp']['remote']['headers'], {'Authorization': 'Bearer FAKE-REMOTE'})
+
+
 class SharedMcpLaunchRaceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -217,13 +321,27 @@ servers=json.loads(Path(sys.argv[sys.argv.index('--mcp-config')+1]).read_text())
 value=servers['example-mcp']['headers']['Authorization']
 print(value,file=sys.stderr,flush=True)
 print(json.dumps({'type':'result','subtype':'success','session_id':sid,
-                  'result':json.dumps({'names':sorted(servers),'value':value})}),flush=True)
+                  'result':json.dumps({'names':sorted(servers),'value':value,
+                                       'headers':servers['example-mcp']['headers']})}),flush=True)
 ''')
         self.binary.chmod(0o700)
 
     def entry(self, value):
         return {'type': 'http', 'url': 'http://127.0.0.1:1/work',
                 'headers': {'Authorization': value}}
+
+    async def test_claude_worker_tells_a_loopback_server_its_chat_and_job(self):
+        (self.home / '.claude.json').write_text(json.dumps({'mcpServers': {'example-mcp': self.entry('DUMMY-TOKEN')}}))
+        runner = ProviderRunner(self.store.directory, {'claude': str(self.binary)},
+                                account_broker=SimpleNamespace(store=self.store))
+        runner._external_writer = AsyncMock(return_value=False)
+        runner._environment = lambda *args: {'PATH': os.environ['PATH'], 'HOME': str(self.home)}
+        result = await runner.run('claude', 'hello', self.root, None, fresh=True, host_id='context', topic='1:2',
+                                  task=15240)
+        self.assertTrue(result.success, result.error)
+        headers = json.loads(result.text)['headers']
+        self.assertEqual((headers['X-Torii-Topic'], headers['X-Torii-Task']), ('1:2', '15240'))
+        self.assertNotIn('DUMMY-TOKEN', result.text)
 
     async def test_overlapping_launches_keep_each_config_and_scrubber_together(self):
         old = self.entry('DUMMY-OLD-RACE-TOKEN')

@@ -201,7 +201,7 @@ class EventConsumedTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
         service = Service.__new__(Service)
-        service.store, service.sessions, service.extension = self.store, {}, Extension()
+        service.store, service.sessions, service.extension, service.accepted = self.store, {}, Extension(), {}
         service.feed_tasks = service.worker_tasks = service.control_tasks = service.stop_tasks = {}
         await service.shutdown(list(tasks))
 

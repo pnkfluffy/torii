@@ -13,7 +13,7 @@ import shutil
 import time
 from pathlib import Path
 
-from .adapters import LABELS
+from .adapters import LABELS, default_model, effort_refusal
 from .control_api import Refused, Result
 from .policy import PARENT_EFFORT
 from .account_status import identity_label
@@ -21,7 +21,6 @@ from .accounts import (PICK_GROUPS, AccountBroker, account_block, account_label,
                        listed_accounts, picks_value, signed_in, switch_threshold)
 from .parent import session_key
 from .parent_state import effective_agent, opencode_pick_problem
-from .providers import codex_reasoning_effort
 
 
 _ALIAS = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
@@ -39,6 +38,7 @@ _USAGE = {
     '/waiting': '/waiting',
     '/keep': '/keep [to dir:/absolute/path]',
     '/status': '/status',
+    '/new': '/new (start a new conversation in this chat)',
 }
 _HELP = '''Torii runs Claude and ChatGPT agents on your projects. Send a normal message in a project's topic to give it work. Send another to continue.
 
@@ -54,6 +54,7 @@ _HELP = '''Torii runs Claude and ChatGPT agents on your projects. Send a normal 
 /waiting - what is waiting on you
 /goal CONDITION - keep the agent working until CONDITION holds
 /keep - show or set this chat's keep destination
+/new - start a new conversation in this chat
 
 **Service**
 /health - running agents and system load
@@ -338,11 +339,10 @@ def _opencode_pick_label(store):
             'OpenCode on account %s (%s)' % (alias, account['model']))
 
 
-_ChatAgent = namedtuple('_ChatAgent', 'pick_problem selects_model default_model pick_label status_line model_pattern native_effort',
-                        defaults=(lambda store: None, True, lambda: None, None, None, _MODEL, lambda effort: effort))
+_ChatAgent = namedtuple('_ChatAgent', 'pick_problem selects_model default_model pick_label status_line model_pattern',
+                        defaults=(lambda store: None, True, lambda: None, None, None, _MODEL))
 _CHAT_AGENTS = {
     'claude': _ChatAgent(),
-    'codex': _ChatAgent(native_effort=codex_reasoning_effort),
     'antigravity': _ChatAgent(pick_problem=lambda store: import_module('.antigravity_parent', __package__).pick_problem(store),
                               default_model=lambda: import_module('.antigravity_accounts', __package__).DEFAULT_MODEL),
     'opencode': _ChatAgent(pick_problem=opencode_pick_problem, selects_model=False, pick_label=_opencode_pick_label,
@@ -395,7 +395,7 @@ def _status_card(store, topic_id):
         if row.status_line:
             return row.status_line(store, key, value)
         return '%s %s · %s thinking · %s' % (
-            LABELS.get(value['provider'], 'Claude'), _safe(value['model'], _MODEL), row.native_effort(value['effort']),
+            LABELS.get(value['provider'], 'Claude'), _safe(value['model'], _MODEL), value['effort'],
             'picked for this chat' if value['picked'] else 'default')
 
     chat_agent = agent_line(agent)
@@ -425,6 +425,8 @@ def _status_card(store, topic_id):
     lines.insert(-1, 'Open items: %d' % open_count(store, topic_id))
     queued = store.db.execute('SELECT COUNT(*) FROM keep_queue q JOIN tasks t ON t.id=q.task WHERE t.topic=?', (topic_id,)).fetchone()[0]
     lines.insert(-1, 'Keep queue: %d' % queued)
+    lines.insert(-1, 'Event notes: ' + ('on' if store.get('event_notes', False) is True else 'off'))
+    lines.insert(-1, 'Delegation acks: ' + ('on' if store.get('delegation_acks', True) is not False else 'off'))
     if store.get('setup_problem'):
         lines.append('Setup problem: ' + store.get('setup_problem'))
     if store.get('group_owner_changed'):
@@ -565,6 +567,18 @@ def op_records_sync(store, ctx, enabled, remote=None, install=None):
     return 'Records push is ' + ('on to install/%s.' % install if enabled else 'off.')
 
 
+def op_events_notes(store, ctx, enabled):
+    _change(store, 'event_notes', enabled is True)
+    if enabled is True:
+        return 'Event preview notes in Telegram are on. Named events.post calls echo a 🤖 note in the target topic.'
+    return 'Event preview notes in Telegram are off. events.post still delivers silently to the target coordinator.'
+
+
+def op_delegation_acks(store, ctx, enabled):
+    _change(store, 'delegation_acks', enabled)
+    return 'Delegation acks are ' + ('on.' if enabled else 'off.')
+
+
 def op_settings_get(store, ctx):
     from .onboarding import configured_root
     from .opencode_accounts import owner_settings
@@ -580,6 +594,8 @@ def op_settings_get(store, ctx):
                 codex_model=store.get('codex_model'),
                 codex_auto_switch=store.get('codex_auto_switch', False) is True,
                 account_reset_prime=store.get('account_reset_prime', False) is True,
+                event_notes=store.get('event_notes', False) is True,
+                delegation_acks=store.get('delegation_acks', True) is not False,
                 telegram_updates_enabled=store.get('telegram_updates_enabled', False) is True,
                 codex_active_account=_codex_active_label(store),
                 coordinator_home_topic=store.get('coordinator_home_topic'),
@@ -714,6 +730,22 @@ def op_topic_enable(store, ctx, topic=None):
     return 'This channel accepts work. Send a request when you are ready.'
 
 
+def op_chat_new(store, ctx, topic=None):
+    from .parent_state import topic_enabled
+    from .topics import lifecycle
+    row = store.topic(topic)
+    if not row or not row['cwd']:
+        raise Refused('This channel is not linked yet. Use /setup first.')
+    if lifecycle(store, topic):
+        raise Refused('This chat is closing or closed.')
+    key = session_key(store, row['cwd'], topic)
+    if not topic_enabled(store, key):
+        raise Refused('This channel is disabled. Use the local controls to enable it first.')
+    store.put(key + '_new', True)
+    return Result(True, 'This chat starts a new conversation after active turns and native background tasks finish. '
+                  'Earlier conversations stay on disk.', {'topic': topic})
+
+
 def op_topic_disable(store, ctx, topic=None):
     if not store.topic(topic):
         raise Refused('This channel is not linked yet. Use /setup first.')
@@ -814,6 +846,13 @@ def op_model_parent(store, ctx, provider=None, model=None, topic=None, effort=No
 
 
 def op_effort_parent(store, ctx, provider, effort=None):
+    if effort is not None:
+        from . import loadout
+        selection = store.get('parent_selection') or {}
+        base_model = selection.get('model') if selection.get('provider') == provider else None
+        model = loadout.effective(store, base={'coordinators.' + provider + '.model': base_model or default_model(store, provider)})[0]['coordinators'][provider]['model']
+        if (problem := effort_refusal(provider, model, effort)):
+            raise Refused(problem)
     _change(store, provider + '_parent_effort', effort)
     return ('%s parent thinking: %s. Applies at the next parent launch; '
             'a changed launch fingerprint resumes the same native session after active work settles.' %
@@ -1108,6 +1147,8 @@ def _grammar(store, topic_id, command, args, text):
     remainder = text.split(maxsplit=1)[1] if args else ''
     if command == '/status' and not args:
         return 'settings.show', {}
+    if command == '/new' and not args:
+        return 'chat.new', {}
     if command == '/keep':
         if not args:
             return 'keep.destination', {}

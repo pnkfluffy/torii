@@ -17,7 +17,6 @@ import uuid
 
 from . import cleanup, problems
 from .cli_identity import installation, PACKAGES
-from .control_ui import emit
 from .formatting import markdown_to_html
 from .extension import optional
 from .waits import update_landed
@@ -241,6 +240,17 @@ def card(plan):
     return '\n'.join(lines)
 
 
+def _offer_message(store, record):
+    card = store.db.execute('SELECT delivered,telegram_message,edit_message FROM outbox WHERE id=?',
+                            (record.get('outbox'),)).fetchone()
+    if not card:
+        return None
+    if card['delivered']:
+        return card['telegram_message']
+    message = record.get('message')
+    return message if message is not None and card['edit_message'] == message else None
+
+
 def request(store, topic, message):
     if store.get('telegram_updates_enabled', False) is not True:
         store.enqueue_report(topic, OFF, kind='status', reply_to=message)
@@ -250,13 +260,20 @@ def request(store, topic, message):
     if prior and prior['phase'] not in TERMINAL and prior['phase'] != 'offer':
         store.enqueue_report(topic, 'An update is already in progress.', kind='status', reply_to=message)
         return
+    if prior.get('phase') == 'offer' and prior.get('topic'):
+        prior_message = _offer_message(store, prior) or prior.get('message')
+        if prior_message:
+            store.enqueue_report(prior['topic'], 'Superseded by a newer /update.', kind='status',
+                                 edit=prior_message, reply_markup={'inline_keyboard': []})
     outbox = store.enqueue_report(topic, 'Checking for Torii and tool updates…', kind='status', reply_to=message)
     store.put(KEY, dict(id=uuid.uuid4().hex, phase='checking', topic=topic, outbox=outbox))
 
 
 def accept_action(store, topic, message, action):
     record = store.get(KEY) or {}
-    if record.get('id') != action['id'] or record.get('topic') != topic or record.get('phase') != 'offer':
+    if (record.get('id') != action.get('id') or record.get('topic') != topic
+            or record.get('phase') != 'offer' or action.get('action') not in ('confirm', 'cancel')
+            or not message or message != _offer_message(store, record)):
         return 'stale_callback'
     if store.get('telegram_updates_enabled', False) is not True:
         record.update(phase='cancelled', result=OFF)
@@ -284,13 +301,7 @@ def accept_reply(store, topic, message):
         return None
     record = store.get(KEY) or {}
     reply = message.get('reply_to_message', {}).get('message_id')
-    if not reply or record.get('phase') != 'offer':
-        return None
-    card = store.db.execute('SELECT telegram_message FROM outbox WHERE id=? AND delivered=1',
-                            (record.get('outbox'),)).fetchone()
-    if not card or reply != card['telegram_message']:
-        return None
-    if (store.get('control_ui:' + topic) or {}).get('outbox') != record.get('outbox'):
+    if not reply or record.get('topic') != topic or record.get('phase') != 'offer' or reply != _offer_message(store, record):
         return None
     outcome = accept_action(store, topic, reply, dict(id=record['id'], action='confirm'))
     return outcome if outcome == 'control_callback' else None
@@ -573,10 +584,11 @@ class Updater:
                 binaries = getattr(self.service.runner, 'binaries', {})
                 plan = await asyncio.to_thread(inventory, self.root, binaries, self.store.get('opencode_binary'))
                 with self.store.db:
-                    rows = [[('Update', {'update': dict(id=record['id'], action='confirm')}),
-                             ('Cancel', {'update': dict(id=record['id'], action='cancel')})]] if available(plan) else []
-                    emit(self.store, record['topic'], card(plan), rows, edit_message=record['message'])
-                    outbox = self.store.get('control_ui:' + record['topic'])['outbox']
+                    rows = [[{'text': 'Update', 'callback_data': 'update:%s:confirm' % record['id']},
+                             {'text': 'Cancel', 'callback_data': 'update:%s:cancel' % record['id']}]] if available(plan) else []
+                    outbox = self.store.enqueue_report(record['topic'], card(plan), kind='status',
+                                                       edit=record['message'],
+                                                       reply_markup={'inline_keyboard': rows} if rows else None)
                     self.store.put(CHECK, None)
                     self.next_check = 0
                     self.save(phase='offer' if rows else 'current', root=str(self.root), outbox=outbox, **plan)

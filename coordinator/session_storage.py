@@ -1,9 +1,8 @@
-"""Keep owned native sessions for 14 days before moving them to the Trash."""
+"""Keep owned native sessions for 14 days after their job closes, then delete them."""
 
 import asyncio
 from contextlib import closing, contextmanager, nullcontext
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,9 +21,9 @@ from . import accounts, codex_accounts, native_ids, problems
 
 DAY = 86400
 RETENTION = 14 * DAY
-TRASH_PREFIX = 'torii-session-'
 SID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[0-9A-Za-z]{26}')
 REQUEST = '_cleanup.sessions'
+TRANSCRIPT = re.compile(r'(.+)\.jsonl(?:\.zst)?')
 
 
 def install(store):
@@ -205,9 +204,10 @@ def file_catalog(provider, root, archived=False):
                     with child_directory(descriptor, entry.name) as child:
                         walk(child, prefix / entry.name, depth - 1)
                     continue
-                if not entry.name.endswith('.jsonl') or not entry.is_file(follow_symlinks=False):
+                match = TRANSCRIPT.fullmatch(entry.name)
+                if not match or not entry.is_file(follow_symlinks=False):
                     continue
-                stem = entry.name[:-6]
+                stem = match.group(1)
                 if not stem.startswith(layout.prefix):
                     continue
                 sid = stem[layout.sid]
@@ -272,19 +272,38 @@ def named_lease(state_dir, name):
             os.close(descriptor)
 
 
-def trash_file(root, plan, trash):
+def remove_tree(parent, name, device):
+    """Remove a folder through directory descriptors, never following a link or leaving its device."""
+    with child_directory(parent, name) as descriptor:
+        if os.fstat(descriptor).st_dev != device:
+            raise ValueError('Session folder crosses a filesystem')
+        with os.scandir(descriptor) as entries:
+            children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        for child, folder in children:
+            if folder:
+                remove_tree(descriptor, child, device)
+            else:
+                os.unlink(child, dir_fd=descriptor)
+    os.rmdir(name, dir_fd=parent)
+
+
+def delete_file(root, plan):
     relative = Path(plan['path'])
     if relative.is_absolute() or not relative.parts or '..' in relative.parts:
         raise ValueError('Session path leaves its root')
-    path = Path(root) / relative
-    with directory(path.parent) as descriptor:
-        info = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
+    with directory(Path(root) / relative.parent) as descriptor:
+        info = os.stat(relative.name, dir_fd=descriptor, follow_symlinks=False)
         if file_entry(relative, info) != {key: plan[key] for key in ('path', 'device', 'inode', 'bytes', 'mtime')}:
             raise ValueError('Session changed after inspection')
-        target = host_os.move_to_trash(path, trash, name=plan['trash_name'], allow_files=True, source_fd=descriptor)
+        stem = TRANSCRIPT.fullmatch(relative.name)
+        try:
+            folder = os.stat(stem.group(1), dir_fd=descriptor, follow_symlinks=False) if stem else None
+        except FileNotFoundError:
+            folder = None
+        if folder and stat.S_ISDIR(folder.st_mode) and folder.st_dev == info.st_dev:
+            remove_tree(descriptor, stem.group(1), info.st_dev)
+        os.unlink(relative.name, dir_fd=descriptor)
         os.fsync(descriptor)
-        with directory(target.parent.resolve()) as trash_fd:
-            os.fsync(trash_fd)
 
 
 def database_entry(root, path, cutoff):
@@ -441,9 +460,9 @@ class SessionStorage:
 
     def finished_workers(self, cutoff, worker=None):
         query = '''SELECT w.id FROM workers w JOIN tasks t ON t.id=w.task
-            JOIN task_iterations i ON i.task=t.id AND i.k=w.iteration
-            WHERE t.status IN ('done','dropped') AND i.outcome IN ('done','dropped')
-            AND i.closed<? AND w.updated<? AND w.status IN ('done','interrupted') AND w.result IS NOT NULL
+            WHERE t.status IN ('done','dropped')
+            AND MAX(t.updated, COALESCE((SELECT MAX(c.closed) FROM task_iterations c WHERE c.task=t.id), 0))<?
+            AND w.updated<? AND w.status IN ('done','interrupted') AND w.result IS NOT NULL
             AND EXISTS (SELECT 1 FROM messages m WHERE m.source_worker=w.id AND m.kind='worker_result')
             AND NOT EXISTS (SELECT 1 FROM workers other WHERE other.task=t.id AND other.iteration=w.iteration
                 AND (other.status NOT IN ('done','interrupted') OR other.result IS NULL OR NOT EXISTS (
@@ -505,18 +524,14 @@ class SessionStorage:
             process_paths = set(await asyncio.to_thread(host_os.user_lsof_paths))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise SessionScanError('Could not inspect job handoffs or open files') from error
-        trash = host_os.trash_directory()
-        ancestor = trash
-        while not ancestor.exists() and ancestor != ancestor.parent:
-            ancestor = ancestor.parent
-        trash_device = ancestor.stat().st_dev
+        open_folders = {folder for path in process_paths for folder in (Path(path), *Path(path).parents)}
         catalog = {}
         seen = set()
         links = None
         finished = {row[0] for row in self.finished_workers(cutoff)}
         current, protected = self.protected_sessions()
         pending = {tuple(row) for row in store.db.execute(
-            "SELECT provider,session FROM session_deletions WHERE state='trash_pending'")}
+            "SELECT provider,session FROM session_deletions WHERE state IN ('pending','trash_pending')")}
         rows = [dict(row) for row in store.db.execute('SELECT * FROM native_sessions')]
         rows.extend(backfill_records(store))
         for record in rows:
@@ -547,8 +562,9 @@ class SessionStorage:
                     entry = await asyncio.to_thread(database_entry, root, path, cutoff)
                 else:
                     continue
-                if (entry is None or entry['mtime'] >= cutoff or entry['device'] != trash_device
-                        or Path(root) / path in process_paths or (root, path) in seen
+                stem = TRANSCRIPT.fullmatch(Path(path).name)
+                if (entry is None or entry['mtime'] >= cutoff or Path(root) / path in process_paths or (root, path) in seen
+                        or stem and Path(root, path).with_name(stem.group(1)) in open_folders
                         or store.db.execute("SELECT 1 FROM session_deletions WHERE root=? AND path=? AND provider=? AND session=? AND state IN ('trashed','deleted','refused')",
                                             (root, path, provider, sid)).fetchone()):
                     continue
@@ -583,30 +599,22 @@ class SessionStorage:
             reached.update(more)
         return True
 
-    def trash_name(self, plan):
-        install = hashlib.sha256(os.fsencode(self.store.directory)).hexdigest()[:12]
-        return f"{TRASH_PREFIX}{install}-{plan['id']}-{Path(plan['path']).name}"
-
-    def recover(self, trash):
+    def recover(self):
+        """Settle a plan a crash left: drop it while its file is unchanged, else the file is gone."""
         store = self.store
         with store.transaction():
-            store.db.execute("DELETE FROM session_deletions WHERE state='pending'")
-            for plan in store.db.execute("SELECT * FROM session_deletions WHERE state='trash_pending'").fetchall():
-                name = self.trash_name(plan)
-                for path in trash.glob(name + '*'):
-                    info = path.lstat()
-                    if (info.st_dev, info.st_ino) == (plan['device'], plan['inode']):
-                        store.db.execute("UPDATE session_deletions SET state='trashed' WHERE id=?", (plan['id'],))
-                        break
+            for plan in store.db.execute(
+                    "SELECT * FROM session_deletions WHERE state IN ('pending','trash_pending')").fetchall():
+                try:
+                    source = inspect_file(plan['root'], plan['path'])
+                except (OSError, ValueError):
+                    continue
+                if source and (source['device'], source['inode']) == (plan['device'], plan['inode']):
+                    store.db.execute('DELETE FROM session_deletions WHERE id=?', (plan['id'],))
                 else:
-                    try:
-                        source = inspect_file(plan['root'], plan['path'])
-                    except (OSError, ValueError):
-                        continue
-                    if source and (source['device'], source['inode']) == (plan['device'], plan['inode']):
-                        store.db.execute('DELETE FROM session_deletions WHERE id=?', (plan['id'],))
+                    store.db.execute("UPDATE session_deletions SET state='deleted' WHERE id=?", (plan['id'],))
 
-    async def move(self, record, entry, cutoff, trash):
+    async def delete(self, record, entry, cutoff):
         from . import opencode_cleanup
         store = self.store
         provider = record['provider']
@@ -634,7 +642,7 @@ class SessionStorage:
                     native = _remember(store, record['provider'], record['session'], record['home'], record['cwd'],
                                        worker=record['worker'], host=record['host'], created=True)
                 plan = store.db.execute('''INSERT OR IGNORE INTO session_deletions
-                    (native,provider,session,home,root,path,device,inode,bytes,state) VALUES (?,?,?,?,?,?,?,?,?,'trash_pending')''',
+                    (native,provider,session,home,root,path,device,inode,bytes,state) VALUES (?,?,?,?,?,?,?,?,?,'pending')''',
                     (native, provider, record['session'], record['home'], entry['root'],
                      entry['path'], entry['device'], entry['inode'], entry['bytes']))
             if not plan.rowcount:
@@ -645,8 +653,8 @@ class SessionStorage:
                     if store.get('session_delete', False) is not True or not self.eligible(record, cutoff):
                         store.db.execute('DELETE FROM session_deletions WHERE id=?', (plan_id,))
                         return
-                    trash_file(entry['root'], dict(entry, trash_name=self.trash_name(dict(id=plan_id, **entry))), trash)
-                    store.db.execute("UPDATE session_deletions SET state='trashed' WHERE id=?", (plan_id,))
+                    delete_file(entry['root'], entry)
+                    store.db.execute("UPDATE session_deletions SET state='deleted' WHERE id=?", (plan_id,))
             except (OSError, ValueError):
                 source = inspect_file(entry['root'], entry['path'])
                 if source and (source['device'], source['inode']) == (entry['device'], entry['inode']):
@@ -659,15 +667,14 @@ class SessionStorage:
         if store.get('session_delete', False) is not True:
             return
         cutoff = time.time() - RETENTION
-        trash = host_os.trash_directory()
-        self.recover(trash)
+        self.recover()
         try:
-            await self.sweep_candidates(cutoff, trash)
+            await self.sweep_candidates(cutoff)
         except SessionScanError:
             return
 
-    async def sweep_candidates(self, cutoff, trash):
-        """Check and move each session in one step, so nothing can reopen it between the checks and the move.
+    async def sweep_candidates(self, cutoff):
+        """Check and delete each session in one step, so nothing can reopen it between the checks and the unlink.
         A failure goes to the `session-trash` sweep state; a busy session lease is skipped."""
         store = self.store
         async for record, entry in self.candidates(cutoff):
@@ -675,14 +682,14 @@ class SessionStorage:
                 return
             key = '%s:%s' % (record['provider'], record['session'])
 
-            async def trash_session(record):
+            async def delete_session(record):
                 if isinstance(entry, Exception):
                     raise entry
                 try:
-                    await self.move(record, entry, cutoff, trash)
+                    await self.delete(record, entry, cutoff)
                 except BlockingIOError:
                     return
-            await sweeps.arun(store, 'session-trash', [record], trash_session, key=lambda record: key,
+            await sweeps.arun(store, 'session-trash', [record], delete_session, key=lambda record: key,
                               refs=lambda record: {'worker': record['worker']})
             await asyncio.sleep(0)
 

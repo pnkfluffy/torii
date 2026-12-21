@@ -1,10 +1,12 @@
 import asyncio
 import os
+import sqlite3
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
 
-from coordinator.service import _Restart
+from coordinator.service import _Restart, Service
 from tests.test_service import TOPIC, ServiceTestsSupport
 
 OTHER = '-10042:9'
@@ -40,6 +42,18 @@ class DeliveryLaneTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
             self.active.discard(row['topic'])
         self.telegram.sent.append(dict(row))
         return {'message_id': 1000 + len(self.telegram.sent)}
+
+    async def test_a_preview_cleanup_holds_only_its_topic(self):
+        with self.store.db:
+            self.store.enqueue_report(TOPIC, 'held behind the cleanup')
+            self.store.enqueue_report(OTHER, 'free to go')
+        self.service.stream_cleaning.add(TOPIC)
+        self.assertTrue(await self.service.deliver_once(False))
+        self.assertEqual(self.started, ['free to go'])
+        self.assertFalse(await self.service.deliver_once(False))
+        self.service.stream_cleaning.discard(TOPIC)
+        self.assertTrue(await self.service.deliver_once(False))
+        self.assertEqual(self.started, ['free to go', 'held behind the cleanup'])
 
     def gate(self, text):
         self.gates[text] = asyncio.Event()
@@ -193,6 +207,142 @@ class DeliveryLaneTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
                 await restart
         self.service.on_restart.assert_called_once_with()
         self.assertFalse(await self.service.deliver_once())
+
+    async def lock_after_send(self, text='reply', kind='report'):
+        with self.store.db:
+            row_id = self.store.enqueue_report(TOPIC, text, kind=kind)
+        self.store.db.execute('PRAGMA busy_timeout=0')
+        other = sqlite3.connect(str(self.store.directory / 'state.sqlite'), isolation_level=None)
+        self.addCleanup(other.close)
+
+        async def locked(row):
+            result = await self.send(row)
+            other.execute('BEGIN IMMEDIATE')
+            return result
+
+        with patch.object(self.telegram, 'send', locked):
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                await self.service.deliver_once(False)
+        other.execute('COMMIT')
+        return row_id
+
+    async def test_a_reply_telegram_accepted_is_not_sent_again_when_its_mark_hits_a_locked_database(self):
+        await self.lock_after_send()
+        await self.service.deliver_once(False)
+        self.assertEqual(self.sent(), ['reply'])
+        self.assertFalse(self.store.outbox_has_pending())
+
+    async def test_retrying_an_accepted_wait_card_clears_the_sending_marker(self):
+        row_id = await self.lock_after_send('question', 'wait-ask')
+        await self.service.deliver_once(False)
+        self.assertEqual(self.sent(), ['question'])
+        self.assertIsNone(self.store.get('wait_sending:' + str(row_id)))
+
+    async def test_restart_keeps_the_edit_target_of_an_accepted_card_retired_during_send(self):
+        row_id = await self.lock_after_send('question', 'wait-ask')
+        with self.store.db:
+            self.store.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (row_id,))
+        service = Service(self.store, self.telegram, self.runner, self.root)
+        service.record_start()
+        row = self.store.db.execute('SELECT retired,delivered,telegram_message FROM outbox WHERE id=?', (row_id,))
+        self.assertEqual(row.fetchone()[:], (1, 1, 1001))
+
+    async def test_a_reply_whose_mark_hit_a_locked_database_is_recorded_when_the_service_stops(self):
+        await self.lock_after_send()
+        await self.service.shutdown([])
+        self.assertEqual(self.sent(), ['reply'])
+        self.assertFalse(self.store.outbox_has_pending())
+
+    async def stop_with_locked_receipts(self):
+        self.queue(TOPIC, 'reply')
+        self.queue(OTHER, 'chart', image=True)
+        self.store.db.execute('PRAGMA busy_timeout=0')
+        with sqlite3.connect(str(self.store.directory / 'state.sqlite'), isolation_level=None) as other:
+            self.addCleanup(other.close)
+            other.execute('BEGIN IMMEDIATE')
+            for media in (False, True):
+                with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                    await self.service.deliver_once(media)
+            with patch('coordinator.service.SHUTDOWN_SECONDS', 5):
+                await self.service.shutdown([])
+            self.assertEqual(self.sent(), ['reply', 'chart'])
+        self.service = Service(self.store, self.telegram, self.runner, self.root)
+
+    async def test_a_lock_that_outlasts_shutdown_does_not_resend_either_accepted_reply(self):
+        await self.stop_with_locked_receipts()
+        self.service.record_start()
+        self.assertFalse(await self.service.deliver_once())
+        self.assertEqual(self.sent(), ['reply', 'chart'])
+        rows = self.store.db.execute('SELECT delivered,telegram_message FROM outbox ORDER BY id')
+        self.assertEqual([row[:] for row in rows], [(1, 1001), (1, 1002)])
+
+    async def test_a_receipt_cannot_suppress_a_replacement_row_with_the_same_id(self):
+        await self.stop_with_locked_receipts()
+        with self.store.db:
+            self.store.db.execute("UPDATE outbox SET text='replacement' WHERE text='reply'")
+        self.service.record_start()
+        self.assertTrue(await self.service.deliver_once())
+        self.assertFalse(await self.service.deliver_once())
+        self.assertEqual(self.sent(), ['reply', 'chart', 'replacement'])
+
+    async def test_a_second_stop_signal_still_records_the_reply_telegram_accepted(self):
+        self.queue(TOPIC, 'reply')
+        gate, sending, looping = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def send(row):
+            sending.set()
+            await gate.wait()
+            self.telegram.sent.append(dict(row))
+            return {'message_id': 555}
+
+        async def loop():
+            looping.set()
+            await asyncio.Event().wait()
+
+        async def slow():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(3)
+
+        self.telegram.send = send
+        with patch.object(self.service, 'supervised', lambda: [('loop', loop)]):
+            run = asyncio.create_task(self.service.run())
+            await asyncio.wait_for(looping.wait(), 30)
+        self.service.feed_tasks['slow'] = asyncio.create_task(slow())
+        sender = asyncio.create_task(self.service.send_row(self.store.pending_delivery()))
+        await asyncio.wait_for(sending.wait(), 5)
+        other = sqlite3.connect(str(self.store.directory / 'state.sqlite'), isolation_level=None,
+                                check_same_thread=False)
+        self.addCleanup(other.close)
+        other.execute('BEGIN IMMEDIATE')
+        threading.Timer(1.0, other.execute, ('COMMIT',)).start()
+        self.service.stop(run)
+        gate.set()
+        await asyncio.sleep(1.5)
+        self.service.stop(run)
+        await asyncio.gather(run, sender, return_exceptions=True)
+        self.assertEqual(self.store.db.execute('SELECT delivered,telegram_message FROM outbox').fetchone()[:], (1, 555))
+
+    async def test_a_stop_during_a_send_records_the_message_telegram_accepted(self):
+        self.queue(TOPIC, 'reply')
+        posting = threading.Event()
+
+        def post(row):
+            posting.set()
+            time.sleep(0.05)
+            self.telegram.sent.append(dict(row))
+            return {'message_id': 1000 + len(self.telegram.sent)}
+
+        self.telegram.send = lambda row: asyncio.to_thread(post, row)
+        delivering = asyncio.create_task(self.service.deliver_once(False))
+        await self.until(posting.is_set)
+        delivering.cancel()
+        await asyncio.gather(delivering, return_exceptions=True)
+        await asyncio.sleep(0.1)
+        await self.service.deliver_once(False)
+        self.assertEqual(self.sent(), ['reply'])
+        self.assertFalse(self.store.outbox_has_pending())
 
     async def test_pause_propagates_cancel_on_the_same_tick_as_wake(self):
         from coordinator.service import pause

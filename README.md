@@ -91,6 +91,7 @@ user. Setup uses `xdg-open` only when a display is present.
 | Manage saved credentials | `/secrets` |
 | See system load and agents | `/health` |
 | Catch up on a topic | `/tldr` |
+| Start a new conversation in a topic | `/new` |
 | Check the connection | `/ping` |
 | List commands | `/help` |
 
@@ -139,12 +140,12 @@ characters and appear quoted in prompts. Reasons appear only in
 Codex service tier stays in the shared Codex configuration.
 
 Finished agent session cleanup is off by default. Use
-`python3 -m coordinator ctl call cleanup.sessions enabled=true` to move
-eligible native transcripts older than 14 days to the Trash once a day. Set
-`enabled=false` to stop the sweep. Open jobs, sessions referenced by their
-handoffs, and each chat's two most recent native sessions stay. OpenCode stores
-sessions together in a database. Its database moves only when all sessions in
-it belong to the finished work and the database can move as one file.
+`python3 -m coordinator ctl call cleanup.sessions enabled=true` to delete
+native transcripts and their session folders once a day, 14 days after their
+job is done or dropped. Set `enabled=false` to stop the sweep. Open, waiting
+and interrupted jobs, sessions referenced by their handoffs, and each chat's
+two most recent native sessions stay. OpenCode keeps sessions in one database,
+which goes only when every session in it belongs to the finished work.
 OpenCode worker home cleanup runs independently. After its three-day grace
 period, it saves usage and moves eligible homes from cleared jobs to the Trash.
 
@@ -152,28 +153,32 @@ Every hour, the one cleanup rule deletes a job folder when its owner is gone and
 no recorded reference of another live job names it. `scratch/task-N` goes when
 the job has no queued or running worker and no armed wait, unless it holds a Git
 clone with commits that no remote has. Torii clears bulk data from `results/task-N`
-14 days after the job closes. Top-level regular `.md` files up to 1 MiB stay
+24 hours after the job closes. Top-level regular `.md` files up to 1 MiB stay
 indefinitely. The extension is case-insensitive. A job work tree goes when its
 round ends or after 48 hours without a live worker. Torii first saves it as a
 commit on `refs/torii/saved/task-N/<round>/wip`,
 and the next worker's rebuilt tree gets that saved work back if the branch head
 matches. A tree saved on a branch other than the job branch is rebuilt on that
 branch while the branch still points at the saved head. If the head moves, a job
-note names the saved ref. Work trees that
-contain a nested Git repository stay. Git-ignored files are not saved. The rule
+note names the saved ref. A Git clone with commits that no remote has, in
+scratch or nested in a work tree, keeps its folder while the job is live and
+for 48 hours after the job closes. Then Torii saves the unpushed commits as a Git
+bundle in `results/task-N/unpushed/`, verifies the bundle, reads it back, and
+deletes the folder. A bundle stays at least 48 hours after Torii writes it.
+After the grace period, tags count as remote history. A repository with no
+remote, uncommitted files in a clone, and a clone that Git cannot read go
+with the folder. A job note names the unreadable clone. For a linked Git
+worktree, the bundle holds the commits that its HEAD reaches and no ref of its
+repository reaches, so fetch them back into that repository.
+
+To recover commits, open a clone of the remote. Replace `<bundle>` with the
+path to the bundle. Run `git bundle list-heads <bundle>` to list the saved refs.
+Run `git fetch <bundle> 'refs/*:refs/recovered/*'` to restore the named refs.
+If the list includes `HEAD`, also run `git fetch <bundle> HEAD:refs/recovered/HEAD`.
+This restores a detached commit that the wildcard skips.
+
+Git-ignored files are not saved. The rule
 pauses while an update is watched. `cleanup-report.json` lists what the last pass did.
-
-When free space on the state volume is below 10 percent, Torii records a
-`low-disk` cleanup problem and deletes its `torii-trim-task-*` and
-`torii-orphan-*` Trash entries that are older than one day.
-
-When a worker of a job ends, Torii removes extra Git worktrees in that
-job's scratch only if each is clean, has no unknown ignored files, no lock, no
-live process, no KEEP link or proof, and its HEAD is on the remote main branch.
-While another worker of the job is unfinished, only a worktree that nothing
-wrote to for 48 hours goes.
-Ignored dependency, build and cache folders go with it. The branch stays. The
-managed job worktree is never removed this way.
 
 Channel continuity includes UTC dates for recent messages and reply status
 for owner messages. A reply not linked status does not prove that a message was unanswered.
@@ -370,6 +375,8 @@ New chats start with no tags.
 
 Use `chat.tags topic=<topic>` to show the tags. Set them in order with
 `chat.tags topic=<topic> tags=dev_agent,project_torii`, or clear them with `chat.tags topic=<topic> tags=`.
+The `dev_agent` tag turns on pstack. Claude and Codex load the plugin. Antigravity gets a read-only pointer
+to the pinned pstack skills in a registered Claude or Codex account.
 Project tags include `project_torii`, `project_notes`, and `project_webapp`. Tag names start with
 a lowercase letter or digit and can contain up to 64 lowercase letters, digits, underscores or hyphens.
 `policy.show topic=<topic>` shows each file and its byte count. `policy.set text=...` replaces
@@ -397,6 +404,8 @@ order. A chat's own selection overrides them; `names=[]` selects no servers and
 `names=null` returns the chat to its tag defaults. New chats use their tag defaults.
 Claude, OpenCode, and Codex coordinators and workers use their chat's selection
 on new launches. The server entries and headers stay in `~/.claude.json`.
+A server on `127.0.0.1`, `::1`, or `localhost` also gets `X-Torii-Topic` with the
+calling chat and, from a worker, `X-Torii-Task` with its job. Other servers never get them.
 The selection applies at the next coordinator or worker launch.
 A failed connection leaves that server's tools unavailable.
 
@@ -438,9 +447,11 @@ Never delete, move, copy, or truncate native account history or authentication.
 
 ## Change and verify Torii
 
-Each Claude coordinator chat has its own memory folder at
-`<state>/chats/<chat>/memory`. Torii warns when a chat index exceeds 40 lines and asks the
-coordinator to trim it. Claude's own 200-line or 25 KB load limit still applies.
+Each coordinator chat has its own memory folder at `<state>/chats/<chat>/memory`.
+Keep `MEMORY.md` at or below 40 lines. Claude loads it through its native memory feature.
+At launch, Codex, Antigravity and OpenCode receive the folder path and up to 40 lines
+from the index. Torii skips linked indexes and indexes larger than 16 KiB for these
+launches. An index edit does not restart a running coordinator.
 Nightly maintenance removes dead file links from chat indexes when their
 coordinators are idle. It does not remove memory notes.
 

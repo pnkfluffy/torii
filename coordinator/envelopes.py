@@ -19,6 +19,7 @@ import time
 
 from . import problems
 from .control_api import Refused, Result
+from .store import retry_due
 
 logger = logging.getLogger(__name__)
 
@@ -733,8 +734,9 @@ def _effect_error(store, effect, error):
 async def run_effects(store, telegram):
     """Run due Telegram side effects of intake in id order. Each outcome commits on its own."""
     from .telegram import TelegramError
+    now = time.time()
     rows = [dict(row) for row in store.db.execute(
-        "SELECT * FROM envelope_effects WHERE state='pending' AND next_attempt<=? ORDER BY id", (time.time(),))]
+        "SELECT * FROM envelope_effects e WHERE state='pending' AND " + retry_due('e') + " ORDER BY id", (now, now, now))]
     for effect in rows:
         envelope = _row(store, effect['envelope']) if effect['kind'] == 'reply' and effect['envelope'] else None
         prompt = envelope is not None and envelope['prompt_effect'] == effect['id']

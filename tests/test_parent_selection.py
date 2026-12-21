@@ -1,7 +1,9 @@
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
+import signal
 import sqlite3
 import tempfile
 import time
@@ -14,7 +16,7 @@ from coordinator import control_api, parent, parent_state
 from coordinator.providers import ProviderRunner
 from coordinator.service import Service
 from coordinator.store import Store
-from tests.support import isolate_shared_mcp_home, plain, read_jsonl, settle, stop_test_hosts, until
+from tests.support import isolate_shared_mcp_home, left_open, plain, read_jsonl, settle, stop_test_hosts, until
 from tests.test_codex_parent import APP_SERVER
 from tests.test_parent_turns import FAKE
 
@@ -450,15 +452,15 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.select('claude', 'claude-sonnet-5')
         self.limit_claude(time.time() + 3600)
         fallback = await self.start()
-        self.assertIn('Chat agent: ChatGPT test-codex · xhigh thinking · default', _status_card(self.store, 'home'))
+        self.assertIn('Chat agent: ChatGPT test-codex · max thinking · default', _status_card(self.store, 'home'))
         await fallback.stop()
         self.pick('home', 'claude', 'claude-sonnet-5', 'low')
         picked = await self.start()
-        self.assertIn('Chat agent: ChatGPT test-codex · xhigh thinking · picked for this chat',
+        self.assertIn('Chat agent: ChatGPT test-codex · max thinking · picked for this chat',
                       _status_card(self.store, 'home'))
         self.pick('home', 'codex', 'test-astra', 'high')
         line = next(line for line in _status_card(self.store, 'home').splitlines() if line.startswith('Chat agent:'))
-        self.assertTrue(line.startswith('Chat agent: ChatGPT test-codex · xhigh thinking'), line)
+        self.assertTrue(line.startswith('Chat agent: ChatGPT test-codex · max thinking'), line)
         self.assertIn('waiting to apply', line)
         self.assertIn('ChatGPT test-astra · high thinking · picked for this chat', line)
         self.assertFalse(picked.closed)
@@ -588,7 +590,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('--resume', spec['argv'])
                     self.assertEqual(spec['argv'][spec['argv'].index('--effort') + 1], effort)
                 else:
-                    self.assertIn('model_reasoning_effort=' + json.dumps('xhigh' if effort == 'max' else effort), spec['argv'])
+                    self.assertIn('model_reasoning_effort=' + json.dumps(effort), spec['argv'])
                     self.assertEqual(next(row for row in reversed(read_jsonl(self.root / 'requests'))
                         if row.get('method') == 'thread/resume')['params']['threadId'], native)
                 self.pick('home', provider, next_model, 'max')
@@ -599,7 +601,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(restored.session_id, native)
                 spec = json.loads((self.store.directory / 'hosts' / restored.host_id / 'spec.json').read_text())
                 if provider == 'codex':
-                    self.assertIn('model_reasoning_effort="xhigh"', spec['argv'])
+                    self.assertIn('model_reasoning_effort="max"', spec['argv'])
                 else:
                     self.assertEqual(spec['argv'][spec['argv'].index('--effort') + 1], 'max')
                 await restored.stop()
@@ -742,11 +744,75 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_picked_agent_that_fails_one_start_with_no_other_agent_is_tried_again(self):
         self.pick('other', 'codex', 'test-astra', 'low')
         self.limit_claude(time.time() + 3600)
+        self.store.put('coordinator:other_provider', 'claude')
         with patch.object(parent.CodexCoordinatorSession, 'start', AsyncMock(side_effect=RuntimeError('once'))):
             with self.assertRaises(RuntimeError):
                 await parent.start(self.store, self.runner, self.root, 'claude-opus-5-5', 'policy', topic='other')
         self.assertIsNone(self.store.get('coordinator:other_start_failed'))
         self.assertEqual((await self.start('other')).provider, 'codex')
+
+    async def test_failed_new_names_the_previous_turn_on_disk_before_launch_and_once_across_a_retry(self):
+        self.select('codex', 'test-codex')
+        self.limit_claude(time.time() + 3600)
+        self.renew('home')
+        unseen, shown = [self.store.message_save('home', 'owner', text)['id'] for text in ('unseen', 'shown')]
+        self.store.messages_delivered([unseen, shown], 'written')
+        host = self.store.directory / 'hosts' / 'previous'
+        host.mkdir(parents=True)
+        prompt = {'method': 'session/prompt', 'params': {'prompt': [{'text': 'message=%d kind=owner' % shown}]}}
+        (host / 'writes.jsonl').write_text(json.dumps({'line': json.dumps(prompt)}) + '\n')
+        with self.store.db:
+            self.store.put('coordinator_provider', 'antigravity')
+            self.store.put('coordinator_session', 'old')
+            self.store.put('coordinator_antigravity', {'host': host.name})
+            self.store.put('coordinator_lost', [unseen])
+            self.store.put('coordinator_turn', [shown])
+
+        async def fail(*args, **kwargs):
+            reader = Store(self.store.directory, read_only=True)
+            self.addCleanup(reader.close)
+            self.assertIsNone(reader.get('coordinator_lost'))
+            self.assertFalse(reader.get('coordinator_turn'))
+            self.assertEqual(left_open(reader, 'coordinator'), {unseen, shown})
+            raise RuntimeError('launch failed')
+
+        with patch.object(parent.CodexCoordinatorSession, 'start', fail):
+            with self.assertRaisesRegex(RuntimeError, 'launch failed'):
+                await parent.start(self.store, self.runner, self.root, 'unused', 'policy', topic='home')
+        self.assertTrue(self.store.get('coordinator_new'))
+        self.assertEqual(self.store.get('coordinator_session'), 'old')
+        self.assertEqual(self.store.get('coordinator_antigravity'), {'host': host.name})
+        await self.start()
+        self.assertIsNone(self.store.get('coordinator_lost'))
+        self.assertFalse(self.store.get('coordinator_turn'))
+        callbacks = self.store.db.execute("SELECT text,delivered FROM messages WHERE kind='callback'").fetchall()
+        self.assertEqual([tuple(row) for row in callbacks], [(
+            parent_state.UNSEEN_TURN % ('message=%d, message=%d' % (unseen, shown)) +
+            '\nMessage %d: unseen\nMessage %d: shown' % (unseen, shown), 'pending')])
+        self.assertEqual([tuple(row) for row in self.store.db.execute(
+            'SELECT delivered,receipt FROM messages WHERE id IN (?,?)', (unseen, shown))], [('received', 'turn_lost')] * 2)
+
+    async def test_another_new_during_launch_keeps_the_notice_of_the_old_unanswered_message(self):
+        self.select('codex', 'test-codex')
+        self.renew('home')
+        row = self.store.message_save('home', 'owner', 'unseen')['id']
+        self.store.messages_delivered([row], 'written')
+        with self.store.db:
+            self.store.put('coordinator_provider', 'codex')
+            self.store.put('coordinator_lost', [row])
+        launch = parent_state.launch
+
+        async def renew_again(*args, **kwargs):
+            token = await launch(*args, **kwargs)
+            self.renew('home')
+            return token
+
+        with patch.object(parent_state, 'launch', renew_again):
+            session = await parent.start(self.store, self.runner, self.root, 'test-codex', 'policy', topic='home')
+        self.parents.append(session)
+        self.assertEqual([item['kind'] for item in self.store.messages_pending()], ['callback'])
+        self.assertEqual(left_open(self.store, 'coordinator'), {row})
+        self.assertTrue(self.store.get('coordinator_new'))
 
     async def test_a_picked_agent_that_fails_to_start_is_recorded_before_the_fallback(self):
         self.pick('other', 'codex', 'test-astra', 'low')
@@ -1393,7 +1459,7 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         path = before.transcript_path or before.router.transcript(before.session_id)
         self.assertEqual(before.transcript_receipts(path, [row['id']]), {row['id']})
         saved = self.store.db.execute('SELECT delivered,receipt FROM messages WHERE id=?', (row['id'],)).fetchone()
-        self.assertEqual(tuple(saved), ('received', 'replayed'))
+        self.assertEqual(tuple(saved), ('received', 'refused'))
         self.assertEqual(self.store.get(before.key + '_lost'), [row['id']] if failed_close else None)
         if provider == 'codex':
             self.store.put('account_blocks', {})
@@ -1464,6 +1530,75 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejected_same_provider_recovery_then_switch_delivers_the_full_owner_message_once(self):
         await self.assert_quota_handoff('claude', same_provider_first=True)
+
+    async def test_codex_quota_after_a_long_steered_turn_hands_claude_only_the_unanswered_tail(self):
+        await self.assert_steered_handoff(failed_close=False)
+
+    async def test_switch_after_failed_close_hands_claude_only_the_unanswered_tail(self):
+        await self.assert_steered_handoff(failed_close=True)
+
+    async def assert_steered_handoff(self, failed_close):
+        self.store.put('account_blocks', {'c': {'reason': 'quota', 'until': time.time() + 3600}})
+        claude = self.root / 'claude'
+        claude.write_text(claude.read_text().replace("    text=event['message']['content']", """    text=event['message']['content']
+    with (root/'claude-inputs').open('a') as log:
+        log.write(json.dumps(dict(event,session_id=sid))+'\\n')"""))
+        before = await self.start()
+        self.assertEqual(before.provider, 'codex')
+        rows = {}
+        steps = (('first', 'owner', 'reply'), ('progress', 'event', 'work'), ('second', 'owner', 'reply'),
+                 ('third', 'owner', 'work'), ('note', 'callback', 'work'), ('late', 'event', None))
+        for number, (name, kind, output) in enumerate(steps, 10):
+            rows[name] = self.store.message_save('home', kind, name + ' hold', telegram_message=number)
+            await self.service.feed_once()
+            await settle(asyncio.gather(*self.service.feed_tasks.values()))
+            await self.wait_for_receipt(before, rows[name])
+            if output == 'reply':
+                arguments = json.dumps({'topic': 'home', 'reply_to': rows[name]['id'], 'text': 'answer'})
+                outputs = [{'type': 'function_call', 'namespace': 'mcp__torii', 'name': 'telegram_send',
+                            'call_id': name, 'arguments': arguments},
+                           {'type': 'function_call_output', 'call_id': name, 'output': [
+                               {'type': 'input_text', 'text': 'Telegram message queued.\n{"outbox":1}'}]}]
+            else:
+                outputs = [{'type': 'custom_tool_call', 'name': 'exec'}] if output else []
+            with Path(before.transcript_path).open('a') as log:
+                for payload in outputs:
+                    log.write(json.dumps({'type': 'response_item', 'payload': payload}) + '\n')
+        rows['last'] = self.store.message_save('home', 'owner', 'last quota', telegram_message=20)
+        send = before.send
+
+        async def delayed_receipt(message_id, prompt, row_id=None):
+            receipt = await send(message_id, prompt, row_id=row_id)
+            await before.wait_closed()
+            return receipt
+
+        failure = sqlite3.OperationalError('close settle failed') if failed_close else None
+        with patch.object(before, '_settle', wraps=before._settle, side_effect=failure), \
+                patch.object(before, 'send', side_effect=delayed_receipt):
+            await self.service.feed_once()
+            await settle(asyncio.gather(*self.service.feed_tasks.values()))
+        self.assertTrue(before.rejected)
+        tail = [rows[name]['id'] for name in ('third', 'note', 'late', 'last')]
+        if failed_close:
+            self.assertEqual(self.store.get(before.key + '_lost'), sorted(row['id'] for row in rows.values()))
+        else:
+            callback = self.store.db.execute("SELECT id,text FROM messages WHERE kind='callback' AND id>?",
+                                             (rows['last']['id'],)).fetchone()
+            self.assertEqual(callback['text'], parent_state.LOST_TURN % ', '.join('message=%d' % row for row in tail))
+            self.assertEqual(self.store.get(before.key + '_lost_turns'), {str(callback['id']): tail})
+        self.store.put('account_blocks', {})
+        after = await self.start()
+        self.assertEqual((after.provider, after.switched), ('claude', True))
+        self.assertIsNone(self.store.get(before.key + '_lost'))
+        for _ in range(len(rows) + 1):
+            await self.service.feed_once()
+            await settle(asyncio.gather(*self.service.feed_tasks.values()))
+            await until(lambda: after.idle() or after.closed)
+        prompts = [plain(event['message']['content']) for event in read_jsonl(self.root / 'claude-inputs')
+                   if event['session_id'] == after.session_id]
+        delivered = {row: sum(('message=%d kind=' % row) in prompt for prompt in prompts)
+                     for row in [item['id'] for item in rows.values()]}
+        self.assertEqual(delivered, {row['id']: int(row['id'] in tail) for row in rows.values()})
 
     async def test_capacity_recovery_then_rotation_delivers_the_owner_message_once(self):
         claude = self.root / 'claude'
@@ -1538,9 +1673,9 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([prompt for prompt in prompts if 'kind=callback]' in prompt],
                          ['[topic=home name="home" message=%d kind=callback] ' % callback['id'] +
                           parent_state.LOST_TURN % ('message=%d' % row['id'])])
-        for item in (row, callback):
+        for item, receipt in ((row, 'refused'), (callback, 'replayed')):
             self.assertEqual(tuple(self.store.db.execute('SELECT delivered,receipt FROM messages WHERE id=?',
-                                                       (item['id'],)).fetchone()), ('received', 'replayed'))
+                                                       (item['id'],)).fetchone()), ('received', receipt))
 
     async def test_idle_model_change_closes_input_resumes_history_and_keeps_workers(self):
         self.select('codex', 'test-codex')
@@ -1655,6 +1790,190 @@ class ParentSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(after.session_id, old_native)
         self.assertEqual((after.model, self.store.get('coordinator_provider')), ('claude-opus-5-5', 'claude'))
         self.assertTrue(Path(old_path).exists())
+
+    def renew(self, topic):
+        with self.store.db:
+            result = control_api.call(self.store, 'chat.new', {}, topic=topic, source='telegram')
+        self.assertTrue(result.ok, result.text)
+
+    def history(self, session):
+        if session.provider == 'codex':
+            return Path(session.transcript_path)
+        return self.root / 'claude-home' / 'projects' / 'test' / (session.session_id + '.jsonl')
+
+    async def test_new_retires_an_idle_parent_and_starts_a_fresh_conversation_that_keeps_old_history(self):
+        self.pick('other', 'codex', 'test-codex', 'low')
+        message = self.store.message_save('other', 'owner', 'remember this chat')
+        self.store.message_delivered(message['id'], 'received')
+        for topic, provider, model in (('home', 'claude', 'claude-opus-5-5'), ('other', 'codex', 'test-codex')):
+            with self.subTest(topic=topic, provider=provider):
+                before = await self.start(topic)
+                old = self.history(before)
+                content = old.read_bytes()
+                self.renew(topic)
+                self.renew(topic)
+                with patch('coordinator.host.HostClient.stop', AsyncMock(side_effect=AssertionError('No signal stop'))):
+                    await self.service.feed_once()
+                    self.assertTrue(before.rejected)
+                    self.assertEqual(await before.send(str(uuid.uuid4()), 'next'), 'closed')
+                    await until(lambda: before.closed)
+                mark = self.store.db.execute('SELECT MAX(id) FROM messages').fetchone()[0]
+                after = await self.start(topic)
+                self.assertNotEqual(after.session_id, before.session_id)
+                self.assertEqual((after.provider, after.model), (provider, model))
+                self.assertFalse(after.switched)
+                self.assertEqual(old.read_bytes(), content)
+                spec = json.loads((self.store.directory / 'hosts' / after.host_id / 'spec.json').read_text())
+                self.assertTrue(spec['fresh'])
+                if topic == 'other':
+                    notice, = self.store.db.execute(
+                        "SELECT text FROM messages WHERE topic='other' AND kind='restarted' AND id>?", (mark,)).fetchone()
+                    self.assertIn('Channel continuity: Open jobs:', notice)
+                    self.assertIn('remember this chat', notice)
+                    self.assertNotIn('moved from', notice)
+                await after.stop()
+                resumed = await self.start(topic)
+                self.assertEqual(resumed.session_id, after.session_id)
+                await resumed.stop()
+
+    async def test_new_waits_for_an_active_turn_with_one_writer(self):
+        before = await self.start()
+        self.assertEqual(await before.send(str(uuid.uuid4()), 'slow'), 'received')
+        await until(lambda: (self.root / 'slow.started').exists() and before.busy)
+        self.renew('home')
+        with patch('coordinator.host.HostClient.stop', AsyncMock(side_effect=AssertionError('No signal stop'))):
+            await self.service.feed_once()
+            self.assertFalse(before.rejected)
+            self.assertIs(await self.service.start_session('home'), before)
+            self.assertEqual(self.store.get('coordinator_host')['id'], before.host_id)
+            (self.root / 'slow.go').touch()
+            await until(lambda: before.idle())
+            self.assertEqual(await before.send(str(uuid.uuid4()), 'next'), 'closed')
+            await until(lambda: before.closed)
+        after = await self.start()
+        self.assertNotEqual(after.session_id, before.session_id)
+        self.assertTrue(self.history(before).exists())
+
+    async def test_new_on_a_wound_down_or_never_started_chat_starts_fresh_at_the_next_launch(self):
+        self.renew('other')
+        first = await self.start('other')
+        await first.stop()
+        self.service.wound_down.add('other')
+        self.renew('other')
+        self.assertIsNone(self.store.get('coordinator:other_host'))
+        after = await self.start('other')
+        self.assertNotEqual(after.session_id, first.session_id)
+        self.assertTrue(self.history(first).exists())
+
+    async def test_new_before_a_restart_reattaches_the_live_host_retires_it_and_starts_fresh(self):
+        self.select('codex', 'test-codex')
+        before = await self.start()
+        self.renew('home')
+        await before.detach()
+        self.parents.remove(before)
+        with patch('coordinator.host.HostClient.stop', AsyncMock(side_effect=AssertionError('No signal stop'))):
+            attached = await parent.start(self.store, self.runner, self.root, 'unused', 'policy', topic='home')
+            self.parents.append(attached)
+            self.assertEqual((attached.host_id, attached.session_id), (before.host_id, before.session_id))
+            await settle(attached.wait_closed())
+        after = await parent.start(self.store, self.runner, self.root, 'unused', 'policy', topic='home')
+        self.parents.append(after)
+        self.assertNotEqual(after.session_id, before.session_id)
+        self.assertTrue(Path(before.transcript_path).exists())
+
+    async def feed_until(self, done, description):
+        for unused in range(400):
+            await self.service.feed_once()
+            tasks = [task for task in self.service.feed_tasks.values() if not task.done()]
+            if tasks:
+                await asyncio.wait(tasks, timeout=.2)
+            self.parents.extend(session for session in self.service.sessions.values() if session not in self.parents)
+            if done():
+                return
+            await asyncio.sleep(.02)
+        self.fail('feed never reached ' + description)
+
+    async def restart_during_new(self, topic, host):
+        from coordinator.host import HostClient, host_state
+        claude = self.root / 'claude'
+        claude.write_text(claude.read_text().replace("    if text=='slow':", "    if text.rstrip().endswith('SLOWTURN'):"))
+        before = await self.start(topic)
+        request = self.store.message_save(topic, 'owner', 'do the work SLOWTURN')
+        await self.feed_until(lambda: (self.root / 'slow.started').exists() and before.busy, 'the slow turn')
+        uncertain = self.store.message_save(topic, 'owner', 'an uncertain owner request') if host == 'live' else None
+        if uncertain:
+            self.store.message_sending(uncertain['id'])
+            self.store.message_delivered(uncertain['id'], 'uncertain')
+        self.renew(topic)
+        await before.detach()
+        self.parents.remove(before)
+        directory = self.store.directory / 'hosts' / before.host_id
+        if host == 'killed':
+            child = HostClient(directory).child_pid
+            os.kill(int((directory / 'pid').read_text()), signal.SIGKILL)
+            if child:
+                os.kill(int(child), signal.SIGKILL)
+            await until(lambda: host_state(directory) == 'dead')
+        elif host == 'exited':
+            await HostClient(directory).stop()
+        self.service = Service(self.store, None, self.runner, self.root)
+        self.store.messages_uncertain()
+        first = await self.service.start_session(topic)
+        self.parents.append(first)
+        if host != 'exited':
+            self.assertEqual(first.host_id == before.host_id, host == 'live')
+        (self.root / 'slow.go').touch()
+        await self.feed_until(lambda: topic in self.service.sessions and not self.service.sessions[topic].closed and
+                              self.service.sessions[topic].host_id != before.host_id and
+                              self.service.sessions[topic].idle() and not self.store.messages_pending(), 'a fresh parent')
+        after = self.service.sessions[topic]
+        self.assertNotEqual(after.session_id, before.session_id)
+        self.assertIsNone(self.store.get(self.service.session_key(topic) + '_new'))
+        self.assertEqual([tuple(row) for row in self.store.db.execute(
+            "SELECT id,delivered,receipt FROM messages WHERE topic=? AND delivered IN ('pending','sent','uncertain')",
+            (topic,))], [])
+        return '\n'.join(first.process.written_lines()), '\n'.join(after.process.written_lines()), request, uncertain
+
+    async def assert_dead_host_restart_reports_the_request(self, topic, host):
+        unused, written, request, uncertain = await self.restart_during_new(topic, host)
+        self.assertIn('Inspect current state before acting.', written)
+        self.assertIn('do the work', written)
+        self.assertEqual(self.store.db.execute('SELECT delivered FROM messages WHERE id=?',
+                                               (request['id'],)).fetchone()[0], 'received')
+
+    async def test_new_pending_at_a_restart_with_a_killed_host_reports_the_request_in_the_home_chat(self):
+        await self.assert_dead_host_restart_reports_the_request('home', 'killed')
+
+    async def test_new_pending_at_a_restart_with_a_killed_host_reports_the_request_in_a_project_chat(self):
+        await self.assert_dead_host_restart_reports_the_request('other', 'killed')
+
+    async def test_new_pending_at_a_restart_with_an_exited_host_tells_the_fresh_parent_to_inspect_first(self):
+        await self.assert_dead_host_restart_reports_the_request('home', 'exited')
+
+    async def test_new_pending_at_a_restart_with_a_live_host_reports_uncertain_rows_to_the_old_conversation(self):
+        old, new, request, uncertain = await self.restart_during_new('other', 'live')
+        self.assertIn('Uncertain message %d (owner): an uncertain owner request' % uncertain['id'], old)
+        self.assertNotIn('Owner message %d has no reply' % uncertain['id'], new)
+
+    async def test_new_tells_the_fresh_home_conversation_to_inspect_an_unanswered_owner_request(self):
+        before = await self.start()
+        stranded = self.store.message_save('home', 'owner', 'a request the old conversation never answered')
+        self.store.message_sending(stranded['id'])
+        self.store.message_delivered(stranded['id'], 'uncertain')
+        self.renew('home')
+        await self.service.feed_once()
+        self.assertTrue(before.rejected)
+        await until(lambda: before.closed)
+        after = await self.start()
+        self.assertNotEqual(after.session_id, before.session_id)
+        notice, = self.store.db.execute("SELECT text FROM messages WHERE topic='home' AND kind='callback'").fetchone()
+        self.assertEqual(notice, parent_state.UNSEEN_TURN % ('message=%d' % stranded['id']) +
+                         '\nMessage %d: a request the old conversation never answered' % stranded['id'])
+        self.assertIn('Inspect actual state first', notice)
+        restarted, = self.store.db.execute("SELECT text FROM messages WHERE topic='home' AND kind='restarted'").fetchone()
+        self.assertNotIn('moved from', restarted)
+        await self.feed_until(lambda: self.store.db.execute('SELECT delivered FROM messages WHERE id=?', (
+            stranded['id'],)).fetchone()[0] == 'received' and after.idle(), 'the settled owner request')
 
     async def test_live_host_is_reattached_before_retirement(self):
         self.select('codex', 'test-codex')

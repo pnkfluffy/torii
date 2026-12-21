@@ -12,7 +12,7 @@ from coordinator.providers import ProviderRunner, RunResult
 from coordinator.service import Service
 from coordinator.store import Store
 from coordinator.workers import WorkerPool
-from tests.support import isolate_shared_mcp_home
+from tests.support import isolate_shared_mcp_home, owner_request
 
 
 class WorkerDispatchTests(unittest.IsolatedAsyncioTestCase):
@@ -55,7 +55,8 @@ class WorkerDispatchTests(unittest.IsolatedAsyncioTestCase):
             return control_api.call(self.store, op, params, topic='1:2')
 
     def spawn(self, provider, **options):
-        return self.call('workers.spawn', task=self.task['id'], provider=provider, prompt='Build it', **options)
+        return self.call('workers.spawn', task=self.task['id'], provider=provider, prompt='Build it', kind='general',
+                         message=owner_request(self.store, self.task['id']), **options)
 
     async def test_research_without_worktree_uses_scratch(self):
         self.ready('codex')
@@ -228,7 +229,7 @@ class WorkerDispatchTests(unittest.IsolatedAsyncioTestCase):
         done = service.workers.get(worker_id)
         self.assertTrue(json.loads(done['result'])['success'])
         self.assertEqual((done['provider'], done['account_alias']), ('codex', 'one'))
-        self.assertEqual(runner.run.call_args.kwargs['model'], 'gpt-6.2-sol')
+        self.assertEqual(runner.run.call_args.kwargs['model'], 'gpt-6.3-astra')
 
 
 class NativeIdTests(unittest.TestCase):

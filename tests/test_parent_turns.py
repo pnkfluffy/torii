@@ -294,6 +294,47 @@ HANG = FAKE.replace("    if text=='slow':", """    if 'HANG' in text:
     if text=='slow':""")
 
 
+
+class StoppedHostTests(unittest.IsolatedAsyncioTestCase):
+    """A parent host that exits while the owner is stopping its turn closes that turn once, with no replay."""
+
+    async def test_a_host_exit_while_stopping_closes_the_stop_and_leaves_other_rows_alone(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        from coordinator import parent_state, stream_stops
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = Store(Path(temp.name) / 'state')
+        self.addCleanup(store.close)
+        with store.db:
+            store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('home',1,1,'Home',?,1)",
+                             (temp.name,))
+            store.put('coordinator_home_topic', 'home')
+            store.put('coordinator_host', {'id': 'h1'})
+        stopped, other = (store.message_save('home', 'owner', text)['id'] for text in ('stop this', 'other'))
+        with store.db:
+            store.db.execute("UPDATE messages SET delivered='received' WHERE id IN (?,?)", (stopped, other))
+            store.db.execute("INSERT INTO parent_reply_turns(host,turn,provider,topic,outbox_start,messages) "
+                             "VALUES ('h1','t1','claude','home',0,'[]')")
+            store.db.execute("INSERT INTO parent_streams(turn_id,host,turn,session_key,provider,topic,chat,thread,members,"
+                             "created,updated) VALUES (?,'h1','t1','coordinator','claude','home',1,1,?,1,1)",
+                             ('a' * 32, json.dumps([stopped])))
+        stream_stops.request(store, 'a' * 32, 'driver')
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(None)
+        session = SimpleNamespace(
+            store=store, key='coordinator', host_id='h1', session_id='s1', rejected=False, _stopping=False,
+            _failure=None, _relaunch_rows=set(), _unreplayed={stopped, other}, closed=False, busy=True,
+            tasks=[done, done], protocol=Mock(), control=SimpleNamespace(wait_closed=AsyncMock()),
+            runner=SimpleNamespace(state_dir=Path(temp.name)),
+            process=SimpleNamespace(wait=AsyncMock(), detach=Mock(), returncode=1))
+        await parent_state.monitor(session)
+        self.assertEqual(store.db.execute('SELECT decision FROM parent_streams').fetchone()[0], 'stopped')
+        self.assertEqual([tuple(row) for row in store.db.execute('SELECT kind,text FROM outbox')],
+                         [('stream-stop', stream_stops.ENDED)])
+        delivered = dict(store.db.execute('SELECT id,delivered FROM messages'))
+        self.assertEqual((delivered[stopped], delivered[other]), ('received', 'uncertain'))
+
 class ParentCrashTests(unittest.IsolatedAsyncioTestCase):
     """An owner message whose Claude parent dies mid-turn is named to the next parent or sent again."""
 
@@ -357,3 +398,51 @@ class ParentCrashTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(invariants, 'notice') as notice:
             invariants.check_pending(self.store, time.time() + 3600)
         self.assertNotIn('parent-orphan', [call.args[1] for call in notice.call_args_list])
+
+    async def test_uncertain_rows_of_a_dead_parents_turn_are_named_and_not_sent_again(self):
+        from coordinator.session import message_uuid
+        session_id = str(uuid.uuid4())
+        transcript = self.root / 'profile' / 'projects' / 'test' / (session_id + '.jsonl')
+        transcript.parent.mkdir(parents=True)
+        seen = self.store.message_save('home', 'owner', 'seen', telegram_message=501)
+        unseen = self.store.message_save('home', 'owner', 'unseen', telegram_message=502)
+        transcript.write_text(json.dumps({'type': 'user', 'uuid': message_uuid(seen['id'])}) + '\n')
+        with self.store.db:
+            self.store.db.execute("UPDATE messages SET delivered='uncertain',receipt='session_closed'")
+            self.store.put('coordinator_session', session_id)
+            self.store.put('coordinator_fresh', False)
+            self.store.put('coordinator_turn', [seen['id'], unseen['id']])
+        session = await self.service.start_session('home')
+        self.assertIs(self.service.sessions.get('home'), session)
+        callbacks = [text for (text,) in self.store.db.execute("SELECT text FROM messages WHERE kind='callback'")]
+        self.assertEqual(len(callbacks), 2, callbacks)
+        self.assertIn('message=%d.' % seen['id'], callbacks[0])
+        self.assertIn('message=%d.' % unseen['id'], callbacks[1])
+        self.assertTrue(callbacks[1].endswith('\nMessage %d: unseen' % unseen['id']), callbacks[1])
+        delivered = dict(self.store.db.execute('SELECT id,delivered FROM messages WHERE id IN (?,?)',
+                                               (seen['id'], unseen['id'])).fetchall())
+        self.assertEqual(delivered, {seen['id']: 'received', unseen['id']: 'received'})
+
+    async def test_owner_message_survives_a_service_crash_between_tracking_and_writing_it(self):
+        """Each tracked owner message must reach the agent or be named in a notice (coordinator/invariants.py liveness).
+
+        Shortest trace: the service claims the owner message (Service._send_message) and the session
+        saves it in the running turn (CoordinatorSession.send calls _track); the service dies before
+        the write; the service restarts and attaches to the live parent. The message is uncertain and
+        was never written, and Service.queue_restart_notice leaves it out because the saved turn
+        protects it, so it is neither sent again nor named."""
+        session = await self.service.start_session('home')
+        owner = self.store.message_save('home', 'owner', 'deploy', telegram_message=502)
+        self.assertTrue(self.store.message_sending(owner['id']))
+        session._track(session._turn_rows | {owner['id']})
+        await session.detach()
+        self.store.messages_uncertain()
+        self.service = Service(self.store, None, self.service.runner, self.root)
+        restarted = await self.service.start_session('home')
+        self.assertEqual(restarted.host_id, session.host_id)
+        await self.service.feed_once()
+        await asyncio.gather(*self.service.feed_tasks.values())
+        row = self.store.db.execute('SELECT delivered FROM messages WHERE id=?', (owner['id'],)).fetchone()
+        notices = [text for (text,) in self.store.db.execute("SELECT text FROM messages WHERE kind='restarted'")]
+        self.assertTrue(row['delivered'] in ('pending', 'received') or
+                        any('Uncertain message %d ' % owner['id'] in text for text in notices), (dict(row), notices))

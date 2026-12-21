@@ -20,7 +20,7 @@ from coordinator.providers import ProviderRunner, RunResult
 from coordinator.service import Service
 from coordinator.store import Store
 from coordinator.workers import WorkerPool, host_directory
-from tests.support import isolate_shared_mcp_home, stop_test_hosts, until_exists
+from tests.support import isolate_shared_mcp_home, stop_test_hosts, until_exists, owner_request
 from tests.test_codex_secrets_goals import SERVER
 
 
@@ -53,7 +53,8 @@ class StorageSupport:
         self.expected_results = self.store.directory / 'results' / ('task-' + str(self.task['id']))
 
     def spawn(self, provider='claude', source='cli'):
-        params = {'task': self.task['id'], 'provider': provider, 'prompt': 'build ' + provider}
+        params = {'task': self.task['id'], 'provider': provider, 'prompt': 'build ' + provider,
+                  'kind': 'general', 'message': owner_request(self.store, self.task['id'])}
         if source == 'mcp':
             params['message'] = self.store.message_save(TOPIC, 'owner', 'Use %s for this job.' % provider)['id']
         result = control_api.call(self.store, 'workers.spawn', params, source=source, topic=TOPIC)
@@ -232,11 +233,8 @@ class WorkerStorageTests(StorageSupport, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.store.task_get(self.task['id'])['status'], ('done', 'dropped'))
         with self.temp_scope():
             storage = worker_storage.storage_for(self.store)
-            with patch('coordinator.scratch_worktrees.retire', new=AsyncMock()) as retire:
-                await storage.cleanup(worker['id'])
+            await storage.cleanup(worker['id'])
         self.assertFalse(scratch.exists())
-        retire.assert_awaited_once()
-        self.assertEqual(retire.await_args.args[1], self.task['id'])
 
     async def test_unreadable_saved_temp_root_records_problem_and_keeps_healthy_cleanup(self):
         worker, _ = self.spawn()

@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import codex_accounts, host_os, problems
 from .account_status import _native, _terminate, identity_label
-from .accounts import AccountBroker, account_label, account_picks, authenticated
+from .accounts import AccountBroker, account_label, authenticated
 from .claude_settings import PSTACK, PSTACK_SOURCE, PSTACK_VERSION, pstack_versions
 from .control_api import Refused, Result
 from . import antigravity_accounts, antigravity_signin
@@ -247,46 +247,6 @@ def login_command(store, args):
     return 'account.add', {'alias': found[0][1]}
 
 
-def op_account_remove(store, ctx, alias):
-    provider = registered_provider(store, alias)
-    display = signin_label(store, alias, provider)
-    if store.db.execute("SELECT 1 FROM workers WHERE account_alias=? AND status='running'", (alias,)).fetchone():
-        raise Refused('A worker is running on %s. Remove it after that worker ends.' % display)
-    if (pending(store) or {}).get('target') == alias:
-        raise Refused('A sign-in for this account is open. Finish or cancel it first.')
-    key, status_key, blocks_key = _ACCOUNT_SETTINGS[provider]
-    profiles = dict(store.get(key, {}) or {})
-    profile = profiles.pop(alias)
-    if provider == 'antigravity':
-        home = antigravity_accounts.accounts_root() / alias
-        if home.is_dir() and not home.is_symlink():
-            try:
-                host_os.move_to_trash(home)
-            except OSError:
-                raise Refused('Torii could not move the profile folder of %s to the Trash. Nothing changed.'
-                              % display) from None
-    directories = [str(Path(directory).resolve()) for directory in store.get('account_dirs_removed', []) or []]
-    directories.extend(str(Path(directory).resolve()) for directory in
-                       [profile.get('config_dir')] + profile.get('previous_config_dirs', []) if directory)
-    store.put('account_dirs_removed', list(dict.fromkeys(directories)))
-    store.put(key, profiles)
-    for setting in (status_key, blocks_key):
-        values = dict(store.get(setting, {}) or {})
-        values.pop(alias, None)
-        store.put(setting, values)
-    if provider == 'claude':
-        from .controls import op_accounts_claude_auto
-        for group, pick in account_picks(store).items():
-            if pick == alias:
-                op_accounts_claude_auto(store, ctx, models=group)
-    if provider == 'codex' and store.get('codex_active_account') == alias:
-        store.put('codex_active_account', None)
-    if provider == 'antigravity' and store.get('antigravity_active_account') == alias:
-        store.put('antigravity_active_account', None)
-    logger.info('account removed provider=%s', provider)
-    return Result(True, 'Removed %s.' % display)
-
-
 def op_account_signin_cancel(store, ctx):
     record = pending(store)
     if not record or record.get('state') == 'cancelled':
@@ -460,7 +420,8 @@ class SignIns:
         with self.store.db:
             record = pending(self.store)
             if record:
-                self.store.put(KEY, dict(record, **fields))
+                kept = {'state': 'cancelled'} if record.get('state') == 'cancelled' else {}
+                self.store.put(KEY, {**record, **fields, **kept})
 
     def envelope_state(self, record):
         row = self.store.db.execute('SELECT state FROM envelopes WHERE id=?',
@@ -630,10 +591,10 @@ class SignIns:
             deadline = time.time() + self.link_seconds
             link = None
             while link is None:
+                await asyncio.sleep(self.poll)
                 if self.watch(process, deadline):
                     raise _Stop('Claude did not show a sign-in link. No account was added.')
                 link = sign_in_link(''.join(output))
-                await asyncio.sleep(self.poll)
             output.clear()
             self.post_card(link, attempt)
             code = await self.wait_code(process, time.time() + self.code_seconds)

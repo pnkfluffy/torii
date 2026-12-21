@@ -23,7 +23,7 @@ from .opencode_runtime import OpenCodeBroker
 from . import antigravity_accounts
 
 usage_events = extension.optional('usage_events')
-from .adapters import CAPS
+from .adapters import CAPS, safe_effort
 from .control_api import BRIEF_LIMIT, WORKER_PROVIDERS, Refused
 
 OVERLOAD_RETRY_SECONDS = 30
@@ -54,7 +54,7 @@ def remember_steer(store, worker, prompt, request):
     steers.append({'request': request, 'text': prompt})
     if worker['task'] is not None:
         from .records_journal import add_refs, folder_refs
-        add_refs(store, worker['task'], folder_refs(prompt))
+        add_refs(store, worker['task'], folder_refs(prompt), renew=True)
     elided = bool(row and row['elided'])
     size = sum(len(STEER_SEPARATOR) + len(item['text']) for item in steers)
     while len(steers) > 1 and size + (len(STEER_ELISION) if elided else 0) > BRIEF_LIMIT:
@@ -285,7 +285,7 @@ class WorkerPool:
         self.controls = {}
         self.tasks = {}
         self.launching = set()
-        self.stopping = set()
+        self.stopping = {}
         self.cancels = {}
         self.storage = worker_storage.storage_for(store)
 
@@ -359,7 +359,9 @@ class WorkerPool:
                     'has capacity again.' % (worker['id'], reset))
         active = broker.active()
         label = broker.label(active) if active else 'none'
-        state = ('is at its usage limit' if active and broker.signed_in(active) else 'is not signed in or is disabled')
+        model = worker['model'] or broker.default_model()
+        state = ('does not offer ' + model if active and not broker.offers(active, model) else
+                 'is at its usage limit' if active and broker.signed_in(active) else 'is not signed in or is disabled')
         return ('Worker %d is waiting: the active Codex account %s %s%s. Automatic switching is off. When the owner '
                 'picks another Codex account, switch with account.use and the worker resumes on it; it also resumes '
                 'when the limit resets.' % (worker['id'], label, state, reset))
@@ -377,11 +379,11 @@ class WorkerPool:
         return ('Worker %d is paused on OpenCode subscription%s. It resumes on the same account after a usage check.'
                 % (worker['id'], reset))
 
-    async def stop(self, worker_id):
+    async def stop(self, worker_id, actor='owner'):
         worker = self.get(worker_id)
         directory = host_directory(self.store.directory, worker)
         if worker_id in self.launching and (directory / 'spec.json').is_file():
-            self.stopping.add(worker_id)
+            self.stopping.setdefault(worker_id, actor)
             return True
         def problem(area, code, detail):
             problems.record(self.store, area, code, detail, topic=worker['topic'],
@@ -393,12 +395,12 @@ class WorkerPool:
             control = self.controls.get(worker_id)
             if (worker['provider'] == 'codex' and control is not None and control.stop_before_launch
                     and task is not None and not task.done()):
-                self.stopping.add(worker_id)
+                self.stopping.setdefault(worker_id, actor)
                 return True
             raise
         except SessionBusy:
             return
-        self.stopping.add(worker_id)
+        self.stopping.setdefault(worker_id, actor)
         try:
             cancel = self.cancels.get(worker_id)
             if cancel is not None:
@@ -411,10 +413,10 @@ class WorkerPool:
                                         topic=worker['topic'], task=worker['task'], worker=worker_id)
             await host.stop()
         except CleanupFailed as error:
-            self.stopping.discard(worker_id)
+            self.stopping.pop(worker_id, None)
             self.cleanup_failed(worker, error)
         except BaseException:
-            self.stopping.discard(worker_id)
+            self.stopping.pop(worker_id, None)
             raise
         finally:
             host.detach()
@@ -457,6 +459,7 @@ class WorkerPool:
                 worker = self.get(worker['id'])
                 moved = True
         previous_result = json.loads(worker['result'] or '{}')
+        codex = worker['provider'] == 'codex'
         self.tasks[worker['id']] = asyncio.current_task()
         result = None
         model = worker['model']
@@ -602,7 +605,7 @@ class WorkerPool:
                     opencode_alias, {}).get('provider') != 'opencode-go'):
                 opencode_alias = opencode_accounts.active(self.store)
             models = {'claude': self.store.get('worker_model', 'opus'),
-                      'codex': self.store.get('codex_model') or 'gpt-6.2-sol',
+                      'codex': self.store.get('codex_model') or 'gpt-6.3-astra',
                       'antigravity': antigravity_accounts.DEFAULT_MODEL,
                       'opencode': opencode_accounts.accounts(self.store).get(opencode_alias, {}).get('model')}
             model = worker['model'] or models[worker['provider']]
@@ -660,14 +663,11 @@ class WorkerPool:
             host_id = worker['host'] or 'worker-' + str(worker['id'])
             if not attaching:
                 host_id = re.sub(r'(?:\.[0-9]+)+\Z', '', host_id)
-            options = dict(fresh=bool(worker['fresh']), model=model, effort=worker['effort'], instructions=instructions,
-                           topic=worker['topic'],
+            options = dict(fresh=bool(worker['fresh']), model=model, effort=safe_effort(worker['provider'], model, worker['effort']), instructions=instructions,
+                           topic=worker['topic'], task=worker['task'],
                            worker_id=worker['id'], on_start=started, on_session=session_started, control=control,
                            initial_steer=initial_steer, current_goal=lambda: (self.get(worker['id']) or {}).get('goal'),
-                           host_id=host_id,
-                           on_host=host_started,
-                           on_account=account_selected,
-                           attach=attaching,
+                           host_id=host_id, on_host=host_started, on_account=account_selected, attach=attaching,
                            last_seq=max(worker['last_seq'], self.store.consumed.get(worker['id'], 0)) if attaching else 0,
                            on_seq=self.store.consumer(worker['id']),
                            secrets=secrets or None, on_problem=problem)
@@ -697,6 +697,7 @@ class WorkerPool:
                                    error="The worker's launch is no longer current, so it resumes in a new process.")
             elif attaching:
                 options.pop('on_account')
+                options['account_alias'] = worker.get('account_alias')
                 result = await self.runner.run(worker['provider'], worker['prompt'], Path(worker['cwd']),
                                                worker['session'], **options)
                 if worker['provider'] == 'claude' and result.quota_limited and not result.success:
@@ -721,8 +722,12 @@ class WorkerPool:
                     options['stopped'] = lambda: worker['id'] in self.stopping
                 result = await broker.run(self.runner.run, worker['provider'], prompt,
                                           Path(worker['cwd']), worker['session'], notice_topic=topic['id'], **options)
-            if attaching and worker['provider'] == 'codex':
+            if attaching and codex:
                 result = await self.codex_attached(worker, topic, result, options, account_selected)
+            if result.success and codex and worker['id'] not in self.stopping:
+                with self.store.db:
+                    self.codex_accounts.took_work(worker.get('account_alias'))
+                    clear_unknown_limit_notice(self.store, 'Codex', worker.get('account_alias'))
             if attaching and worker['provider'] == 'opencode':
                 broker.record_result(worker.get('account_alias'), result, worker['id'])
             if attaching and worker['provider'] == 'antigravity':
@@ -770,15 +775,13 @@ class WorkerPool:
                     finally:
                         host.detach()
                 if result is not None and worker['id'] in self.stopping:
-                    result.success = False
-                    result.failure_code = 'owner_stopped'
-                    result.error = 'The owner stopped this worker.'
+                    result.mark_stopped(self.stopping[worker['id']])
             finally:
                 self.cancels.pop(worker['id'], None)
                 self.controls.pop(worker['id'], None)
                 self.tasks.pop(worker['id'], None)
                 self.launching.discard(worker['id'])
-                self.stopping.discard(worker['id'])
+                self.stopping.pop(worker['id'], None)
         if result is not None and usage_events is not None and CAPS[worker['provider']].usage_source == 'acp':
             usage_events.record(self.store, worker, result, model)
         if isinstance(cleanup_error, CleanupFailed):
@@ -827,11 +830,10 @@ class WorkerPool:
                 changed = self.store.db.execute(
                     "UPDATE workers SET status='waiting_for_quota',pid=NULL,session=?,fresh=fresh AND ?,result=?,"
                     "updated=? WHERE id=? AND status='running'",
-                    (result.session_id, not started, json.dumps(payload), time.time(),
-                     worker['id'])).rowcount
+                    (result.session_id, not started, json.dumps(payload), time.time(), worker['id'])).rowcount
                 selected = (broker.select(worker.get('account_alias'), worker['id'])
                             if worker['provider'] == 'opencode' else broker.select(pinned, model=model) if worker['provider'] == 'antigravity'
-                            else broker.select(model=model) if worker['provider'] == 'claude' else broker.select())
+                            else broker.select(model=model))
                 if changed and not selected and not (worker['provider'] == 'opencode'
                                                      and previous_result.get('status') == 'waiting_for_quota'):
                     reset = (' at ' + time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(until))
@@ -854,7 +856,7 @@ class WorkerPool:
                                        reset_tolerance=30 * 60)
             logger.info('worker waiting for quota worker=%s until=%s', worker['id'], until)
             return self.get(worker['id'])
-        if result.success:
+        if result.success and not codex:
             clear_unknown_limit_notice(self.store, worker['provider'].title(), worker.get('account_alias'))
         if (result.success and isinstance(result.goal_status, dict)
                 and isinstance(result.goal_status.get('status'), str) and result.goal_status['status']
@@ -862,12 +864,12 @@ class WorkerPool:
             result.success = False
             result.failure_code = 'goal_unmet'
             result.failure_detail = result.goal_status['status']
-        from .lifecycle import REPORTED, result_line
+        from .lifecycle import REPORTED, last_line, result_line
         report = result_line(asdict(result)) if result.success and not result.failure_code else None
         if report in REPORTED:
             result.success = False
             result.failure_code = report
-            result.failure_detail = result.text.strip().splitlines()[-1].strip()[:300]
+            result.failure_detail = last_line(result.text)[:300]
         status = ('interrupted' if result.failure_code in ('interrupted', 'owner_stopped')
                   else 'done')
         if result.failure_code == 'auth_failed' and worker['provider'] in STATUS_REFRESH:

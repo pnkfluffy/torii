@@ -37,6 +37,44 @@ class StoreTests(unittest.TestCase):
         self.store.close()
         self.temp.cleanup()
 
+    def test_enqueue_report_collects_each_inserted_id_and_returns_the_last(self):
+        rows = []
+        with self.store.db:
+            first = self.store.enqueue_report('-10042:4', 'Before')
+            last = self.store.enqueue_report('-10042:4', '\n\n'.join('x' * 3000 for _ in range(3)), kind='parent-reply',
+                                             reply_to=70, rows=rows)
+        ids = [row[0] for row in self.store.db.execute('SELECT id FROM outbox WHERE id>? ORDER BY id', (first,))]
+        self.assertEqual((rows, last), (ids, ids[-1]))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({row[0] for row in self.store.db.execute(
+            'SELECT reply_to FROM outbox WHERE id IN (%s)' % ','.join('?' * len(rows)), rows)}, {70})
+        self.assertIsNone(self.store.db.execute('SELECT stream FROM outbox WHERE id=?', (last,)).fetchone()[0])
+
+    def test_a_failed_transaction_undoes_writes_made_by_nested_helpers(self):
+        def messages():
+            return [row[0] for row in self.store.db.execute("SELECT text FROM messages ORDER BY id")]
+        for opening in (self.store.transaction, lambda: self.store.db):
+            with self.assertRaises(RuntimeError):
+                with opening():
+                    self.store.message_save('-10042:4', 'owner', 'inside', telegram_message=50)
+                    self.store.put('marker', 1)
+                    raise RuntimeError('later step failed')
+            self.assertEqual(messages(), [])
+            self.assertIsNone(self.store.get('marker'))
+        with self.store.transaction():
+            self.store.message_save('-10042:4', 'owner', 'kept', telegram_message=51)
+        self.assertEqual(messages(), ['kept'])
+        self.assertFalse(self.store.db.in_transaction)
+
+    def test_accept_keeps_the_update_unseen_when_a_step_after_saving_fails(self):
+        self.store.put('execution', 'pairing')
+        with patch.object(Store, 'enqueue_report', side_effect=sqlite3.OperationalError('database is locked')):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.store.accept(update(60, 'hello'))
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM updates WHERE id=60').fetchone()[0], 0)
+        self.assertEqual(self.store.accept(update(60, 'hello')), 'queued')
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM messages WHERE text='hello'").fetchone()[0], 1)
+
     def test_delivery_excludes_stale_chats_and_retired_rows(self):
         self.store.put('mode', 'group')
         self.store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd) VALUES ('7:0',7,0,'private','')")
@@ -125,6 +163,28 @@ class StoreTests(unittest.TestCase):
             finally:
                 reopened.close()
 
+    def test_upgrade_adds_nullable_worker_provenance_that_older_inserts_can_skip(self):
+        provenance = ('launch_source', 'route_reason', 'resolved_route', 'override_source', 'override_message')
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            db = sqlite3.connect(root / 'state.sqlite')
+            try:
+                db.executescript((Path(__file__).parent / 'fixtures/store-checkpoint.sql').read_text())
+                self.assertFalse(set(provenance) & {row[1] for row in db.execute('PRAGMA table_info(workers)')})
+            finally:
+                db.close()
+            for prompt in ('Older code', 'Older code after a restart'):
+                upgraded = Store(root)
+                try:
+                    row = upgraded.db.execute('SELECT * FROM workers WHERE id=1').fetchone()
+                    self.assertEqual((row['prompt'], {name: row[name] for name in provenance}),
+                                     ('Fixture prompt for queued', dict.fromkeys(provenance)))
+                    with upgraded.db:
+                        upgraded.db.execute("INSERT INTO workers(task,topic,provider,prompt,created,updated) "
+                                            "VALUES (1,'-1001073001:2','codex',?,0,0)", (prompt,))
+                finally:
+                    upgraded.close()
+
     def test_event_kind_is_accepted_and_persistent(self):
         direct = self.store.message_save('-10042:4', 'event', 'Lane stopped.')
         event = self.store.message_event('-10042:4', 'Approval needed.')
@@ -135,6 +195,26 @@ class StoreTests(unittest.TestCase):
         self.store.close()
         self.store = Store(self.root)
         self.assertEqual(self.store.messages_pending(), [direct, event])
+
+    def test_message_event_gates_local_note_on_event_notes_setting(self):
+        default_event = self.store.message_event('-10042:4', 'Default hidden.', from_name='Other coordinator')
+        self.assertEqual((default_event['kind'], default_event['from_name']), ('event', 'Other coordinator'))
+        self.assertEqual(self.store.db.execute('SELECT * FROM outbox').fetchall(), [])
+        with self.store.db:
+            self.store.put('event_notes', True)
+        shown_event = self.store.message_event('-10042:4', 'Shown note.', from_name='Other coordinator')
+        self.assertEqual(shown_event['text'], 'Shown note.')
+        rows = [dict(row) for row in self.store.db.execute('SELECT kind,text FROM outbox ORDER BY id')]
+        self.assertEqual(rows, [{'kind': 'local-note', 'text': '🤖 Other coordinator\nShown note.'}])
+        self.store.message_event('-10042:4', 'Preview disabled.', from_name='Other coordinator', preview=False)
+        self.store.message_event('-10042:4', 'Unnamed event.')
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 1)
+        with self.store.db:
+            self.store.put('event_notes', False)
+        off_event = self.store.message_event('-10042:4', 'Hidden again.', from_name='Other coordinator')
+        self.assertEqual(off_event['text'], 'Hidden again.')
+        self.assertEqual(len(self.store.messages_pending()), 5)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 1)
 
     def test_event_rolls_back_with_the_callers_transaction(self):
         with self.assertRaisesRegex(RuntimeError, 'request failed'):
@@ -496,6 +576,28 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(first, duplicate)
         self.assertEqual(json.loads(first['text'])['goal_status']['status'], 'met')
         self.assertEqual(self.store.db.execute('SELECT status FROM workers WHERE id=?', (worker,)).fetchone()[0], 'done')
+
+    def test_resumed_worker_result_is_saved_whatever_the_wall_clock_does(self):
+        task = self.store.task_create('-10042:4', 'Task', worktree=str(self.root))
+        for step in (0, -3600):
+            with self.subTest(step=step):
+                with self.store.db:
+                    worker = self.store.db.execute('''INSERT INTO workers
+                        (task,topic,provider,prompt,created,updated) VALUES (?,?,?,?,?,?)''',
+                        (task['id'], '-10042:4', 'claude', 'work', 1, 1)).lastrowid
+                with patch('time.time', return_value=1_700_000_000.0):
+                    first = self.store.worker_complete(worker, {'success': False, 'failure_code': 'interrupted'})
+                with patch('time.time', return_value=1_700_000_000.0 + step), self.store.db:
+                    self.store.db.execute("UPDATE workers SET status='queued',updated=? WHERE id=?", (time.time(), worker))
+                    self.store.db.execute("UPDATE workers SET status='running',updated=? WHERE id=?", (time.time(), worker))
+                with patch('time.time', return_value=1_700_000_030.0 + step):
+                    second = self.store.worker_complete(worker, {'success': True, 'text': 'Resumed and finished.'})
+                    duplicate = self.store.worker_complete(worker, {'success': False})
+                self.assertNotEqual(first['id'], second['id'])
+                self.assertEqual(json.loads(second['text'])['text'], 'Resumed and finished.')
+                self.assertEqual(duplicate, second)
+                self.assertEqual(self.store.db.execute('SELECT status FROM workers WHERE id=?', (worker,)).fetchone()[0],
+                                 'done')
 
     def test_pstack_report_line_stays_in_dev_worker_result(self):
         task = self.store.task_create('-10042:4', 'Task', worktree=str(self.root))

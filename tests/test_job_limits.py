@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from coordinator import host_os, job_limits, workspaces
+from coordinator import cleanup, host_os, job_limits, workspaces
 from tests import test_worktree_cleanup as fixtures
 
 GB = 1024 ** 3
@@ -94,23 +94,32 @@ class JobLimitsTests(unittest.TestCase):
         reports = [row['text'] for row in self.store.db.execute("SELECT text FROM outbox WHERE text LIKE 'Storage alarm%' ORDER BY id")]
         return events, reports
 
+    def sampled(self, task, sizes):
+        """Each root walk reports sizes[area] for the job's entry and for one part of it."""
+        for area in ('scratch', 'results'):
+            (self.state / area).mkdir(exist_ok=True)
+        name = 'task-%d' % task['id']
+
+        def run(function, root, detail, timeout):
+            size = sizes.get(Path(root).name, 0)
+            if isinstance(size, Exception):
+                raise size
+            return {name: size, name + '/big': size}
+        return patch.object(job_limits.scan_process, 'run', side_effect=run)
+
     def test_size_alarm_once_per_ten_gb_of_growth(self):
         with self.store.db:
             self.store.put('coordinator_home_topic', fixtures.TOPIC)
         task = self.job(closed=False)
-        sizes = {'results': 0}
-
-        def usage(label, root):
-            return sizes[label], None, {label + '/big': sizes[label]}
-
+        sizes = {}
         expected = []
-        with patch.object(job_limits, 'usage', side_effect=usage), \
-                patch.object(job_limits, 'bounded_scan', side_effect=lambda store, function, *args: function(*args)):
-            for scratch, worktree, alarm in ((9 * GB, GB - 1, False), (6 * GB, 4.5 * GB, True), (10 * GB, 5 * GB, False),
-                                             (10 * GB, 10.4 * GB, False), (10 * GB, 10.6 * GB, True),
-                                             (3 * GB, 2 * GB, False), (9 * GB, 5.9 * GB, False), (9 * GB, 6.1 * GB, True)):
-                sizes.update(scratch=scratch, worktree=worktree)
-                self.assertEqual(job_limits.sweep(self.state), int(alarm), (scratch, worktree))
+        with self.sampled(task, sizes):
+            for day, (scratch, worktree, alarm) in enumerate((
+                    (9 * GB, GB - 1, False), (6 * GB, 4.5 * GB, True), (10 * GB, 5 * GB, False),
+                    (10 * GB, 10.4 * GB, False), (10 * GB, 10.6 * GB, True),
+                    (3 * GB, 2 * GB, False), (9 * GB, 5.9 * GB, False), (9 * GB, 6.1 * GB, True))):
+                sizes.update(scratch=scratch, worktrees=worktree)
+                self.assertEqual(job_limits.sweep(self.state, now=self.now + day * 86401), int(alarm), (scratch, worktree))
                 expected += [alarm]
         events, reports = self.notices()
         self.assertEqual(len(events), expected.count(True))
@@ -118,22 +127,19 @@ class JobLimitsTests(unittest.TestCase):
         self.assertIn('job %s' % task['number'], events[0])
         self.assertIn('"Keep job code"', events[0])
         self.assertIn('project', events[0])
-        self.assertIn('10.5 GB', events[0])
-        self.assertIn('scratch/big 6.0 GB, worktree/big 4.5 GB', events[0])
+        self.assertIn('10.5 GB in scratch, worktree and results', events[0])
+        self.assertIn('scratch/big 6.0 GB, worktrees/big 4.5 GB', events[0])
 
-    def test_results_size_is_noted_and_flagged_over_2_gb_without_a_message(self):
+    def test_results_size_is_noted_and_counts_toward_the_size_alarm(self):
         with self.store.db:
             self.store.put('coordinator_home_topic', fixtures.TOPIC)
         task = self.job(closed=False)
-        sizes = {'scratch': 0, 'worktree': 0, 'results': 2 * GB + 1}
+        sizes = {'results': 2 * GB + 1}
+        days = iter(range(10))
 
-        def usage(label, root):
-            return sizes[label], None, {label + '/big': sizes[label]}
-
-        def sweep():
-            with patch.object(job_limits, 'usage', side_effect=usage), \
-                    patch.object(job_limits, 'bounded_scan', side_effect=lambda store, function, *args: function(*args)):
-                self.assertEqual(job_limits.sweep(self.state), 0)
+        def sweep(alarms=0):
+            with self.sampled(task, sizes):
+                self.assertEqual(job_limits.sweep(self.state, now=self.now + next(days) * 86401), alarms)
             return self.call('tasks.get', task=task['id'])
 
         result = sweep()
@@ -144,23 +150,30 @@ class JobLimitsTests(unittest.TestCase):
         self.assertEqual(result.data['results_size'], {'gb': 1.0, 'over_2gb': False})
         self.assertIn('Results: 1.0 GB.', result.text)
         self.assertEqual(self.notices(), ([], []))
+        sizes['results'] = 11 * GB
+        sweep(alarms=1)
+        self.assertIn('results/big 11.0 GB', self.notices()[0][0])
         self.call('tasks.update', task=task['id'], status='done', delivered='Closed in test.', decisions='none', open='none')
         self.assertIsNone(sweep().data['results_size'])
 
-    def test_alarm_uses_real_folder_sizes(self):
+    def test_daily_sample_walks_each_root_and_feeds_the_size_alarm(self):
         task = self.job(closed=False)
         scratch = workspaces.scratch(self.store, task['id'], create=True)
         (scratch / 'out').mkdir()
-        (scratch / 'out' / 'data.bin').write_bytes(b'x' * 100000)
-        size, newest, parts = job_limits.usage('scratch', scratch)
-        self.assertGreaterEqual(size, 100000)
-        self.assertGreaterEqual(parts['scratch/out'], 100000)
-        self.assertGreater(newest, time.time() - 60)
+        (scratch / 'out' / 'data.bin').write_bytes(os.urandom(100000))
+        rows = 'SELECT root FROM storage_samples ORDER BY root'
         with patch.object(job_limits, 'LIMIT', 50000):
-            self.assertEqual(job_limits.sweep(self.state), 1)
-            self.assertEqual(job_limits.sweep(self.state), 0)
+            self.assertEqual(job_limits.sweep(self.state, now=self.now), 1)
+            roots = [row[0] for row in self.store.db.execute(rows)]
+            self.assertEqual(roots, sorted(area for area, _ in cleanup.roots(self.state)))
+            self.assertIn('scratch', roots)
+            self.assertIn('scratch/out', self.notices()[0][0])
+            self.assertEqual(job_limits.sweep(self.state, now=self.now + 86399), 0)
+            self.assertEqual(len(self.store.db.execute(rows).fetchall()), len(roots))
+            self.assertEqual(job_limits.sweep(self.state, now=self.now + 86401), 0)
+            self.assertEqual(len(self.store.db.execute(rows).fetchall()), 2 * len(roots))
         self.call('tasks.update', task=task['id'], status='done', delivered='Closed in test.', decisions='none', open='none')
-        job_limits.sweep(self.state)
+        job_limits.sweep(self.state, now=self.now + 86402)
         self.assertIsNone(self.store.db.execute('SELECT 1 FROM job_size_alarms WHERE task=?', (task['id'],)).fetchone())
 
     def trash_here(self):
@@ -168,41 +181,62 @@ class JobLimitsTests(unittest.TestCase):
         trash.start()
         self.addCleanup(trash.stop)
 
-    def test_size_failure_skips_one_job_and_records_its_cause(self):
-        tasks = [self.job(closed=False) for _ in range(2)]
-        measured = []
-
-        def usage(label, root):
-            if 'task-%d' % tasks[0]['id'] in str(root):
-                raise OSError('fixture size failure')
-            measured.append(root)
-            return 0, None, {}
-
-        with patch.object(job_limits, 'usage', usage), \
-                patch.object(job_limits, 'bounded_scan', side_effect=lambda store, function, *args: function(*args)), \
+    def test_a_failed_root_records_its_cause_and_skips_job_sizes(self):
+        task = self.job(closed=False)
+        with self.sampled(task, {'scratch': OSError('fixture size failure'), 'worktrees': 11 * GB}), \
                 self.assertLogs('coordinator.problems', 'WARNING'):
-            job_limits.sweep(self.state)
-        self.assertTrue(measured and all('task-%d' % tasks[1]['id'] in str(root) for root in measured))
-        [detail] = [row[0] for row in self.store.db.execute(
-            "SELECT detail FROM problems WHERE code='job-size-failed' AND task=?", (tasks[0]['id'],))]
-        self.assertRegex(detail, r'^item=%d failures=1 OSError: fixture size failure at test_job_limits\.py:\d+ usage'
-                         % tasks[0]['id'])
+            self.assertEqual(job_limits.sweep(self.state), 0)
+        [detail] = [row[0] for row in self.store.db.execute("SELECT detail FROM problems WHERE code='storage-sample-failed'")]
+        self.assertRegex(detail, r'^item=scratch failures=1 OSError: fixture size failure at test_job_limits\.py:\d+ run')
+        self.assertEqual([row[0] for row in self.store.db.execute('SELECT root FROM storage_samples ORDER BY root')],
+                         ['results', 'worktrees'])
+        self.assertIsNone(self.store.db.execute('SELECT 1 FROM job_results_sizes').fetchone())
 
-    def assert_active_worker_keeps_entry(self, task, path, now):
-        with self.store.db:
-            worker = self.store.db.execute('''INSERT INTO workers(task,topic,provider,prompt,status,created,updated)
-                VALUES (?,?,'claude','Continue the job.','running',1000,1000)''', (task['id'], fixtures.TOPIC)).lastrowid
-        with patch.object(job_limits, 'open_paths', return_value=[]):
-            for status in ('running', 'queued', 'waiting_for_secret', 'waiting_for_quota'):
-                with self.subTest(status=status):
-                    with self.store.db:
-                        self.store.db.execute('UPDATE workers SET status=? WHERE id=?', (status, worker))
-                    self.assertEqual(job_limits.trim_open(self.store, now), 0)
-                    self.assertTrue(path.exists())
-            with self.store.db:
-                self.store.db.execute("UPDATE workers SET status='done' WHERE id=?", (worker,))
-            self.assertGreater(job_limits.trim_open(self.store, now), 0)
-        self.assertFalse(path.exists())
+    def test_walk_counts_hardlinks_once_and_sparse_files_by_allocation(self):
+        root = self.root / 'walk'
+        (root / 'job').mkdir(parents=True)
+        (root / 'job' / 'out').write_bytes(os.urandom(100000))
+        (root / 'data').write_bytes(os.urandom(100000))
+        os.link(root / 'data', root / 'link')
+        with open(root / 'sparse', 'wb') as handle:
+            handle.write(b'x')
+            handle.truncate(100 * 1024 ** 2)
+        (root / 'job' / 'locked').mkdir()
+        (root / 'job' / 'locked' / 'hidden').write_bytes(os.urandom(100000))
+        (root / 'job' / 'listed').mkdir()
+        (root / 'job' / 'listed' / 'hidden').write_bytes(os.urandom(100000))
+        (root / 'job' / 'locked').chmod(0)
+        (root / 'job' / 'listed').chmod(0o400)
+        sizes = job_limits.walk(str(root), {'job'})
+        (root / 'job' / 'locked').chmod(0o700)
+        (root / 'job' / 'listed').chmod(0o700)
+        self.assertLess(sizes['job/listed'], 100000)
+        self.assertGreaterEqual(sizes['job/out'], 100000)
+        self.assertLess(sizes['job/locked'], 100000)
+        self.assertGreaterEqual(sizes['job'], sizes['job/out'])
+        self.assertGreaterEqual(sizes.get('data', 0) + sizes.get('link', 0), 100000)
+        self.assertLess(sizes.get('data', 0) + sizes.get('link', 0), 150000)
+        self.assertLess(sizes['sparse'], 1024 ** 2)
+
+    @unittest.skipUnless(host_os.linux(), 'reflinks and FS_IOC_FIEMAP are Linux only')
+    def test_walk_counts_reflinked_copies_about_once(self):
+        root = self.root / 'walk'
+        root.mkdir()
+        (root / 'a').write_bytes(os.urandom(1024 ** 2))
+        if subprocess.run(['cp', '--reflink=always', str(root / 'a'), str(root / 'b')], capture_output=True).returncode:
+            self.skipTest('the file system under %s cannot make reflinks' % self.root)
+        sizes = job_limits.walk(str(root))
+        self.assertGreaterEqual(sizes['a'] + sizes['b'], 1024 ** 2)
+        self.assertLess(sizes['a'] + sizes['b'], 1.25 * 1024 ** 2)
+
+    def test_walk_counts_allocated_blocks_off_linux(self):
+        root = self.root / 'walk'
+        root.mkdir()
+        with open(root / 'sparse', 'wb') as handle:
+            handle.write(os.urandom(100000))
+            handle.truncate(100 * 1024 ** 2)
+        with patch.object(host_os, 'SYSTEM', 'darwin'):
+            self.assertEqual(job_limits.walk(str(root)), {'sparse': os.stat(root / 'sparse').st_blocks * 512})
 
     def test_open_paths_lists_open_files(self):
         task = self.job(closed=False)
@@ -324,42 +358,13 @@ class JobLimitsTests(unittest.TestCase):
             finally:
                 process.terminate()
 
-    def test_low_disk_expires_only_old_torii_trash(self):
+    def test_sweep_leaves_the_trash_alone(self):
         self.trash_here()
         self.trash.mkdir(exist_ok=True)
         (self.trash / 'torii-trim-task-1-scratch-old').mkdir()
         (self.trash / 'torii-trim-task-1-scratch-old' / 'a.bin').write_bytes(b'x')
-        (self.trash / 'owner-photos').mkdir()
-        with patch.object(job_limits, 'low_disk', return_value=True):
-            job_limits.sweep(self.state)
-        self.assertTrue((self.trash / 'torii-trim-task-1-scratch-old').exists())
-        with patch.object(job_limits, 'low_disk', return_value=True):
-            job_limits.sweep(self.state, now=time.time() + 2 * 86400)
-        self.assertFalse((self.trash / 'torii-trim-task-1-scratch-old').exists())
-        self.assertTrue((self.trash / 'owner-photos').exists())
-        self.assertTrue(self.store.db.execute("SELECT 1 FROM problems WHERE code='low-disk'").fetchone())
-
-    def test_r6_trash_expiry_keeps_owner_items_and_removes_matching_metadata(self):
-        trash = self.trash / 'files'
-        metadata = self.trash / 'info'
-        trash.mkdir(parents=True)
-        metadata.mkdir()
-        kept = ('torii-dev-backup', 'torii-settings.json')
-        expired = ('torii-trim-task-1-scratch-abcde123', 'torii-orphan-task-1-' + 'a' * 65)
-        (trash / kept[0]).mkdir()
-        (trash / kept[0] / 'notes.md').write_text('owner notes')
-        (trash / kept[1]).write_text('{}')
-        for name in expired:
-            (trash / name).mkdir()
-            (trash / name / 'data.bin').write_bytes(b'x' * 1000)
-        for name in (*kept, *expired):
-            (metadata / (name + '.trashinfo')).write_text('[Trash Info]\n')
-        now = time.time()
-        self.assertEqual(host_os.expire_trash(now + 3600, trash), 0)
-        self.assertEqual(len(list(metadata.iterdir())), 4)
-        self.assertGreater(host_os.expire_trash(now + 2 * 86400, trash), 0)
-        self.assertEqual(sorted(path.name for path in trash.iterdir()), sorted(kept))
-        self.assertEqual(sorted(path.name for path in metadata.iterdir()), sorted(name + '.trashinfo' for name in kept))
+        job_limits.sweep(self.state, now=time.time() + 2 * 86400)
+        self.assertTrue((self.trash / 'torii-trim-task-1-scratch-old' / 'a.bin').exists())
 
 
 if __name__ == '__main__':

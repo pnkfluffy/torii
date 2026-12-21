@@ -1,5 +1,5 @@
-"""The one cleanup rule. A work tree is a cache of a commit on the round's saved ref; a folder goes when its owner is gone
-and no recorded reference names it.
+"""The one cleanup rule. A work tree is a cache of a commit on the round's saved ref. Each entry belongs to one job, one
+chat or nobody, and its owner sets when it goes; an entry nobody owns goes ORPHAN_SECONDS after its last change.
 
 Git runs in a thread with subprocess, as the other worker storage work does: cancelling an asyncio subprocess
 while it starts can hang the event loop at shutdown."""
@@ -8,6 +8,7 @@ import asyncio
 from contextlib import contextmanager, nullcontext
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,20 +20,25 @@ import tempfile
 import time
 import uuid
 
-from . import host_os, workspaces as ws
+from . import extension, host_os, workspaces as ws
 
 SECRETS = ('.env*', '*.pem', '*.key', '*.p12')
 BRANCH = 'Branch: '
 UNTRACKED_LIMIT = 200 * 1024 * 1024
 LOCK_WAIT = 60
 IDLE_SECONDS = 48 * 60 * 60
-RESULTS_SECONDS = 14 * 24 * 60 * 60
+RESULTS_SECONDS = 24 * 60 * 60
+ORPHAN_SECONDS = 7 * 24 * 60 * 60
 REPORT_LIMIT = 1024 * 1024
 INTERVAL = 60 * 60
 BUDGET = 5 * 60
-LIMIT = 1000
 SWEEP_LOCK = 'cleanup-sweep'
 STAGE = '.cleanup-'
+UNPUSHED = 'unpushed'
+STORE = 'store'
+BROKEN = re.compile(r'fatal: (?:not a git repository\b|bad object\b|Failed to traverse parents\b|'
+                    r'bad config line \d+ in file (.+)$)')
+DISCONNECTED = 'error: some prerequisite commits exist in the object store, but are not connected'
 HOLDERS = "('open','waiting','interrupted')"
 LIVE = "('queued','running','waiting_for_secret','waiting_for_quota')"
 CLOSED = ('done', 'dropped')
@@ -54,6 +60,8 @@ def git(cwd, *args, check=True, env=None, strip=True):
         failure = SaveDeferred if args[0] == 'add' else ValueError
         raise failure('git %s timed out after %gs' % (args[0], ws.GIT_TIMEOUT)) from error
     text = result.stdout.decode(errors='surrogateescape')
+    if check and result.returncode < 0:
+        raise RuntimeError('git %s killed by signal %d' % (args[0], -result.returncode))
     if check and result.returncode:
         raise RuntimeError(result.stderr.decode(errors='replace').strip() or text or 'git %s failed' % args[0])
     return result.returncode, text.strip() if strip else text
@@ -174,7 +182,8 @@ def tree_repository(directory, task, project):
 
 
 def save_locked(target, repository, task, message, *, require_complete=False):
-    """Save target under the repository lock. Refuse a partial save for eviction. Return None if the tree is gone."""
+    """Save target under the repository lock and return (commit, names left out). With require_complete, refuse a
+    partial save. Return None if the tree is gone."""
     if not (target / '.git').is_file():
         return None
     _, common = git(target, 'rev-parse', '--git-common-dir')
@@ -187,7 +196,7 @@ def save_locked(target, repository, task, message, *, require_complete=False):
         tree = write_tree(target, Path(folder), left)
     _, head = git(target, 'rev-parse', 'HEAD')
     code, branch = git(target, 'symbolic-ref', '-q', 'HEAD', check=False)
-    return commit(repository, task, tree, head, message, left, None if code else branch)
+    return commit(repository, task, tree, head, message, left, None if code else branch), left
 
 
 def save_tree(directory, task, project, message):
@@ -198,17 +207,18 @@ def save_tree(directory, task, project, message):
         return None
     target, repository = found
     with repository_lock(directory, repository):
-        return save_locked(target, repository, task, message)
+        saved = save_locked(target, repository, task, message)
+    return saved and saved[0]
 
 
-def evict_tree(directory, task, project, message):
-    """Save and stage the job work tree under one repository lock. Return (saved commit, stage) or None."""
+def evict_tree(directory, task, project, message, require_complete):
+    """Save and stage the job work tree under one repository lock. Return (saved commit, stage, names left out) or None."""
     found = tree_repository(directory, task, project)
     if not found:
         return None
     target, repository = found
     with repository_lock(directory, repository):
-        saved = save_locked(target, repository, task, message, require_complete=True)
+        saved = save_locked(target, repository, task, message, require_complete=require_complete)
         if not saved:
             return None
         _, admin = git(target, 'rev-parse', '--absolute-git-dir')
@@ -218,7 +228,7 @@ def evict_tree(directory, task, project, message):
         stage = stage_for(target)
         os.rename(target, stage)
         shutil.rmtree(admin)
-    return saved, stage
+    return saved[0], stage, saved[1]
 
 
 def project_of(store, task):
@@ -279,21 +289,31 @@ def stage_for(path):
 
 
 def roots(directory):
-    return [Path(directory) / area for area in ('scratch', 'worktrees', ws.COW_FOLDER, 'results')]
+    """(area, folder) for the four job roots, and for the private tree maker's store when it has one apart from them."""
+    found = [(area, Path(directory) / area) for area in ('scratch', 'worktrees', ws.COW_FOLDER, 'results')]
+    maker = extension.optional('tree_maker')
+    store = maker and maker.trees_root()
+    if store and store.resolve() not in {root.resolve() for _, root in found}:
+        found.append((STORE, store.resolve()))
+    return [(area, root) for area, root in found if root.is_dir() and not root.is_symlink()]
 
 
-def folders(directory):
-    """(area, path) for each folder the one rule judges."""
-    found = []
-    for root in roots(directory):
-        if root.is_dir() and not root.is_symlink():
-            found.extend((root.name, path) for path in sorted(root.iterdir())
-                         if not path.name.startswith('.') and path.is_dir() and not path.is_symlink())
-    return found
+def listed_in(area, path):
+    """Whether the one rule judges path. In the store only job trees count: its other entries have other owners."""
+    if path.name.startswith('.') or path.is_symlink():
+        return False
+    if area == STORE:
+        return path.is_dir() and re.fullmatch(r'task-[0-9]+(-.+)?', path.name) is not None
+    return path.is_dir() or path.is_file()
+
+
+def entries(directory):
+    """(area, path) for each entry the one rule judges."""
+    return [(area, path) for area, root in roots(directory) for path in sorted(root.iterdir()) if listed_in(area, path)]
 
 
 def stages(directory):
-    return [path for root in roots(directory) if root.is_dir() and not root.is_symlink()
+    return [path for _, root in roots(directory)
             for path in sorted(root.iterdir()) if path.name.startswith(STAGE) and not path.is_symlink()]
 
 
@@ -308,30 +328,286 @@ def live_work(store, task_id):
     return 'wait %d is armed' % row['id'] if row else None
 
 
-def holders(store, task_id, folder):
-    """The refs of live jobs other than task_id that name folder or a path inside it."""
-    return [(row['task'], row['ref']) for row in store.db.execute(
-        "SELECT DISTINCT r.task,rtrim(r.ref,'/') AS ref FROM task_refs r JOIN tasks t ON t.id=r.task WHERE t.status IN " + HOLDERS +
-        " AND r.task!=? AND (rtrim(r.ref,'/')=? OR substr(r.ref,1,?)=?) ORDER BY r.task,ref",
-        (task_id, folder, len(folder) + 1, folder + '/'))]
+def holder(store, task, folder, now):
+    """Why a live job other than task keeps folder, or None. A ref expires IDLE_SECONDS after both its record and task's close."""
+    since = now - IDLE_SECONDS if settled(store, task, now) else 0
+    for row in store.db.execute(
+            "SELECT DISTINCT r.task,rtrim(r.ref,'/') AS ref FROM task_refs r JOIN tasks t ON t.id=r.task WHERE t.status IN "
+            + HOLDERS + " AND r.task!=? AND r.added>=? AND (rtrim(r.ref,'/')=? OR substr(r.ref,1,?)=?) ORDER BY r.task,ref",
+            (task['id'], since, folder, len(folder) + 1, folder + '/')):
+        if not (Path(row['ref']).parent.parent == Path('results') and retained_report(store.directory / row['ref'])):
+            return 'job %d references %s' % (row['task'], row['ref'])
 
 
-def unpushed_clone(root):
-    """The first Git clone under root that has a remote and a commit no remote holds, or that Git cannot read.
-    A linked worktree keeps its commits in its main repository, and a repository with no remote is local scratch data."""
-    for current, directories, _ in os.walk(root):
+def closed_at(store, task):
+    """When the job closed, never earlier than its last change: a chat close keeps an older stamp."""
+    closed = store.db.execute('SELECT MAX(closed) FROM task_iterations WHERE task=?', (task['id'],)).fetchone()[0]
+    return max(closed or 0, task['updated'])
+
+
+def settled(store, task, now):
+    """Whether the job closed IDLE_SECONDS or more before now, so its unpushed commits go to a bundle."""
+    return task['status'] in CLOSED and now - closed_at(store, task) >= IDLE_SECONDS
+
+
+def owner_of(store, area, path):
+    """(kind, job row) of an entry. kind is 'chat' for a chat's scratch folder, 'job' for a job's scratch or results
+    folder, 'recorded' for the tree tasks.worktree points into, 'other' for any other tree or loose file named for the
+    job, and None when nothing owns the entry."""
+    match = NAME.fullmatch(path.name)
+    if not match or match.group(4):
+        return ('chat' if match and area == 'scratch' and path.is_dir() else None), None
+    task = store.task_get(int(match.group(2)))
+    if not task:
+        return None, None
+    if area in ('scratch', 'results') and path.is_dir():
+        return 'job', task
+    recorded = area != STORE and task['worktree'] and Path(task['worktree']).is_relative_to(path)
+    return ('recorded' if recorded else 'other'), task
+
+
+def newest(path):
+    """The newest lstat change of path and everything under it: content (mtime) or arrival by a move or copy (ctime).
+    The walk does not follow symbolic links."""
+    info = path.lstat()
+    latest = max(info.st_mtime, info.st_ctime)
+    for current, folders, files in os.walk(path, onerror=walk_error) if path.is_dir() else ():
+        for name in folders + files:
+            info = os.lstat(os.path.join(current, name))
+            latest = max(latest, info.st_mtime, info.st_ctime)
+    return latest
+
+
+def walk_error(error):
+    raise error
+
+
+def readable(folder):
+    """Raise OSError unless this user can list each folder and open each file under folder. A symbolic link raises
+    too, because this check cannot follow it."""
+    for current, folders, files in os.walk(folder, onerror=walk_error):
+        for name in folders + files:
+            os.close(os.open(os.path.join(current, name), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW))
+
+
+def _open_owned_dir(parent_fd, name, flags, uid, device=None, info=None):
+    info = info if info is not None else os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or (device is not None and info.st_dev != device):
+        return None
+    if info.st_uid == uid and info.st_mode & 0o700 != 0o700:
+        host_os.chmod_nofollow(name, stat.S_IMODE(info.st_mode) | 0o700, parent_fd, stat.S_ISDIR,
+                               (info.st_dev, info.st_ino, uid))
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        current = os.fstat(fd)
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise OSError('Directory changed during permission restore')
+        with os.scandir(fd) as items:
+            names = iter([entry.name for entry in items])
+        return fd, names, current.st_dev
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def unlock_owned(root):
+    """Restore owner read/write/search on owned folders and owner read on owned regular files under root.
+    Walks through no-follow directory descriptors on one device, never crosses symbolic links, and leaves
+    entries owned by other users untouched."""
+    root = Path(root)
+    uid = os.geteuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(str(root.parent), flags)
+    stack = []
+    try:
+        opened = _open_owned_dir(parent, root.name, flags, uid)
+        if opened is None:
+            return
+        stack.append(opened[:2])
+        device = opened[2]
+        while stack:
+            fd, names = stack[-1]
+            name = next(names, None)
+            if name is None:
+                stack.pop()
+                os.close(fd)
+                continue
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode) or info.st_dev != device:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                child = _open_owned_dir(fd, name, flags, uid, device, info)
+                if child is not None:
+                    stack.append(child[:2])
+            elif stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_mode & 0o400 != 0o400:
+                host_os.chmod_nofollow(name, stat.S_IMODE(info.st_mode) | 0o400, fd, stat.S_ISREG,
+                                       (info.st_dev, info.st_ino, uid))
+    finally:
+        while stack:
+            fd, _ = stack.pop()
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(parent)
+
+
+def clone_env(store):
+    """The environment for Git in one clone: its own Git directory, no host or user configuration, plain messages."""
+    host = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+    return dict(host, GIT_DIR=str(store), GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_NOSYSTEM='1', LC_ALL='C')
+
+
+def borrowed(store, root):
+    """Check each borrowed store inside root once. After a Git failure an outside store could be temporarily
+    unavailable. Keep the clone instead of opening files outside the job to diagnose the failure."""
+    root = root.resolve()
+    pending = [(store / 'objects').resolve()]
+    seen = set(pending)
+    while pending:
+        objects = pending.pop()
+        try:
+            lines = [os.fsdecode(raw) for raw in (objects / 'info' / 'alternates').read_bytes().split(b'\n')]
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            if not line or line.startswith('#'):
+                continue
+            source = (objects / line).resolve()
+            if line.startswith('"') or not source.is_relative_to(root):
+                raise ValueError('%s borrows objects outside the job or uses a quoted path' % objects)
+            if source in seen:
+                continue
+            seen.add(source)
+            try:
+                source.stat()
+            except FileNotFoundError:
+                continue
+            readable(source)
+            pending.append(source)
+
+
+def broken(error, store):
+    """Only a fault in this Git directory can mark a clone unreadable."""
+    fault = BROKEN.match(str(error).rpartition('\n')[2])
+    return fault is not None and (not fault[1] or Path(fault[1]).resolve(strict=True).is_relative_to(store.resolve()))
+
+
+def git_store(clone):
+    """The Git directory of clone, or None. A linked worktree's is its folder in the main repository."""
+    store = clone / '.git'
+    if store.is_symlink():
+        return None
+    if store.is_file():
+        text = store.read_text(errors='replace')
+        if not text.startswith('gitdir: ') or '\0' in text:
+            return None
+        store = (clone / text[len('gitdir: '):].strip()).resolve()
+    return store if store.is_dir() else None
+
+
+def at_risk(store, tags):
+    """rev-list arguments for the commits that go with the clone of store: those no remote holds, and without tags none
+    that a tag reaches. A linked worktree's repository stays, so for it only the commits its HEAD reaches and no ref does."""
+    if (store / 'commondir').is_file():
+        return '--ignore-missing', 'HEAD', '--not', '--glob=refs/*'
+    return (*(() if tags else ('--exclude=refs/tags/*',)), '--all', '--not', '--remotes')
+
+
+def clones(root, tags):
+    """Yield (clone, Git directory, readable) for each Git repository under root that has a remote and holds a commit
+    no remote holds, or that Git cannot read, and for each linked worktree with commits at_risk. With tags, a commit
+    that only a tag reaches counts; without, tags are remote history. A repository with no remote is local scratch
+    data. Unreadable means one of the BROKEN faults in a Git directory this user can read in full, with all borrowed
+    stores inside root. Any other Git failure raises, and so does any failure in a linked worktree or an unlistable folder."""
+    found = []
+    for current, directories, _ in os.walk(root, onerror=walk_error):
         current = Path(current)
         directories[:] = sorted(name for name in directories
                                 if name not in ('.git', 'node_modules') and not (current / name).is_symlink())
-        if not (current / '.git').is_dir() or (current / '.git').is_symlink():
+        store = git_store(current)
+        if store:
+            found.append((current, store))
+    for clone, store in found:
+        env = clone_env(store)
+        linked = (store / 'commondir').is_file()
+        if (store / 'refs').is_dir():
+            readable(store / 'refs')
+        try:
+            if not (linked or git(clone, 'remote', env=env)[1]):
+                continue
+            commit = git(clone, 'rev-list', '-1', *at_risk(store, tags), env=env)[1]
+        except RuntimeError as error:
+            if linked or not broken(error, store):
+                raise
+            readable(store)
+            borrowed(store, root)
+            try:
+                commit = git(clone, 'rev-list', '-1', '--ignore-missing', *at_risk(store, tags), env=env)[1]
+            except RuntimeError as retry:
+                if not broken(retry, store):
+                    raise
+                commit = ''
+            if not commit:
+                yield clone, store, False
+                continue
+        if commit:
+            yield clone, store, True
+
+
+def fsync(path):
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def bundle(clone, store, folder, label):
+    """Write the commits of clone at_risk to a bundle in folder and return its name. Git verifies the draft and reads
+    its pack back against the repository's objects before the draft gets its name, so a named bundle is complete."""
+    env = clone_env(store)
+    _, shared = git(clone, 'rev-parse', '--git-path', 'objects', env=env)
+    with tempfile.TemporaryDirectory(prefix='.draft-', dir=folder) as temporary:
+        draft = Path(temporary) / 'draft.bundle'
+        git(clone, 'bundle', 'create', '-q', draft, '--ignore-missing', *at_risk(store, True), env=env)
+        try:
+            git(clone, 'bundle', 'verify', '-q', draft, env=env)
+        except RuntimeError as error:
+            if DISCONNECTED not in str(error):
+                raise
+            draft.unlink()
+            fallback = ('HEAD',) if (store / 'commondir').is_file() else ('--exclude=refs/remotes/*', '--all')
+            git(clone, 'bundle', 'create', '-q', draft, '--ignore-missing', *fallback, env=env)
+            git(clone, 'bundle', 'verify', '-q', draft, env=env)
+        objects = Path(temporary) / 'objects'
+        objects.mkdir()
+        _, heads = git(clone, 'bundle', 'unbundle', draft, env=dict(
+            env, GIT_OBJECT_DIRECTORY=str(objects), GIT_ALTERNATE_OBJECT_DIRECTORIES=shared))
+        fsync(draft)
+        digest = hashlib.sha256((label + '\0' + heads).encode(errors='surrogateescape')).hexdigest()[:12]
+        name = '%s-%s.bundle' % (re.sub(r'[^A-Za-z0-9._-]+', '-', label)[-80:], digest)
+        os.replace(draft, folder / name)
+    fsync(folder)
+    return name
+
+
+def save_unpushed(directory, task_id, path):
+    """Bundle the unpushed commits of each clone under path into the job's results.
+    Return (bundle names, unreadable clones)."""
+    target = Path(directory) / 'results' / ('task-%d' % task_id) / UNPUSHED
+    names, unreadable = [], []
+    for clone, store, readable_clone in clones(path, tags=False):
+        label = str(clone.relative_to(path.parent.parent))
+        if not readable_clone:
+            unreadable.append(label)
             continue
-        code, remotes = git(current, 'remote', check=False)
-        if not code and not remotes:
-            continue
-        code, local = git(current, 'rev-list', '-1', '--all', '--not', '--remotes', check=False) if not code else (code, '')
-        if code or local:
-            return str(current.relative_to(root.parent))
-    return None
+        if target.resolve() != Path(directory).resolve() / 'results' / ('task-%d' % task_id) / UNPUSHED:
+            raise ValueError('%s does not resolve inside the job results' % target)
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        names.append(bundle(clone, store, target, label))
+    return names, unreadable
 
 
 def nested_git(root):
@@ -349,71 +625,73 @@ def nested_git(root):
     return None
 
 
-def results_bulk(path):
-    """Return the entries to stage, or None when the whole folder can go."""
-    kept, bulk = False, []
-    for entry in path.iterdir():
-        if entry.name.lower().endswith('.md'):
-            info = entry.lstat()
-            if stat.S_ISREG(info.st_mode) and info.st_size <= REPORT_LIMIT:
-                kept = True
-                continue
-        bulk.append(entry)
-    return bulk if kept else None
+def retained_report(entry):
+    """Whether entry is a report that stays: a regular Markdown file of at most REPORT_LIMIT."""
+    return entry.name.lower().endswith('.md') and not os.path.islink(entry) and os.path.isfile(entry) and os.path.getsize(entry) <= REPORT_LIMIT
+
+
+def results_bulk(path, now):
+    """Return the entries to stage, or None when the whole folder can go. Retained reports stay,
+    and so do bundles of unpushed commits for IDLE_SECONDS after Torii last wrote one."""
+    bundles = path / UNPUSHED
+    fresh = not bundles.is_symlink() and bundles.is_dir() and now - bundles.stat().st_mtime < IDLE_SECONDS
+    entries = list(path.iterdir())
+    bulk = [entry for entry in entries if not (retained_report(entry) or fresh and entry == bundles)]
+    return bulk if len(bulk) < len(entries) else None
 
 
 async def judge(store, area, path, now):
-    """One row of the report: the folder, its owner, `delete` or `keep`, and the reason."""
-    match = NAME.fullmatch(path.name)
-    relative = str(path.relative_to(store.directory))
+    """One row of the report: the entry, its owner, `delete` or `keep`, and the reason."""
+    kind, task = owner_of(store, area, path)
+    relative = str(path.relative_to(store.directory)) if path.is_relative_to(store.directory) else str(path)
     row = dict(path=relative, owner=None, verdict='keep')
-    if not match:
-        return dict(row, reason='no owner record names this folder')
-    kind, number, suffix = (match.group(1), match.group(2), match.group(3)) if match.group(1) else (match.group(4), match.group(5), None)
-    if kind == 'topic':
-        row['owner'] = 'chat ' + number
-        if area != 'scratch':
-            return dict(row, reason='no owner record names this folder')
+    if retained_report(path):
+        return dict(row, reason='a loose Markdown report stays')
+    if kind is None:
+        age = max(0, now - await asyncio.to_thread(newest, path))
+        return dict(row, verdict='delete' if age >= ORPHAN_SECONDS else 'keep',
+                    reason='no owner, changed %d days ago' % (age // 86400))
+    if kind == 'chat':
+        chat = path.name.partition('-')[2]
+        row['owner'] = 'chat ' + chat
         open_job = store.db.execute('SELECT id FROM tasks WHERE topic=? AND status IN ' + HOLDERS + ' LIMIT 1',
-                                    (number,)).fetchone()
+                                    (chat,)).fetchone()
         if open_job:
             return dict(row, reason='job %d of the chat is open' % open_job['id'])
         return dict(row, verdict='delete', reason='the chat has no open job')
-    task = store.task_get(int(number))
-    row['owner'] = 'job %s' % number
-    if not task:
-        return dict(row, reason='no job record')
-    if area == 'scratch' or area == 'worktrees' and suffix:
+    row['owner'] = 'job %d' % task['id']
+    if area == 'scratch' and kind == 'job':
         live = live_work(store, task['id'])
         if live:
             return dict(row, reason=live)
-        named = holders(store, task['id'], relative)
+        named = holder(store, task, relative, now)
         if named:
-            return dict(row, reason='job %d references %s' % named[0])
-        clone = await asyncio.to_thread(unpushed_clone, path)
-        if clone:
-            return dict(row, reason='%s has commits on no remote' % clone)
+            return dict(row, reason=named)
+        if not settled(store, task, now):
+            found = await asyncio.to_thread(lambda: next(clones(path, tags=True), None))
+            if found:
+                return dict(row, reason='%s has commits on no remote' % found[0].relative_to(path.parent))
         return dict(row, verdict='delete', reason='the job has no live work')
-    if area == 'results':
+    if area == 'results' and kind == 'job':
         if task['status'] not in CLOSED:
             return dict(row, reason='the job is ' + task['status'])
-        closed = store.db.execute('SELECT MAX(closed) FROM task_iterations WHERE task=?', (task['id'],)).fetchone()[0]
-        closed = closed or task['updated']
+        closed = closed_at(store, task)
         if now - closed < RESULTS_SECONDS:
             return dict(row, reason='closed %d days ago' % ((now - closed) // 86400))
-        if results_bulk(path) == []:
+        if results_bulk(path, now) == []:
             return dict(row, reason='only retained Markdown reports remain')
-        named = holders(store, task['id'], relative)
-        if named:
-            return dict(row, reason='job %d references %s' % named[0])
+        held = holder(store, task, relative, now) or live_work(store, task['id'])
+        if held:
+            return dict(row, reason=held)
+        return dict(row, verdict='delete', reason='closed %d days ago' % ((now - closed) // 86400))
+    if kind == 'other':
         live = live_work(store, task['id'])
         if live:
             return dict(row, reason=live)
-        return dict(row, verdict='delete', reason='closed %d days ago' % ((now - closed) // 86400))
-    if suffix:
-        return dict(row, reason='no owner record names this folder')
-    if not task['worktree'] or not Path(task['worktree']).is_relative_to(path):
-        return dict(row, reason="not the job's recorded tree")
+        if task['status'] not in CLOSED:
+            return dict(row, reason='the job is ' + task['status'])
+        return dict(row, verdict='delete' if settled(store, task, now) else 'keep',
+                    reason='closed %d h ago' % ((now - closed_at(store, task)) // 3600))
     if task['status'] == 'open':
         live = live_work(store, task['id'])
         if live:
@@ -427,8 +705,8 @@ async def judge(store, area, path, now):
 
 
 async def remove(store, area, path, row, now):
-    """Judge the folder again under the job's spawn lock, then move it to a stage and delete it.
-    A job work tree is saved and moved under the repository lock."""
+    """Judge the entry again under the job's spawn lock, then move it to a stage and delete it.
+    A job's recorded tree is saved and moved under the repository lock."""
     from .records_journal import storage_bytes
     match = NAME.fullmatch(path.name)
     task_id = int(match.group(2)) if match and match.group(1) else None
@@ -439,27 +717,34 @@ async def remove(store, area, path, row, now):
         if again['verdict'] != 'delete':
             row.update(again)
             return False
-        if area == 'results':
-            if await asyncio.to_thread(host_os.open_paths, path):
-                row.update(verdict='keep', reason='a live process uses the results')
-                return False
-            bulk = results_bulk(path)
+        if await asyncio.to_thread(host_os.open_paths, path):
+            row.update(verdict='keep', reason='a live process uses it')
+            return False
+        kind, task = owner_of(store, area, path)
+        if not path.is_dir():
+            bulk = [path]
+        elif area == 'results':
+            bulk = results_bulk(path, now)
             if bulk == []:
                 row.update(verdict='keep', reason='only retained Markdown reports remain')
                 return False
-        if area in ('worktrees', ws.COW_FOLDER):
+        done = task is not None and settled(store, task, now)
+        if done and area != 'results' and path.is_dir():
+            await asyncio.to_thread(unlock_owned, path)
+            row['bundles'], row['unreadable'] = await asyncio.to_thread(save_unpushed, store.directory, task['id'], path)
+        elif kind == 'recorded':
             nested = await asyncio.to_thread(nested_git, path)
             if nested is not None:
                 row.update(verdict='keep', reason='nested Git repository at %s' % nested)
                 return False
-        if area in ('worktrees', ws.COW_FOLDER) and not match.group(3):
-            task = store.task_get(task_id)
+        if kind == 'recorded':
             moved = await asyncio.to_thread(evict_tree, store.directory, task, project_of(store, task),
-                                            'torii save job %s.%s before eviction' % (task['number'], task['iteration']))
+                                            'torii save job %s.%s before eviction' % (task['number'], task['iteration']),
+                                            not done)
             if not moved:
                 row.update(verdict='keep', reason='not a job work tree')
                 return False
-            row['saved'], stage = moved
+            row['saved'], stage, row['left_out'] = moved
         else:
             stage = stage_for(path)
             if bulk is None:
@@ -470,12 +755,20 @@ async def remove(store, area, path, row, now):
                     os.rename(entry, stage / entry.name)
     row['bytes'] = await asyncio.to_thread(storage_bytes, stage)
     await ws.delete_tree(stage, paced=True)
-    if task_id is not None:
+    if task is not None:
         subject = ('bulk from ' if bulk is not None else '') + row['path']
         with store.transaction():
-            store.task_note(task_id, 'Cleanup deleted %s (%d bytes): %s.' % (subject, row['bytes'] or 0, row['reason'])
-                            + (' Saved at %s.' % row['saved'] if row.get('saved') else ''))
+            store.task_note(task['id'], 'Cleanup deleted %s (%d bytes): %s.' % (subject, row['bytes'] or 0, row['reason'])
+                            + (' Saved at %s.' % row['saved'] if row.get('saved') else '')
+                            + (' Left out: %s.' % listed(row['left_out']) if row.get('left_out') else '')
+                            + (' Saved unpushed commits in results/task-%d/%s: %s.' % (task['id'], UNPUSHED, listed(row['bundles']))
+                               if row.get('bundles') else '')
+                            + (' Git could not read %s.' % listed(row['unreadable']) if row.get('unreadable') else ''))
     return True
+
+
+def listed(names):
+    return ', '.join(names[:5]) + (' and %d more' % (len(names) - 5) if len(names) > 5 else '')
 
 
 async def restore(store, task_id, target):
@@ -554,8 +847,8 @@ async def sweep(store, now=None):
 
 
 async def sweep_locked(store, now):
-    """Record live results text refs, apply the one rule to each job folder and write what the pass did to
-    cleanup-report.json. A pass stops starting folders after BUDGET or LIMIT and resumes after the last one."""
+    """Record live results text refs, apply the one rule to each entry and write what the pass did to
+    cleanup-report.json. A pass stops starting entries after BUDGET and resumes after the last one."""
     from . import sweeps
     from .records_journal import result_entries_in_thread
     for stage in await asyncio.to_thread(stages, store.directory):
@@ -579,21 +872,19 @@ async def sweep_locked(store, now):
         return str(item[1])
 
     cursor = store.get('cleanup_cursor', '')
-    items = await asyncio.to_thread(folders, store.directory)
+    items = await asyncio.to_thread(entries, store.directory)
     items = sorted((item for item in items if key(item) > cursor), key=key)
     started = time.time()
-    ran = await sweeps.arun(store, 'cleanup', items, one, key=key, deadline=deadline, limit=LIMIT)
+    ran = await sweeps.arun(store, 'cleanup', items, one, key=key, deadline=deadline)
     remaining = items[items.index(ran[-1]) + 1:] if ran else items
     skipped = sum(not sweeps.waiting(store, 'cleanup', key(item), started) for item in remaining)
-    hit_limit = len(ran) == LIMIT
     next_cursor = (key(ran[-1]) if ran else cursor) if skipped else ''
     totals = {}
     for row in rows:
         total = totals.setdefault('deleted' if row.get('deleted') else row['verdict'], {'folders': 0, 'bytes': 0})
         total['folders'] += 1
         total['bytes'] += row.get('bytes') or 0
-    report = dict(generated=now, cursor=cursor, totals=totals,
-                  skipped_for_time=0 if hit_limit else skipped, skipped_for_limit=skipped if hit_limit else 0,
+    report = dict(generated=now, cursor=cursor, totals=totals, skipped_for_time=skipped,
                   rows=sorted(rows, key=lambda row: (row['verdict'], -(row.get('bytes') or 0), row['path'])))
     temporary = report_path(store).with_name('cleanup-report.json.tmp')
     temporary.write_text(json.dumps(report, indent=1))

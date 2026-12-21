@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from coordinator import host_os
-from coordinator import control_api, mcp, reactions, topics
+from coordinator import control_api, mcp, reactions, rich_reports, topics
 from coordinator.__main__ import calling_app, ctl, parser
 from coordinator.service import Service
 from coordinator.session import message_tag
@@ -70,6 +70,10 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
     def outbox(self):
         return [dict(row) for row in self.store.db.execute('SELECT * FROM outbox ORDER BY id')]
 
+    def enable_event_notes(self, enabled=True):
+        with self.store.db:
+            self.store.put('event_notes', enabled)
+
     def audits(self):
         return [dict(row) for row in self.store.db.execute('SELECT * FROM cli_calls ORDER BY id')]
 
@@ -112,9 +116,47 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
         event, = self.store.messages_pending()
         self.assertEqual((event['topic'], event['text'], event['from_name']),
                          (target, 'Act now', 'Research coordinator'))
+        self.assertEqual(self.outbox(), [])
+        toggle_on = {'method': 'tools/call', 'params': {'name': 'events_notes', 'arguments': {'enabled': True}}}
+        self.assertFalse(mcp.dispatch(self.store, toggle_on, topic=TOPIC)['isError'])
+        self.assertFalse(mcp.dispatch(self.store, request, topic=TOPIC)['isError'])
         note, = self.outbox()
         self.assertEqual((note['topic'], note['text']), (target, '🤖 Research coordinator\nAct now'))
+        toggle_off = {'method': 'tools/call', 'params': {'name': 'events_notes', 'arguments': {'enabled': False}}}
+        self.assertFalse(mcp.dispatch(self.store, toggle_off, topic=TOPIC)['isError'])
+        self.assertFalse(mcp.dispatch(self.store, request, topic=TOPIC)['isError'])
+        self.assertEqual(len(self.store.messages_pending()), 3)
+        self.assertEqual(len(self.outbox()), 1)
         self.assertIsNone(self.note(name=None)['from_name'])
+
+    def test_event_notes_default_hidden_and_cli_toggle_preserves_delivery(self):
+        from coordinator.records_documents import DURABLE_SETTINGS, config_snapshot
+        self.assertIn('event_notes', DURABLE_SETTINGS)
+        self.assertIs(control_api.call(self.store, 'settings.get').data['event_notes'], False)
+        self.assertIn('Event notes: off', control_api.call(self.store, 'settings.show', {'topic': TOPIC}).text)
+        hidden = self.note(text='Silent default', name='Research Bot')
+        self.assertEqual((hidden['kind'], hidden['text'], hidden['from_name']),
+                         ('event', 'Silent default', 'Research Bot'))
+        self.assertEqual(self.outbox(), [])
+        enabled = self.cli('events.notes', ['enabled=true'])
+        self.assertEqual(enabled.returncode, 0, enabled.stderr + enabled.stdout)
+        self.assertIs(control_api.call(self.store, 'settings.get').data['event_notes'], True)
+        self.assertIn('Event notes: on', control_api.call(self.store, 'settings.show', {'topic': TOPIC}).text)
+        self.assertIs(config_snapshot(self.store)[0]['event_notes'], True)
+        shown = self.note(text='Visible echo', name='Research Bot')
+        self.assertEqual(shown['text'], 'Visible echo')
+        note, = self.outbox()
+        self.assertEqual((note['kind'], note['text']), ('local-note', '🤖 Research Bot\nVisible echo'))
+        self.store.message_event(TOPIC, 'No preview', from_name='Research Bot', preview=False)
+        self.assertEqual(len(self.outbox()), 1)
+        disabled = self.cli('events.notes', ['enabled=false'])
+        self.assertEqual(disabled.returncode, 0, disabled.stderr + disabled.stdout)
+        self.assertIs(control_api.call(self.store, 'settings.get').data['event_notes'], False)
+        self.assertIn('Event notes: off', control_api.call(self.store, 'settings.show', {'topic': TOPIC}).text)
+        silent_again = self.note(text='Silent again', name='Research Bot')
+        self.assertEqual(silent_again['text'], 'Silent again')
+        self.assertEqual(len(self.store.messages_pending()), 4)
+        self.assertEqual(len(self.outbox()), 1)
 
     async def test_worker_event_attribution_and_delivery(self):
         task = self.store.task_create(TOPIC, 'Build', worktree=str(self.root))
@@ -192,6 +234,7 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.audits(), [])
 
     async def test_named_event_queues_exactly_one_silent_expandable_note(self):
+        self.enable_event_notes()
         text = '<b>Literal</b> **text** 🤖\n' + 'word ' * 400
         event = self.note(text=text, name='<Bot> 🤖')
         self.assertEqual(len(self.outbox()), 1)
@@ -213,16 +256,18 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
         api.call.assert_awaited_once()
         method, = api.call.call_args.args
         sent = api.call.call_args.kwargs
-        self.assertEqual(method, 'sendMessage')
-        self.assertEqual(sent, {'chat_id': -10042, 'message_thread_id': 4, 'text': row['text'],
-                                'disable_notification': True,
-                                'entities': [{'type': 'expandable_blockquote',
-                                              'offset': len((marker + '\n').encode('utf-16-le')) // 2,
-                                              'length': len(quote.encode('utf-16-le')) // 2}]})
+        self.assertEqual(method, 'sendRichMessage')
+        summary = '🤖 <Bot> 🤖 · <b>Literal</b> **…'
+        self.assertEqual(sent, {'chat_id': -10042, 'message_thread_id': 4, 'disable_notification': True,
+                                'rich_message': {'blocks': [{'type': 'details', 'summary': summary, 'blocks': [
+                                    {'type': 'expandable_blockquote',
+                                     'blocks': [{'type': 'paragraph', 'text': quote.strip()}]}]}]}})
+        self.assertLessEqual(rich_reports.columns(summary), rich_reports.SUMMARY_COLUMNS)
         self.assertEqual(self.store.messages_pending(), before)
         self.assertEqual(service.feed_tasks, {})
 
     def test_named_event_and_outbox_roll_back_together(self):
+        self.enable_event_notes()
         self.store.db.execute("""CREATE TRIGGER refuse_note BEFORE INSERT ON outbox
             WHEN NEW.kind='local-note' BEGIN SELECT RAISE(ABORT,'note failure'); END""")
         self.store.db.commit()
@@ -233,6 +278,7 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.audits()[-1]['state'], 'failed')
 
     async def test_local_note_never_counts_as_reply_or_reaction_or_receipt(self):
+        self.enable_event_notes()
         owner = self.store.message_save(TOPIC, 'owner', 'Check it', telegram_message=10)
         self.note()
         reactions.handed_off(self.store, owner['id'])
@@ -263,6 +309,7 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(window(self.store, TOPIC, 100), [])
 
     def test_closing_and_closed_chats_never_queue_or_deliver_a_note(self):
+        self.enable_event_notes()
         for state in ('closing', 'closed', 'deleted'):
             with self.subTest(state=state):
                 with self.store.db:
@@ -323,6 +370,7 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.audits(), rows)
 
     def test_cli_audit_stays_bounded_with_concurrent_calls(self):
+        self.enable_event_notes()
         with self.store.db:
             self.store.db.executemany('INSERT INTO cli_calls(created,op,state) VALUES (1,?,?)',
                                       [('events.post', 'done')] * CLI_CALL_LIMIT)
@@ -362,6 +410,7 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('PRIVATE_PARAMETER_SENTINEL', json.dumps(record))
 
     def test_bad_parent_argv0_never_breaks_named_or_unnamed_events(self):
+        self.enable_event_notes()
         for name in (None, 'Research Bot'):
             with self.subTest(name=name):
                 args = self.command + (['--from', name] if name else [])
@@ -385,6 +434,7 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calling_app(), 'ボ\ufffd')
 
     def test_audit_failure_keeps_call_result_and_committed_event_and_note(self):
+        self.enable_event_notes()
         args = parser().parse_args(['ctl', 'call', '--from', 'Research Bot', 'events.post',
                                     'topic=' + TOPIC, 'text=Store once'])
         actual_call = control_api.call
@@ -455,14 +505,17 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record['process'], Path(node).name)
 
     async def test_local_note_400_retries_plain_silent_and_delivers_once(self):
+        self.enable_event_notes()
         self.note()
         row = self.store.pending_delivery()
         api = object.__new__(Telegram)
-        api.call = AsyncMock(side_effect=[TelegramError(400), {'message_id': 99}])
+        api.call = AsyncMock(side_effect=[TelegramError(400), TelegramError(400), {'message_id': 99}])
         service = Service(self.store, api, None, self.root)
         self.assertTrue(await service.deliver_once())
-        self.assertEqual(api.call.await_count, 2)
-        first, retry = api.call.await_args_list
+        self.assertEqual(api.call.await_count, 3)
+        rich, first, retry = api.call.await_args_list
+        self.assertEqual(rich.args, ('sendRichMessage',))
+        self.assertTrue(rich.kwargs['disable_notification'])
         self.assertEqual(first.args, ('sendMessage',))
         self.assertEqual(retry.args, ('sendMessage',))
         self.assertIn('entities', first.kwargs)
@@ -473,7 +526,8 @@ class LocalBotNameTests(unittest.IsolatedAsyncioTestCase):
         delivered, = self.outbox()
         self.assertEqual((delivered['delivered'], delivered['telegram_message'], delivered['attempts']), (1, 99, 0))
         self.assertEqual(len(self.store.messages_pending()), 1)
-        for errors in ([TelegramError(403)], [TelegramError(400), TelegramError(400)]):
+        for errors in ([TelegramError(403)], [TelegramError(400, description='message thread not found')],
+                       [TelegramError(400), TelegramError(400), TelegramError(400)]):
             api.call = AsyncMock(side_effect=errors)
             with self.subTest(codes=[error.code for error in errors]), self.assertRaises(TelegramError):
                 await api.send(row)

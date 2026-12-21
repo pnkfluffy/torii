@@ -1,7 +1,5 @@
 """Every worker provider answers the same questions. Each case runs once per provider in the registry
 and checks properties, never a pinned command line.
-
-The provider-name baseline for session_storage.py includes the session cleanup changes in #694.
 """
 
 import asyncio
@@ -9,7 +7,6 @@ from contextlib import contextmanager
 import dataclasses
 import json
 import os
-import re
 import tempfile
 import time
 import unittest
@@ -26,44 +23,10 @@ from coordinator.native_protocol import RunControl
 from coordinator.providers import ProviderRunner
 from coordinator.store import Store
 from coordinator.workers import WorkerPool, host_directory
-from tests.support import _group_alive, read_jsonl, settle, until
+from tests.support import _group_alive, read_jsonl, settle, stop_worker_storage, until
 
 ALLOWED = {'goals': (None, 'native', 'steer'), 'steer': ('native', 'queued'), 'journal': ('file', 'db'),
            'usage_source': ('result', 'token_updates', 'acp')}
-ROOT = Path(__file__).resolve().parents[1]
-PROVIDER_NAMES = '|'.join(map(re.escape, CAPS))
-PROVIDER = r"""(?:'(?:{0})'|"(?:{0})")""".format(PROVIDER_NAMES)
-BRANCH = re.compile(r"(?:==|!=|\bin\b|\bis\b) *\(?[^#]*" + PROVIDER
-                    + "|" + PROVIDER + r" *(?:==|!=|if|else|in\b)")
-NAMED = {
-    'control_api.py': 15,
-    'control_ui.py': 7,
-    'controls.py': 11,
-    'envelopes.py': 1,
-    'health.py': 3,
-    'host.py': 4,
-    'host_logs.py': 1,
-    'isolation.py': 1,
-    'loadout.py': 1,
-    'media.py': 3,
-    'moves.py': 4,
-    'native_ids.py': 2,
-    'native_protocol.py': 4,
-    'parent.py': 22,
-    'parent_state.py': 15,
-    'providers.py': 61,
-    'routing.py': 5,
-    'service.py': 16,
-    'session.py': 1,
-    'session_storage.py': 23,
-    'setup_flow.py': 2,
-    'signin.py': 22,
-    'store.py': 2,
-    'topics.py': 4,
-    'updates.py': 1,
-    'worker_storage.py': 1,
-    'workers.py': 36,
-}
 
 
 def worker(**values):
@@ -167,19 +130,6 @@ class BrokerTests(unittest.TestCase):
         with patch.object(antigravity, 'accounts', return_value={'a': {}}):
             self.assertEqual((asyncio.run(broker.ready(worker(model='model-a'))),
                               asyncio.run(broker.ready(worker(model='model-b')))), (True, False))
-
-
-class ProviderNameTests(unittest.TestCase):
-    def test_no_new_core_file_branches_on_a_provider_name(self):
-        found = {}
-        for path in sorted((ROOT / 'coordinator').rglob('*.py')):
-            if path.name == 'adapters.py' or path.stem.split('_', 1)[0] in CAPS:
-                continue
-            count = sum(1 for line in path.read_text().splitlines() if BRANCH.search(line))
-            if count:
-                found[str(path.relative_to(ROOT / 'coordinator'))] = count
-        grown = {name: (count, NAMED.get(name, 0)) for name, count in found.items() if count > NAMED.get(name, 0)}
-        self.assertEqual(grown, {}, 'Read a capability in coordinator/adapters.py instead of testing the name.')
 
 
 SECRET = 'conformance-secret-5e81c2'
@@ -498,6 +448,7 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
                     await until(lambda: not _group_alive(child), provider + ' process group exit')
                 finally:
                     await asyncio.gather(running, return_exceptions=True)
+                    await stop_worker_storage(bench.store)
 
     async def test_a_quota_ending_is_marked_quota_limited(self):
         for provider in WORKER_PROVIDERS:

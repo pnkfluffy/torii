@@ -4,10 +4,13 @@ from contextlib import redirect_stdout
 from io import StringIO
 import itertools
 import json
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -17,41 +20,53 @@ from coordinator.controls import handle_control
 from coordinator.extension import available
 from coordinator.service import Service
 from coordinator.store import Store
+from tests.mcp_authority_support import grant
+from tests.support import owner_request
 
 
 CLOSING_CHAT_REFUSAL = 'This chat is closing or closed.'
 class ControlApiTests(unittest.TestCase):
     def test_spawn_refuses_pending_steer(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        first = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'First', 'work': 'dev'})
+        first = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'First', 'work': 'dev',
+                                            'kind': 'general', 'message': owner_request(self.store, task['id'])})
         steer = self.call('workers.steer', {'worker': first.data['worker'], 'prompt': 'Continue'})
         self.assertTrue(steer.ok, steer.text)
-        duplicate = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'First', 'work': 'dev'})
+        duplicate = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'First', 'work': 'dev',
+                                                'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertTrue(duplicate.ok, duplicate.text)
         self.assertTrue(duplicate.data['existing'])
-        result = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Second', 'work': 'dev'})
+        result = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Second', 'work': 'dev',
+                                             'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertFalse(result.ok)
         self.assertIn('steer', result.text.lower())
         other = self.store.task_create('1:2', 'Other', worktree=self.temp.name)
-        self.assertTrue(self.call('workers.spawn', {'task': other['id'], 'provider': 'codex', 'prompt': 'Other'}).ok)
+        self.assertTrue(self.call('workers.spawn', {'task': other['id'], 'provider': 'codex', 'prompt': 'Other',
+                                                    'kind': 'general', 'message': owner_request(self.store, other['id'])}).ok)
         self.store.service_request_settle(steer.data['request'], 'done', {})
-        self.assertTrue(self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'After'}).ok)
+        self.assertTrue(self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'After',
+                                                    'kind': 'general', 'message': owner_request(self.store, task['id'])}).ok)
 
     def test_pending_steer_only_blocks_dev_spawn_for_dev_worker(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        research = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Research'})
+        research = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Research',
+                                               'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.call('workers.steer', {'worker': research.data['worker'], 'prompt': 'Continue'})
-        dev = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build', 'work': 'dev'})
+        dev = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build', 'work': 'dev',
+                                          'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertTrue(dev.ok, dev.text)
         self.call('workers.steer', {'worker': dev.data['worker'], 'prompt': 'Continue'})
-        result = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'More research'})
+        result = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'More research',
+                                             'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertTrue(result.ok, result.text)
 
     def test_spawn_reports_shared_worktree_queue(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        first = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'First', 'work': 'dev'})
+        first = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'First', 'work': 'dev',
+                                            'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.store.db.execute("UPDATE workers SET status='running' WHERE id=?", (first.data['worker'],))
-        result = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Second', 'work': 'dev'})
+        result = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Second', 'work': 'dev',
+                                             'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertTrue(result.ok, result.text)
         self.assertIn(str(first.data['worker']), result.text)
         self.assertIn('worktree', result.text.lower())
@@ -282,8 +297,8 @@ class ControlApiTests(unittest.TestCase):
         self.store.enqueue_report('1:2', 'Existing queued note.')
         self.store.service_request('workers.stop', {'worker': 123})
         cases = [('claude', 'gpt-6-luna', 'Send a Claude model with provider=claude, for example claude-opus-5-5.'),
-                 ('codex', 'claude-opus-5-5', 'Send a ChatGPT model with provider=codex, for example gpt-6.2-sol.'),
-                 ('codex', 'opus', 'Send a ChatGPT model with provider=codex, for example gpt-6.2-sol.')]
+                 ('codex', 'claude-opus-5-5', 'Send a ChatGPT model with provider=codex, for example gpt-6.3-astra.'),
+                 ('codex', 'opus', 'Send a ChatGPT model with provider=codex, for example gpt-6.3-astra.')]
         for source in ('cli', 'mcp'):
             for provider, model, text in cases:
                 with self.subTest(source=source, provider=provider, model=model):
@@ -369,12 +384,13 @@ class ControlApiTests(unittest.TestCase):
         two = CoordinatorSession.write_mcp_config(self.store, '-10042:3')
         self.assertNotEqual(one, two)
         for config, topic in ((one, '-10042:2'), (two, '-10042:3')):
+            authority = grant(self.store, 'coordinator:' + topic)
             values = CodexCoordinatorSession.overrides(self.store, topic)
             codex_args = next(json.loads(value.split('=', 1)[1]) for value in values
                               if value.startswith('mcp_servers.torii.args='))
             for args in (json.loads(config.read_text())['mcpServers']['torii']['args'], codex_args):
                 with self.subTest(topic=topic, args=args):
-                    completed = subprocess.run([sys.executable, *args],
+                    completed = subprocess.run([sys.executable, *args], env=dict(os.environ, **authority),
                         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30,
                         input=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}) + '\n')
                     self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -475,6 +491,53 @@ class ControlApiTests(unittest.TestCase):
         with self.store.db:
             return control_api.call(self.store, op, params or {}, topic='1:2')
 
+    def test_a_parent_send_is_decided_against_a_stop_in_its_write_transaction(self):
+        from coordinator import parent_replies, stream_stops
+        owner = self.store.message_save('1:2', 'owner', 'Go', telegram_message=70)['id']
+        with self.store.db:
+            self.store.put('coordinator:1:2_host', {'id': 'h1'})
+            self.store.db.execute("INSERT INTO parent_reply_turns(host,turn,provider,topic,outbox_start,messages) "
+                                  "VALUES ('h1','t1','codex','1:2',0,'[]'),('h1','t2','codex','1:2',0,'[]')")
+            for handle, turn in (('a' * 32, 't1'), ('b' * 32, 't2')):
+                self.store.db.execute("INSERT INTO parent_streams(turn_id,host,turn,session_key,provider,topic,chat,thread,"
+                                      "members,created,updated) VALUES (?,'h1',?,'coordinator:1:2','codex','1:2',1,2,?,1,1)",
+                                      (handle, turn, json.dumps([owner])))
+            self.store.db.execute("UPDATE parent_streams SET decision='sealed' WHERE turn='t2'")
+
+        def send(turn, source='mcp'):
+            with self.store.db:
+                return control_api.call(self.store, 'telegram.send', {'text': 'Report'}, topic='1:2', source=source,
+                                        caller='1:2', turn={'host': 'h1', 'turn': turn})
+        stream_stops.request(self.store, 'a' * 32, 'driver')
+        for turn in ('a' * 32, None):
+            refused = send(turn)
+            self.assertEqual((refused.ok, refused.text), (False, stream_stops.REFUSED))
+        self.assertTrue(send('b' * 32).ok)
+        self.assertTrue(send(None, source='cli').ok)
+        parent_replies.stopped(self.store, 'h1', 't1')
+        self.assertFalse(send('a' * 32).ok)
+        self.assertTrue(send(None).ok)
+        self.assertEqual([row[0] for row in self.store.db.execute('SELECT kind FROM outbox ORDER BY id')],
+                         ['report', 'report', 'stream-stop', 'report'])
+
+    def test_a_parent_report_of_the_active_turn_wins_over_a_later_stop(self):
+        from coordinator import stream_stops
+        owner = self.store.message_save('1:2', 'owner', 'Go', telegram_message=70)['id']
+        with self.store.db:
+            self.store.put('coordinator:1:2_host', {'id': 'h1'})
+            self.store.db.execute("INSERT INTO parent_reply_turns(host,turn,provider,topic,outbox_start,messages) "
+                                  "VALUES ('h1','t1','codex','1:2',0,'[]')")
+            self.store.db.execute("INSERT INTO parent_streams(turn_id,host,turn,session_key,provider,topic,chat,thread,"
+                                  "members,created,updated) VALUES (?,'h1','t1','coordinator:1:2','codex','1:2',1,2,?,1,1)",
+                                  ('a' * 32, json.dumps([owner])))
+        with self.store.db:
+            sent = control_api.call(self.store, 'telegram.send', {'text': 'Report'}, topic='1:2', source='mcp',
+                                    caller='1:2', turn={'host': 'h1', 'turn': 'a' * 32})
+        self.assertTrue(sent.ok, sent.text)
+        self.assertIsNone(stream_stops.request(self.store, 'a' * 32, 'driver'))
+        self.assertEqual(self.store.db.execute('SELECT decision FROM parent_streams').fetchone()[0], 'sealed')
+        self.assertEqual(self.store.db.execute('SELECT checked FROM parent_reply_turns').fetchone()[0], 0)
+
     def test_tasks_wait_refuses_removed_worker_fields(self):
         task = self.store.task_create('1:2', 'Build')
         for name, value in (('then_provider', 'codex'), ('then_prompt', 'Build'),
@@ -485,6 +548,25 @@ class ControlApiTests(unittest.TestCase):
                 self.assertIn(name, result.text)
         self.assertEqual(self.store.waits_list(), [])
         self.assertEqual(self.store.task_get(task['id'])['status'], 'open')
+
+    def test_tasks_wait_every_param_and_help(self):
+        op = control_api.find('tasks.wait')
+        self.assertEqual(op.params['every'], 'str?')
+        self.assertIn('every: repeat a chat-level time wait, such as 1h or 1d (5 min to 30 days); pending.cancel ends the series.',
+                      op.description)
+        armed = self.call('tasks.wait', {'topic': '1:2', 'kind': 'time', 'ask': 'Daily audit',
+                                         'at': '2030-01-01T00:05:00Z', 'every': '1d'})
+        self.assertTrue(armed.ok, armed.text)
+        self.assertEqual(armed.data['detail'], {
+            'at': '2030-01-01T00:05:00+00:00', 'every': 86400,
+            'anchor': '2030-01-01T00:05:00+00:00', 'series': armed.data['id']})
+        listed = self.call('pending.list', {'topic': '1:2'})
+        self.assertIn('Repeats every 1d, next 2030-01-01T00:05:00+00:00.', listed.text)
+        task = self.store.task_create('1:2', 'Build')
+        refused = self.call('tasks.wait', {'task': task['id'], 'kind': 'time', 'ask': 'Job repeat',
+                                           'at': '2030-01-01T00:05:00Z', 'every': '1d'})
+        self.assertFalse(refused.ok, refused.text)
+        self.assertEqual(refused.text, 'A recurring wait is chat-level: give topic, not task.')
 
     def test_stage_uses_server_time_and_keeps_repeats(self):
         task = self.store.task_create('1:2', 'Measure')
@@ -644,7 +726,8 @@ class ControlApiTests(unittest.TestCase):
             'account_redeem', 'accounts_claude_auto', 'settings_show', 'topics_list', 'topic_show', 'accounts_list', 'account_current',
             'account_show', 'policy_show', 'projects_list', 'problems_list', 'problems_summary', 'tasks_stale',
             'topic_create', 'topic_close', 'model_parent', 'policy_chat',
-            'tasks_wait', 'tasks_link', 'tasks_note', 'pending_list', 'pending_fire', 'pending_cancel', 'open_list', 'open_dismiss', 'events_post', 'decisions_search',
+            'tasks_wait', 'tasks_link', 'tasks_note', 'pending_list', 'pending_fire', 'pending_cancel', 'open_list', 'open_dismiss', 'events_post', 'events_notes',
+            'delegation_acks', 'decisions_search',
             'loadout_show', 'loadout_swap', 'loadout_unswap'}
             | ({'trash_move'} if available('trash_move') else set()))
         listed = next(tool for tool in tools if tool['name'] == 'tasks_list')
@@ -813,6 +896,48 @@ class ControlApiTests(unittest.TestCase):
         for params in ({}, {'effort': 'low'}, {'provider': 'unknown', 'effort': 'high'}):
             self.assertFalse(self.call('effort.parent', params).ok)
 
+    def test_persistent_parent_and_chat_pick_controls_require_codex_gpt_6_3_astra(self):
+        self.store.put('coordinator_home_topic', '1:2')
+        ok = self.call('effort.parent', {'provider': 'codex', 'effort': 'persistent'})
+        self.assertTrue(ok.ok, ok.text)
+        self.assertEqual(self.store.get('codex_parent_effort'), 'persistent')
+        refused_claude = self.call('effort.parent', {'provider': 'claude', 'effort': 'persistent'})
+        self.assertFalse(refused_claude.ok)
+        self.assertIn('Codex gpt-6.3-astra', refused_claude.text)
+        self.store.put('codex_model', 'gpt-6-luna')
+        refused_luna = self.call('effort.parent', {'provider': 'codex', 'effort': 'persistent'})
+        self.assertFalse(refused_luna.ok)
+        self.assertIn('Codex gpt-6.3-astra', refused_luna.text)
+        self.store.put('codex_model', None)
+        self.store.put('parent_selection', {'provider': 'codex', 'model': 'gpt-6-luna'})
+        self.assertFalse(self.call('effort.parent', {'provider': 'codex', 'effort': 'persistent'}).ok)
+        self.store.put('parent_selection', None)
+        self.assertTrue(self.call('model.parent', {'topic': '1:2', 'provider': 'codex', 'effort': 'persistent'}).ok)
+        self.assertTrue(self.call('model.parent', {'topic': '1:2', 'provider': 'codex',
+                                                   'model': 'gpt-6.3-astra', 'effort': 'persistent'}).ok)
+        for bad in ({'topic': '1:2', 'provider': 'claude', 'effort': 'persistent'},
+                    {'topic': '1:2', 'provider': 'antigravity', 'effort': 'persistent'},
+                    {'topic': '1:2', 'provider': 'codex', 'model': 'gpt-6-luna', 'effort': 'persistent'}):
+            with self.subTest(model_parent=bad):
+                res = self.call('model.parent', bad)
+                self.assertFalse(res.ok)
+                self.assertIn('Codex gpt-6.3-astra', res.text)
+        self.store.put('codex_model', 'gpt-6-luna')
+        self.assertFalse(self.call('model.parent', {'topic': '1:2', 'provider': 'codex', 'effort': 'persistent'}).ok)
+        self.store.put('codex_model', None)
+        clean_ok, err_ok = control_api.validate(self.store, control_api.BY_ID['topic.create'],
+                                                {'name': 'New', 'provider': 'codex', 'model': 'gpt-6.3-astra',
+                                                 'effort': 'persistent'},
+                                                control_api.Context('cli', None, None, None, None, None))
+        self.assertIsNone(err_ok)
+        self.assertEqual(clean_ok['effort'], 'persistent')
+        for bad in ({'name': 'New', 'provider': 'claude', 'effort': 'persistent'},
+                    {'name': 'New', 'provider': 'codex', 'model': 'gpt-6-luna', 'effort': 'persistent'}):
+            with self.subTest(topic_create=bad):
+                _, err = control_api.validate(self.store, control_api.BY_ID['topic.create'], bad,
+                                              control_api.Context('cli', None, None, None, None, None))
+                self.assertIn('Codex gpt-6.3-astra', err)
+
     def test_events_post_refuses_other_sources_and_mcp_without_a_calling_chat(self):
         for source in ('mcp', 'telegram', 'service', 'other'):
             with self.subTest(source=source):
@@ -822,7 +947,7 @@ class ControlApiTests(unittest.TestCase):
                 text = ('An enabled calling chat is required.' if source == 'mcp' else
                         'events.post is available only from the local CLI or coordinator MCP.')
                 self.assertEqual((result.ok, result.state, result.text), (False, 'refused', text))
-        self.assertEqual(len(mcp.tools_list()), 50 + available('trash_move'))
+        self.assertEqual(len(mcp.tools_list()), 52 + available('trash_move'))
         self.assertIn('events_post', {tool['name'] for tool in mcp.tools_list()})
         self.assertTrue(mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
             'name': 'events_post', 'arguments': {'topic': '1:2', 'text': 'Lane stopped.'}}})['isError'])
@@ -876,7 +1001,8 @@ class ControlApiTests(unittest.TestCase):
     def test_claude_worker_is_refused_when_no_claude_account_is_configured(self):
         self.store.put('accounts', {})
         task = self.store.task_create('1:2', 'Work', worktree=self.temp.name)
-        result = self.call('workers.spawn', {'task': task['id'], 'provider': 'claude', 'prompt': 'Go'})
+        result = self.call('workers.spawn', {'task': task['id'], 'provider': 'claude', 'prompt': 'Go',
+                                             'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertFalse(result.ok)
         self.assertIn('No Claude account is connected. Use provider codex.', result.text)
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM workers').fetchone()[0], 0)
@@ -916,6 +1042,14 @@ class ControlApiTests(unittest.TestCase):
         self.assertTrue(self.call('topic.bind', {'topic': '1:2', 'cwd': self.temp.name,
                                                'name': 'test', 'enable': True}).ok)
         self.assertEqual(self.store.get('coordinator_home_topic'), '1:2')
+
+    def test_only_land_commit_accepts_a_holder(self):
+        self.assertEqual(control_api.find('land.commit').params['holder'], 'str?')
+        for op in ('land.register', 'land.resolve', 'land.status'):
+            with self.subTest(op=op):
+                result = self.call(op, {'holder': 'example'})
+                self.assertEqual(result.state, 'refused')
+                self.assertIn('does not take a parameter named holder', result.text)
 
     def test_manifest_exposes_v2_and_menu_ops_without_removed_ops(self):
         ids = [op.id for op in control_api.OPS]
@@ -1119,7 +1253,8 @@ class ControlApiTests(unittest.TestCase):
         owner = self.store.message_save('1:2', 'owner', 'A' * 5000, telegram_message=55)['id']
         job = self.store.task_create('1:2', 'Ledger', origin=owner)
         self.store.task_update(job['id'], worktree=self.temp.name)
-        worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work'}).data['worker']
+        worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work',
+                                             'kind': 'general', 'message': owner_request(self.store, job['id'])}).data['worker']
         refused = control_api.call(self.store, 'tasks.update', {'task': job['id'], 'status': 'done', 'delivered': 'Closed in test.', 'decisions': [], 'open': []}, source_worker=worker)
         self.assertFalse(refused.ok)
         self.assertIn('Workers do not close jobs', refused.text)
@@ -1150,7 +1285,8 @@ class ControlApiTests(unittest.TestCase):
         owner = self.store.message_save('1:2', 'owner', 'Do it', telegram_message=56)['id']
         job = self.store.task_create('1:2', 'Refusals', origin=owner)
         self.store.task_update(job['id'], worktree=self.temp.name)
-        worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work'}).data['worker']
+        worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work',
+                                             'kind': 'general', 'message': owner_request(self.store, job['id'])}).data['worker']
         requests = self.store.db.execute('SELECT COUNT(*) FROM service_requests').fetchone()[0]
         outbox = self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0]
         for op, params, refusal in (
@@ -1172,10 +1308,35 @@ class ControlApiTests(unittest.TestCase):
         for text in ('events_post MCP tool', '🤖', 'omit --from', 'put --from with their own name right after call'):
             self.assertIn(text, description)
 
+    def test_delegation_acks_cli_and_settings(self):
+        from coordinator.__main__ import ctl
+        self.assertIs(self.call('settings.get').data['delegation_acks'], True)
+        self.assertFalse(self.call('delegation.acks', {'enabled': 'maybe'}).ok)
+        for enabled in (False, True):
+            args = Namespace(operation='call', op='delegation.acks', topic=None,
+                             pairs=['enabled=' + str(enabled).lower()])
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(ctl(args, self.store), 0)
+            self.assertTrue(json.loads(output.getvalue())['ok'])
+            self.assertIs(self.call('settings.get').data['delegation_acks'], enabled)
+
+    def test_events_notes_toggles_setting_via_control_api(self):
+        op = control_api.find('events.notes')
+        self.assertEqual((op.kind, op.transport, op.params),
+                         (control_api.WRITE, 'store', {'enabled': 'bool'}))
+        self.assertIs(self.call('settings.get').data['event_notes'], False)
+        bad = self.call('events.notes', {'enabled': 'maybe'})
+        self.assertEqual((bad.ok, bad.state), (False, 'refused'))
+        self.assertIs(self.call('events.notes', {'enabled': True}).ok, True)
+        self.assertIs(self.call('settings.get').data['event_notes'], True)
+        self.assertIs(self.call('events.notes', {'enabled': False}).ok, True)
+        self.assertIs(self.call('settings.get').data['event_notes'], False)
+
     def test_failed_result_journal_does_not_fail_completion(self):
         job = self.store.task_create('1:2', 'Ledger')
         self.store.task_update(job['id'], worktree=self.temp.name)
-        worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work'}).data['worker']
+        worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work',
+                                             'kind': 'general', 'message': owner_request(self.store, job['id'])}).data['worker']
         from coordinator import records_journal
         completed = self.store.worker_complete(worker, {'success': True, 'text': 'Done'})
         with patch('coordinator.records_journal.journal_add', side_effect=OSError('unavailable')):
@@ -1229,7 +1390,8 @@ class ControlApiTests(unittest.TestCase):
         self.assertTrue(ready.ok, ready.text)
         ci = self.call('tasks.update', {'task': task['id'], 'stage': 'ci', 'notes': 'PR 12 sha abc run 34'})
         self.assertTrue(ci.ok, ci.text)
-        worker = self.call('workers.spawn', {'task': task['id'], 'provider': 'claude', 'prompt': 'Run checks'})
+        worker = self.call('workers.spawn', {'task': task['id'], 'provider': 'claude', 'prompt': 'Run checks',
+                                             'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertTrue(worker.ok, worker.text)
         result_text = 'Ran ./scripts/verify-local.py: 812 tests OK'
         completed = self.store.worker_complete(worker.data['worker'], {'success': True, 'text': result_text})
@@ -1312,6 +1474,29 @@ class ControlApiTests(unittest.TestCase):
             self.call('telegram.send', {'text': 'Proof', 'image': str(source)})
         root = Path(self.store.directory) / 'outbox-attachments'
         self.assertFalse(root.exists() and list(root.iterdir()))
+
+    def test_failed_handler_problem_names_the_error_message(self):
+        with patch.object(self.store, 'enqueue_report', side_effect=sqlite3.OperationalError('database is locked')):
+            sent = self.call('telegram.send', {'text': 'Proof'})
+        self.assertEqual(sent.state, 'failed')
+        detail = self.store.db.execute("SELECT detail FROM problems WHERE area='control' AND code='handler-failed'").fetchone()[0]
+        self.assertIn('telegram.send: OperationalError: database is locked', detail)
+
+    def test_telegram_send_waits_out_another_process_holding_the_lock_past_the_busy_timeout(self):
+        self.store.db.execute('PRAGMA busy_timeout=100')
+        holder = sqlite3.connect(str(Path(self.store.directory) / 'state.sqlite'), isolation_level=None,
+                                 check_same_thread=False)
+        holder.execute('BEGIN IMMEDIATE')
+        release = threading.Timer(0.5, holder.execute, ('COMMIT',))
+        release.start()
+        try:
+            sent = self.call('telegram.send', {'text': 'Proof'})
+        finally:
+            release.join()
+            holder.close()
+        self.assertTrue(sent.ok, sent.text)
+        self.assertEqual(self.store.db.execute('SELECT text FROM outbox WHERE id=?',
+                                               (sent.data['outbox'],)).fetchone()[0], 'Proof')
 
     def test_telegram_send_transaction_rollback_leaves_no_copy(self):
         source = Path(self.store.directory) / 'source.png'
@@ -1495,11 +1680,13 @@ class ControlApiTests(unittest.TestCase):
 
     def test_both_providers_accept_tasks_with_secrets(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name, secrets=['GITHUB_TOKEN'])
-        spawned = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'})
+        spawned = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                                              'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertTrue(spawned.ok, spawned.text)
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM workers').fetchone()[0], 1)
         self.assertTrue(self.call('workers.spawn', {'task': task['id'], 'provider': 'claude',
-                                                    'prompt': 'Build it'}).ok)
+                                                    'prompt': 'Build it',
+                                                        'kind': 'general', 'message': owner_request(self.store, task['id'])}).ok)
 
     def test_telegram_image_path_roots_and_refusals(self):
         root = Path(self.temp.name)
@@ -1565,14 +1752,17 @@ class ControlApiTests(unittest.TestCase):
     def test_workers_require_worktree_and_both_providers_accept_goals(self):
         task = self.store.task_create('1:2', 'Build')
         self.assertFalse(self.call('workers.spawn', {'task': task['id'], 'provider': 'claude',
-                                                       'prompt': 'Build it', 'work': 'dev'}).ok)
+                                                       'prompt': 'Build it', 'work': 'dev',
+                                                           'kind': 'general', 'message': owner_request(self.store, task['id'])}).ok)
         self.store.task_update(task['id'], worktree=self.temp.name)
         codex = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex',
-                                           'prompt': 'Build it', 'goal': 'Tests pass'})
+                                           'prompt': 'Build it', 'goal': 'Tests pass',
+                                               'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertTrue(codex.ok, codex.text)
         self.assertTrue(self.call('workers.goal', {'worker': codex.data['worker'], 'condition': 'New goal'}).ok)
         claude = self.call('workers.spawn', {'task': task['id'], 'provider': 'claude',
-                                            'prompt': 'Build it', 'goal': 'Tests pass'})
+                                            'prompt': 'Build it', 'goal': 'Tests pass',
+                                                'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertTrue(claude.ok)
         worker = claude.data['worker']
         self.assertEqual(self.store.db.execute('SELECT task,goal FROM workers WHERE id=?',
@@ -1586,7 +1776,8 @@ class ControlApiTests(unittest.TestCase):
     def test_workers_list_pages_short_summaries_and_workers_get_returns_the_full_record(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
         ids = [self.call('workers.spawn', {'task': task['id'], 'provider': 'claude',
-                                           'prompt': 'P%d ' % number + 'x' * 30000}).data['worker']
+                                           'prompt': 'P%d ' % number + 'x' * 30000,
+                                               'kind': 'general', 'message': owner_request(self.store, task['id'])}).data['worker']
                for number in range(5)]
         self.store.worker_complete(ids[0], {'success': True, 'text': 'R' * 30000})
         first = self.call('workers.list', {'limit': 2})
@@ -1594,8 +1785,8 @@ class ControlApiTests(unittest.TestCase):
         self.assertEqual(first.data['next_before'], ids[3])
         self.assertLess(len(json.dumps(first.data)), 2000)
         self.assertEqual(set(first.data['workers'][0]), {
-            'id', 'task', 'topic', 'provider', 'model', 'effort', 'work', 'status', 'pid', 'created', 'updated',
-            'prompt_head', 'result_head', 'iteration'})
+            'id', 'task', 'topic', 'provider', 'model', 'effort', 'work', 'kind', 'override_source', 'status', 'pid',
+            'created', 'updated', 'prompt_head', 'result_head', 'iteration'})
         self.assertTrue(first.data['workers'][0]['prompt_head'].startswith('P4 xxx'))
         rest = self.call('workers.list', {'limit': 2, 'before': ids[1] + 1})
         self.assertEqual([row['id'] for row in rest.data['workers']], [ids[1], ids[0]])
@@ -1619,7 +1810,8 @@ class ControlApiTests(unittest.TestCase):
 
         def worker(task, work='dev', status='queued'):
             result = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex',
-                                               'prompt': 'Build it %d' % next(numbers), 'work': work})
+                                               'prompt': 'Build it %d' % next(numbers), 'work': work,
+                                                   'kind': 'general', 'message': owner_request(self.store, task['id'])})
             self.assertTrue(result.ok, result.text)
             worker_id = result.data['worker']
             self.store.db.execute('UPDATE workers SET status=? WHERE id=?', (status, worker_id))
@@ -1653,7 +1845,8 @@ class ControlApiTests(unittest.TestCase):
             else:
                 self.assertNotIn('waits_for', row)
         self.assertEqual(result.text, '\n'.join(
-            'Worker %d: %s, job %s, effort %s' % (row['id'], row['status'], row['task'], row['effort']) +
+            'Worker %d: %s, job %s, kind general, effort %s, by owner_message' % (
+                row['id'], row['status'], row['task'], row['effort']) +
             (', waits for worker %d' % waits[row['id']] if row['id'] in waits else '')
             for row in result.data['workers']))
         self.assertEqual(len(statements), 3, statements)
@@ -1687,9 +1880,11 @@ class ControlApiTests(unittest.TestCase):
     def test_spawning_worker_preserves_finished_workers_on_the_task(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
         older = self.call('workers.spawn', {'task': task['id'], 'provider': 'claude',
-                                           'prompt': 'Question'}).data['worker']
+                                           'prompt': 'Question',
+                                               'kind': 'general', 'message': owner_request(self.store, task['id'])}).data['worker']
         self.store.db.execute("UPDATE workers SET status='done' WHERE id=?", (older,))
-        newer = self.call('workers.spawn', {'task': task['id'], 'provider': 'claude', 'prompt': 'Continue'}).data['worker']
+        newer = self.call('workers.spawn', {'task': task['id'], 'provider': 'claude', 'prompt': 'Continue',
+                                            'kind': 'general', 'message': owner_request(self.store, task['id'])}).data['worker']
         self.assertEqual(self.store.db.execute('SELECT status FROM workers WHERE id=?', (older,)).fetchone()[0],
                          'done')
         self.assertEqual([row['id'] for row in self.call(
@@ -1707,7 +1902,8 @@ class ControlApiTests(unittest.TestCase):
 
     def test_spawn_dedupe_reuses_queued_worker(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                  'kind': 'general', 'message': owner_request(self.store, task['id'])}
         first = self.call('workers.spawn', params)
         before = [dict(row) for row in self.store.db.execute('SELECT * FROM workers')]
         second = self.call('workers.spawn', params)
@@ -1721,15 +1917,27 @@ class ControlApiTests(unittest.TestCase):
 
     def test_spawn_records_the_job_folders_its_brief_names(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Read results/task-77/PLAN.md'})
+        self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Read results/task-77/PLAN.md',
+                                    'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertEqual([row[0] for row in self.store.db.execute('SELECT ref FROM task_refs WHERE task=?', (task['id'],))],
                          ['results/task-77/PLAN.md'])
+
+    def test_a_brief_that_names_a_job_folder_again_renews_the_reference(self):
+        task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
+        with self.store.db:
+            self.store.db.execute("INSERT INTO task_refs(task,ref,added) VALUES (?,'results/task-77/PLAN.md',1)", (task['id'],))
+        before = time.time()
+        self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Read results/task-77/PLAN.md',
+                                    'kind': 'general', 'message': owner_request(self.store, task['id'])})
+        added, = self.store.db.execute('SELECT added FROM task_refs WHERE task=?', (task['id'],)).fetchone()
+        self.assertGreaterEqual(added, before)
 
     def test_spawn_dedupe_matches_only_active_statuses(self):
         for status in ('queued', 'waiting_for_secret', 'waiting_for_quota', 'running', 'done', 'interrupted'):
             with self.subTest(status=status):
                 task = self.store.task_create('1:2', status, worktree=self.temp.name)
-                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                          'kind': 'general', 'message': owner_request(self.store, task['id'])}
                 first = self.call('workers.spawn', params).data['worker']
                 self.store.db.execute('UPDATE workers SET status=? WHERE id=?', (status, first))
                 second = self.call('workers.spawn', params)
@@ -1752,7 +1960,8 @@ class ControlApiTests(unittest.TestCase):
         for state in ('queued', 'sending'):
             with self.subTest(stop_state=state):
                 task = self.store.task_create('1:2', state, worktree=self.temp.name)
-                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                          'kind': 'general', 'message': owner_request(self.store, task['id'])}
                 first = self.call('workers.spawn', params).data['worker']
                 with self.store.db:
                     self.store.db.execute("UPDATE workers SET status='running' WHERE id=?", (first,))
@@ -1776,7 +1985,8 @@ class ControlApiTests(unittest.TestCase):
 
     def test_spawn_dedupe_excludes_interrupted_worker_after_settled_stop(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                  'kind': 'general', 'message': owner_request(self.store, task['id'])}
         first = self.call('workers.spawn', params).data['worker']
         with self.store.db:
             self.store.db.execute("UPDATE workers SET status='running' WHERE id=?", (first,))
@@ -1797,7 +2007,8 @@ class ControlApiTests(unittest.TestCase):
         for state in ('done', 'refused', 'uncertain'):
             with self.subTest(stop_state=state):
                 task = self.store.task_create('1:2', state, worktree=self.temp.name)
-                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                          'kind': 'general', 'message': owner_request(self.store, task['id'])}
                 first = self.call('workers.spawn', params).data['worker']
                 with self.store.db:
                     self.store.db.execute("UPDATE workers SET status='running' WHERE id=?", (first,))
@@ -1816,7 +2027,8 @@ class ControlApiTests(unittest.TestCase):
         for status in ('queued', 'waiting_for_secret', 'waiting_for_quota', 'running'):
             with self.subTest(status=status):
                 task = self.store.task_create('1:2', status, worktree=self.temp.name)
-                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                          'kind': 'general', 'message': owner_request(self.store, task['id'])}
                 first = self.call('workers.spawn', params).data['worker']
                 completed = self.store.worker_complete(first, {'success': True, 'session_id': 'session-' + status})
                 self.assertEqual((completed['kind'], completed['source_worker']), ('worker_result', first))
@@ -1846,7 +2058,8 @@ class ControlApiTests(unittest.TestCase):
         for status in ('running', 'waiting_for_quota'):
             with self.subTest(status=status):
                 task = self.store.task_create('1:2', status, worktree=self.temp.name)
-                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                          'kind': 'general', 'message': owner_request(self.store, task['id'])}
                 first = self.call('workers.spawn', params).data['worker']
                 with self.store.db:
                     self.store.db.execute('UPDATE workers SET status=?,session=?,fresh=0 WHERE id=?',
@@ -1862,7 +2075,8 @@ class ControlApiTests(unittest.TestCase):
 
     def test_spawn_dedupe_ignores_other_workers_stop_and_result(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                  'kind': 'general', 'message': owner_request(self.store, task['id'])}
         other = self.call('workers.spawn', dict(params, prompt='Other work')).data['worker']
         self.store.worker_complete(other, {'success': True, 'session_id': 'other-session'})
         with self.store.db:
@@ -1884,7 +2098,8 @@ class ControlApiTests(unittest.TestCase):
         for field, value in changes.items():
             with self.subTest(field=field):
                 task = self.store.task_create('1:2', field, worktree=self.temp.name)
-                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                          'kind': 'general', 'message': owner_request(self.store, task['id'])}
                 first = self.call('workers.spawn', params).data['worker']
                 if field == 'task':
                     value = self.store.task_create('1:2', 'Other job', worktree=self.temp.name)['id']
@@ -1900,7 +2115,8 @@ class ControlApiTests(unittest.TestCase):
         for first_effort, second_effort in (({}, {'effort': 'high'}), ({'effort': 'high'}, {})):
             with self.subTest(first=first_effort):
                 task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+                params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                          'kind': 'general', 'message': owner_request(self.store, task['id'])}
                 first = self.call('workers.spawn', dict(params, **first_effort)).data['worker']
                 second = self.call('workers.spawn', dict(params, **second_effort))
                 self.assertEqual(second.data, self.expected_spawn(first, existing=True))
@@ -1911,7 +2127,8 @@ class ControlApiTests(unittest.TestCase):
 
     def test_spawn_writes_the_worker_row(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                  'kind': 'general', 'message': owner_request(self.store, task['id'])}
         with patch('coordinator.control_api.time.time', return_value=123.0):
             result = self.call('workers.spawn', params)
         rows = [dict(row) for row in self.store.db.execute('SELECT * FROM workers WHERE task=?', (task['id'],))]
@@ -1923,14 +2140,18 @@ class ControlApiTests(unittest.TestCase):
                           json.loads(row['workspace']), row['goal'], row['model'], row['effort'],
                           row['work'], row['status'], row['created'], row['updated']),
                          (task['id'], '1:2', 'codex', 'Build it', self.temp.name,
-                          {'cwd': self.temp.name, 'isolated': True}, None, 'gpt-6.2-sol', 'high',
+                          {'cwd': self.temp.name, 'isolated': True}, None, 'gpt-6.3-astra', 'high',
                           'research', 'queued', 123.0, 123.0))
 
     def test_spawn_dedupe_keeps_refusals_before_existing_worker(self):
+        owner = self.store.message_save('1:2', 'owner', 'Use Claude for general work here.')['id']
+        swap = self.call('loadout.swap', {'key': 'routes.general', 'value': 'claude', 'topic': '1:2',
+                                         'until': '1d', 'reason': 'Owner pin', 'message': owner})
+        self.assertTrue(swap.ok, swap.text)
         for reason in ('unknown', 'done', 'dropped', 'missing_worktree', 'accounts', 'spawn_refusal'):
             with self.subTest(reason=reason):
                 task = self.store.task_create('1:2', reason, worktree=self.temp.name)
-                params = {'task': task['id'], 'provider': 'claude', 'prompt': 'Build it'}
+                params = {'task': task['id'], 'provider': 'claude', 'prompt': 'Build it', 'kind': 'general'}
                 first = self.call('workers.spawn', params).data['worker']
                 self.store.db.execute("UPDATE workers SET status='running' WHERE id=?", (first,))
                 if reason == 'unknown':
@@ -1957,7 +2178,8 @@ class ControlApiTests(unittest.TestCase):
 
     def test_spawn_dedupe_chooses_lowest_id(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'}
+        params = {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                  'kind': 'general', 'message': owner_request(self.store, task['id'])}
         first = self.call('workers.spawn', params).data['worker']
         self.store.db.execute('INSERT INTO workers (task,topic,provider,prompt,cwd,workspace,goal,model,effort,work,'
                               'created,updated) SELECT task,topic,provider,prompt,cwd,workspace,goal,model,effort,'
@@ -1975,7 +2197,8 @@ class ControlApiTests(unittest.TestCase):
         statements = []
         self.store.db.set_trace_callback(statements.append)
         try:
-            result = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it'})
+            result = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build it',
+                                                 'kind': 'general', 'message': owner_request(self.store, task['id'])})
         finally:
             self.store.db.set_trace_callback(None)
         self.assertTrue(result.ok, result.text)
@@ -1990,6 +2213,7 @@ class ControlApiTests(unittest.TestCase):
 
     def test_spawn_dedupe_reuses_worker_across_processes(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
+        owner = owner_request(self.store, task['id'])
         self.store.db.commit()
         code = """
 import json
@@ -2003,7 +2227,9 @@ sys.stdin.readline()
 try:
     with store.db:
         result = control_api.call(store, 'workers.spawn',
-                                  {'task': int(sys.argv[2]), 'provider': 'codex', 'prompt': 'Build it'}, topic='1:2')
+                                  {'task': int(sys.argv[2]), 'provider': 'codex', 'prompt': 'Build it',
+                                   'kind': 'general',
+                                   'message': int(sys.argv[3])}, topic='1:2')
     print(json.dumps({'ok': result.ok, 'text': result.text, 'data': result.data}), flush=True)
 finally:
     store.close()
@@ -2011,7 +2237,7 @@ finally:
         children = []
         try:
             for _ in range(2):
-                child = subprocess.Popen([sys.executable, '-c', code, self.temp.name, str(task['id'])],
+                child = subprocess.Popen([sys.executable, '-c', code, self.temp.name, str(task['id']), str(owner)],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 children.append(child)
                 self.assertEqual(child.stdout.readline(), 'ready\n')
@@ -2041,7 +2267,8 @@ finally:
 
     def test_worker_briefs_have_their_own_limit_and_other_text_keeps_16000(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        spawn = {'task': task['id'], 'provider': 'claude'}
+        spawn = {'task': task['id'], 'provider': 'claude',
+                 'kind': 'general', 'message': owner_request(self.store, task['id'])}
         self.assertTrue(self.call('workers.spawn', dict(spawn, prompt='b' * 13634)).ok)
         worker = self.call('workers.spawn', dict(spawn, prompt='b' * control_api.BRIEF_LIMIT)).data['worker']
         refused = self.call('workers.spawn', dict(spawn, prompt='b' * (control_api.BRIEF_LIMIT + 1)))
@@ -2068,7 +2295,8 @@ finally:
 
     def test_service_operations_are_durable_requests(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        worker = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build'}).data['worker']
+        worker = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build',
+                                             'kind': 'general', 'message': owner_request(self.store, task['id'])}).data['worker']
         self.assertEqual(self.call('workers.steer', {'worker': worker, 'prompt': 'Check tests'}).state, 'queued')
         self.assertEqual(self.call('workers.stop', {'worker': worker}).state, 'queued')
         self.assertEqual(self.call('service.restart', {'reason': 'New version'}).state, 'queued')
@@ -2078,7 +2306,8 @@ finally:
 
     def test_mcp_steer_to_done_worker_returns_error_without_queueing(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        worker = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build'}).data['worker']
+        worker = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build',
+                                             'kind': 'general', 'message': owner_request(self.store, task['id'])}).data['worker']
         for status in ('done', 'interrupted'):
             with self.subTest(status=status):
                 with self.store.db:
@@ -2094,7 +2323,8 @@ finally:
 
     def test_mcp_stop_to_inactive_worker_returns_error_without_queueing(self):
         task = self.store.task_create('1:2', 'Build', worktree=self.temp.name)
-        worker = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build'}).data['worker']
+        worker = self.call('workers.spawn', {'task': task['id'], 'provider': 'codex', 'prompt': 'Build',
+                                             'kind': 'general', 'message': owner_request(self.store, task['id'])}).data['worker']
         for status in ('done', 'interrupted'):
             with self.subTest(status=status):
                 with self.store.db:
@@ -2206,12 +2436,14 @@ finally:
         reused = self.call('worktree.create', {'task': task['id']})
         self.assertTrue(reused.ok, reused.text)
         self.assertEqual(reused.data['cwd'], str(legacy))
-        self.assertTrue(self.call('workers.spawn', {'task': task['id'], 'provider': 'claude', 'prompt': 'Go'}).ok)
+        self.assertTrue(self.call('workers.spawn', {'task': task['id'], 'provider': 'claude', 'prompt': 'Go',
+                                                    'kind': 'general', 'message': owner_request(self.store, task['id'])}).ok)
 
     def test_workers_cannot_change_accounts_or_restart_the_service(self):
         job = self.store.task_create('1:2', 'Job')
         self.store.task_update(job['id'], worktree=self.temp.name)
-        worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work'}).data['worker']
+        worker = self.call('workers.spawn', {'task': job['id'], 'provider': 'claude', 'prompt': 'Work',
+                                             'kind': 'general', 'message': owner_request(self.store, job['id'])}).data['worker']
         for op, params in (('account.use', {'alias': 'work'}), ('accounts.claude_auto', {}), ('account.redeem', {}),
                            ('account.codex_reset', {'alias': 'work'}), ('accounts.codex_auto_redeem', {'accounts': '[]'}),
                            ('service.restart', {'reason': 'try'})):
@@ -2302,7 +2534,8 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
                     store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:2',1,2,'test','',1)")
                 task = store.task_create('1:2', 'Build', worktree=root)
                 spawned = control_api.call(store, 'workers.spawn',
-                                           {'task': task['id'], 'provider': 'claude', 'prompt': 'Build'})
+                                           {'task': task['id'], 'provider': 'claude', 'prompt': 'Build',
+                                            'kind': 'general', 'message': owner_request(store, task['id'])})
                 worker = spawned.data['worker']
                 control_api.call(store, 'workers.steer', {'worker': worker, 'prompt': 'Check tests'})
                 control_api.call(store, 'workers.goal', {'worker': worker, 'condition': 'All tests pass'})
@@ -2340,7 +2573,8 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
                 store.db.execute("INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES ('1:2',1,2,'test','',1)")
             task = store.task_create('1:2', 'Build', worktree=root)
             worker = control_api.call(store, 'workers.spawn',
-                {'task': task['id'], 'provider': 'codex', 'prompt': 'Build'}).data['worker']
+                {'task': task['id'], 'provider': 'codex', 'prompt': 'Build',
+                 'kind': 'general', 'message': owner_request(store, task['id'])}).data['worker']
             store.db.execute("UPDATE workers SET status='running' WHERE id=?", (worker,))
             service = Service(store, object(), object(), Path(root))
             control = AsyncMock()
@@ -2369,7 +2603,8 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
                 task = store.task_create('1:2', 'Build', worktree=root)
                 brief = 'b' * (control_api.BRIEF_LIMIT - 100)
                 worker = control_api.call(store, 'workers.spawn', {'task': task['id'], 'provider': 'claude',
-                                                                   'prompt': brief}).data['worker']
+                                                                   'prompt': brief,
+                                                                       'kind': 'general', 'message': owner_request(store, task['id'])}).data['worker']
                 control_api.call(store, 'workers.steer', {'worker': worker, 'prompt': 'short follow-up'})
                 control_api.call(store, 'workers.steer', {'worker': worker, 'prompt': 'x' * 200})
                 service = Service(store, object(), object(), Path(root))
@@ -2393,7 +2628,8 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
                 task = store.task_create('1:2', 'Build', worktree=root)
                 service = Service(store, object(), object(), Path(root))
                 steered, plain = (control_api.call(store, 'workers.spawn', {
-                    'task': task['id'], 'provider': 'claude', 'prompt': brief}).data['worker']
+                    'task': task['id'], 'provider': 'claude', 'prompt': brief,
+                        'kind': 'general', 'message': owner_request(store, task['id'])}).data['worker']
                     for brief in ('Build', 'Review'))
                 control_api.call(store, 'workers.steer', {'worker': steered, 'prompt': 'Use blue.'})
                 self.assertTrue(await service.controls_once())

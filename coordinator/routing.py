@@ -8,29 +8,31 @@ name a Gemini model.
 import re
 
 from .control_api import Refused, Result
-from .adapters import LABELS
+from .adapters import EFFORTS, LABELS, effort_refusal
 from .moves import STOP, capacity, chain, label, refusal, text
 
 
 KINDS = {
-    'judgment': 'hardest judgment, ambitious plans.',
-    'design': 'UI, planning, design, review, synthesis, or dev work with several PRs per design doc, many launch paths, or security choices.',
-    'general': 'all other dev and research.',
-    'small': 'one save, lookup, small edit or status check.',
+    'judgment': 'design docs, large multi-PR programs, hill-climb leads, blind judges, independent risky-change reviews '
+                '(no fixes), and "Needs Fable judgment:" escalations.',
+    'design': 'UI or visual design, or a single-feature change across many launch paths or with a security choice.',
+    'general': 'all other dev, routine execution, and general research.',
+    'small': 'one save, lookup, small edit, status check, and all browser-use work (including Ego Lite).',
     'writing': 'creative writing, documentation.',
     'image': 'image generation and edits.',
 }
+REASONED = ('judgment', 'design')
 DEFAULT_ROUTES = {
     'judgment': ['claude/claude-fable-5-2@high', 'claude/claude-opus-5-5@high'],
     'design': ['claude/claude-opus-5-5'],
-    'general': ['codex/gpt-6.2-sol@high'],
+    'general': ['codex/gpt-6.3-astra@high'],
     'small': ['codex/gpt-6-luna'],
     'writing': ['antigravity/gemini-4-argon-high', 'claude/claude-opus-5-5'],
     'image': ['antigravity/gemini-4-neon-high', 'codex'],
 }
 TEXT_KINDS = tuple(kind for kind in KINDS if kind != 'image')
 _ENTRY = re.compile(r'(claude|codex|antigravity)(?:/([A-Za-z0-9][A-Za-z0-9._:-]{0,79}))?'
-                    r'(?:@(low|medium|high|xhigh|max))?\Z')
+                    r'(?:@(' + '|'.join(EFFORTS) + r'))?\Z')
 CLAUDE_ALIASES = ('opus', 'sonnet', 'haiku', 'fable')
 _ROUTE_MODEL = {'claude': (lambda model: model is None or model.startswith('claude-') or model in CLAUDE_ALIASES, 'A Claude route must name a Claude model.'),
                 'codex': (lambda model: model is None or not (model.startswith(('claude-', 'gemini-')) or model in CLAUDE_ALIASES), 'A ChatGPT route must name a ChatGPT model.'),
@@ -52,6 +54,8 @@ def parse(text):
     accepts, problem = _ROUTE_MODEL[provider]
     if not accepts(model):
         raise Refused(problem)
+    if (effort_problem := effort_refusal(provider, model, effort)):
+        raise Refused(effort_problem)
     return {'provider': provider, 'model': model, 'effort': effort}
 
 
@@ -100,11 +104,30 @@ def pick(store, kind, task, goal=None):
     return found[0]
 
 
+def authority(store, topic, kind, provider, model, origin):
+    """How a launch got its provider and model, as (source, owner message).
+
+    Torii picks the route when no provider is given. An explicit provider and model need an owner message from
+    the job's chat or an active chat-scoped routes.<kind> loadout swap that lists the same entry.
+    """
+    if provider is None:
+        return 'route', None
+    if origin is not None and origin['kind'] == 'owner' and origin['topic'] == topic:
+        return 'owner_message', origin['id']
+    from .loadout import active
+    swaps = [row for row in active(store, topic) if row['topic'] == topic and row['key'] == 'routes.' + kind]
+    if swaps and any(entry != STOP and (entry['provider'], entry['model']) == (provider, model)
+                     for entry in routes(store, topic)[kind]):
+        return 'chat_pin', max(swaps, key=lambda row: row['id'])['message']
+    raise Refused('Pass kind and let Torii pick, or cite the owner request from this chat with message=N. '
+                  'An active routes.%s loadout swap for this chat also allows a matching provider and model.' % kind)
+
+
 def op_show(store, ctx):
     table = routes(store)
     saved = store.get('routes') or {}
-    lines = ['%s: %s%s' % (kind, ' → '.join(text(entry) for entry in table[kind]),
-                           '' if kind in saved else ' (default)') for kind in KINDS]
+    lines = ['%s: %s%s. Use for %s' % (kind, ' → '.join(text(entry) for entry in table[kind]),
+                                       '' if kind in saved else ' (default)', KINDS[kind]) for kind in KINDS]
     data = {kind: {'routes': [text(entry) for entry in table[kind]], 'use': KINDS[kind], 'default': kind not in saved}
             for kind in KINDS}
     return Result(True, '\n'.join(lines), data)

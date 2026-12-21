@@ -106,14 +106,15 @@ async def _terminate(process):
             await process.wait()
 
 
-async def _stop(process, role, profile=None):
+async def _stop(process, role, profile=None, settle=True):
     """Close the input so the process ends by itself. A process that is still running is detached."""
     if process.returncode is not None:
         return
     if process.stdin is not None:
         process.stdin.close()
     try:
-        await asyncio.wait_for(process.wait(), SETTLE_SECONDS)
+        if settle:
+            await asyncio.wait_for(process.wait(), SETTLE_SECONDS)
     except asyncio.TimeoutError:
         pass
     finally:
@@ -125,6 +126,7 @@ async def _native(command, env, timeout, request=None, input_data=None):
     process = await extension.active().launch_process(
         command, env, cwd=AccountBroker.working_directory(env), stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=1024 * 1024)
+    settle = True
     try:
         if input_data is not None:
             output, _ = await asyncio.wait_for(
@@ -150,8 +152,18 @@ async def _native(command, env, timeout, request=None, input_data=None):
                         raise ValueError('Native usage is unsupported')
                     return response['response']
         return await asyncio.wait_for(read_response(), timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        settle = False
+        raise
     finally:
-        await _stop(process, _role(command), AccountBroker.working_directory(env))
+        await _stop(process, _role(command), AccountBroker.working_directory(env), settle=settle)
+
+
+async def usage_probe(binary, env, timeout):
+    return await _native([binary, '--safe-mode', '--print', '--input-format', 'stream-json',
+                          '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--tools', ''],
+                         env, timeout, {'type': 'control_request', 'request_id': 'account-usage',
+                                        'request': {'subtype': 'get_usage', 'skip_behaviors': True}})
 
 
 async def collect_status(account, binary='claude', timeout=20):
@@ -169,10 +181,7 @@ async def collect_status(account, binary='claude', timeout=20):
                               'logged_in': identity.get('loggedIn') is True}
         if not result['identity']['logged_in']:
             return dict(result, error='login_required')
-        response = await _native([binary, '--safe-mode', '--print', '--input-format', 'stream-json',
-                                  '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--tools', ''],
-                                 env, timeout, {'type': 'control_request', 'request_id': 'account-usage',
-                                                'request': {'subtype': 'get_usage', 'skip_behaviors': True}})
+        response = await usage_probe(binary, env, timeout)
         usage = normalize_usage(response.get('rate_limits'))
         if response.get('rate_limits_available') is not True or not usage:
             return dict(result, error='usage_unavailable')

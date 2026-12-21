@@ -1,6 +1,7 @@
 """Service-owned reaction policy, delivery, and owner reaction intake."""
 
 import logging
+import re
 import time
 
 from . import problems
@@ -26,6 +27,13 @@ def reaction_target(store, message):
 
 
 def stored_target(store, chat, telegram_message):
+    """The stored row a chat message belongs to. An album item returns its album row with the item's
+    album_message and album_position; the row keeps the first item's telegram_message."""
+    row = store.db.execute('''SELECT o.*,t.chat,m.telegram_message AS album_message,m.position AS album_position
+        FROM outbox_media m JOIN outbox o ON o.id=m.outbox JOIN topics t ON t.id=o.topic
+        WHERE t.chat=? AND m.telegram_message=? ORDER BY o.id DESC LIMIT 1''', (chat, telegram_message)).fetchone()
+    if row is not None:
+        return dict(row, table='outbox')
     for table in ('outbox', 'messages'):
         row = store.db.execute('SELECT r.*,t.chat FROM ' + table + ' r JOIN topics t ON t.id=r.topic '
                                'WHERE t.chat=? AND r.telegram_message=? ORDER BY r.id DESC LIMIT 1',
@@ -76,6 +84,18 @@ def parent_tools(store, messages, content):
                 'SELECT turn_tools FROM messages WHERE id=?', (message,)).fetchone()[0] >= 2):
             set_desired(store, message, '👀')
             store.db.execute('UPDATE messages SET turn_eyes=1 WHERE id=?', (message,))
+
+
+def reply_targets(content):
+    """The message rows the agent's telegram_send calls in `content` quote. A reply_to string is read as
+    telegram_send's own argument check reads a whole number."""
+    if not isinstance(content, list):
+        return set()
+    targets = {block['input'].get('reply_to') for block in content
+               if isinstance(block, dict) and block.get('type') == 'tool_use' and block.get('name') == REPLY_TOOL
+               and isinstance(block.get('input'), dict)}
+    return {int(target) for target in targets if type(target) is int or (
+        isinstance(target, str) and len(target) <= 19 and re.fullmatch('-?[0-9]+', target))}
 
 
 def finish_turn(store, messages):

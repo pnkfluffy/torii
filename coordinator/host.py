@@ -584,13 +584,15 @@ class HostClient:
             return
         raise RuntimeError('Provider host socket is unavailable')
 
-    async def request(self, op, **fields):
+    async def request(self, op, on_sent=None, **fields):
         if op in ('write', 'private_write', 'redacted_write') and hasattr(self.on_seq, 'flush'):
             self.on_seq.flush()
         _, socket_path = _socket_path(self.directory)
         reader, writer = await backend.open(socket_path)
         try:
             writer.write((json.dumps({'op': op, **fields}) + '\n').encode())
+            if on_sent:
+                on_sent()
             await writer.drain()
             line = await reader.readline()
             if not line:
@@ -846,6 +848,7 @@ class HostStdin:
         self.buffer = bytearray()
         self._closing = None
         self._closed = asyncio.Event()
+        self.unsent = False
 
     def write(self, data):
         self.buffer.extend(data)
@@ -854,7 +857,8 @@ class HostStdin:
         while b'\n' in self.buffer:
             line, _, tail = self.buffer.partition(b'\n')
             self.buffer = bytearray(tail)
-            await self.client.request('write', line=line.decode())
+            self.unsent = True
+            await self.client.request('write', line=line.decode(), on_sent=lambda: setattr(self, 'unsent', False))
 
     async def redacted(self, line, journal):
         """Write line to the child and journal the redacted form in its place."""

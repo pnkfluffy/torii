@@ -14,11 +14,13 @@ import stat
 import time
 import re
 
-from . import extension, problems, records_documents, records_format, records_journal, records_redact, restart_backup, sweeps
+from . import extension, land_requests, problems, records_documents, records_format, records_journal, records_redact, restart_backup, sweeps
 from .scrub import Scrubber, TOKEN
-from .outbox_files import Connection, remove as remove_outbox_file
+from .outbox_files import Connection
 from .control_api import FINISHES, STAGES
-from .formatting import FENCE, entities_to_markdown, html_to_text, inline_spans, markdown_to_html
+from .formatting import FENCE, entities_to_markdown, protected_spans, rendered_length as _rendered_length
+from .rich_reports import fit, note_text
+from .telegram_updates import quote_text
 from .waits import WaitStore
 
 
@@ -33,7 +35,7 @@ SERVICE_EVENTS = ('forum_topic_edited', 'forum_topic_closed', 'forum_topic_reope
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 FLOOR = {
     'tasks': ('pr_claimed', 'uid', 'record_path', 'log'), 'task_iterations': ('summary', 'record'),
     'messages': ('prepare_failures', 'prepare_retry_at'), 'close_items': ('created',),
@@ -41,6 +43,8 @@ FLOOR = {
     'outbox': ('image_source', 'task', 'sender'), 'envelope_effects': ('retry',),
     'envelopes': ('prompt_effect', 'prompt_message', 'prompt_date'), 'waits': ('source_worker',),
 }
+WORKER_PROVENANCE = ('launch_source TEXT', 'route_reason TEXT', 'resolved_route TEXT', 'override_source TEXT',
+                     'override_message INTEGER')
 RETIRED_TRIGGERS = ('task_space_close', 'task_space_round', 'task_park_end')
 RETIRED_TABLES = ('task_space_saves', 'task_parks', 'idle_trims', 'idle_trim_workers', 'results_fade_claims',
                   'results_blocked', 'results_shrunk', 'code_request_writes', 'code_requests', 'host_samples',
@@ -49,12 +53,29 @@ RETIRED_TABLES = ('task_space_saves', 'task_parks', 'idle_trims', 'idle_trim_wor
 RETIRED_COLUMNS = {'tasks': {'copy', 'copy_reason'}, 'close_items': {'nudged'},
                    'wait_jobs': {'then_provider', 'then_prompt', 'then_model', 'then_effort', 'then_work'}}
 RETIRED_SETTINGS = ('close_save_holds', 'close_clears_space', 'idle_trim',
-                    'envelope_prompt_exit', 'envelope_prompt_date', 'plugin_chats')
+                    'envelope_prompt_exit', 'envelope_prompt_date', 'plugin_chats',
+                    'closed_worktree_cleanup_enabled', 'closed_worktree_cleanup_cursor', 'results_trim',
+                    'job_limits_scratch_cursor', 'session_cleanup_cursor', 'session_cleanup_scan',
+                    'cleanup_report_since', 'cleanup_report_cursor')
 RETIRED_SETTING_PATTERNS = ('close_saves_*', 'closed_copy_*', 'stray_report_*')
+RETIRED_SWEEPS = ('scratch-worktree', 'closed-copy-delete', 'idle-trim')
+
+
+RETRY_LIMIT = 300
 
 
 def retry_delay(attempts, retry_after=None):
-    return retry_after if retry_after is not None else min(300, 2 ** min(attempts + 1, 8))
+    return retry_after if retry_after is not None else min(RETRY_LIMIT, 2 ** min(attempts + 1, 8))
+
+
+def retry_due(alias):
+    """SQL that holds when the retry of row alias is due; bind the current time to all three placeholders.
+
+    A clock that stands further behind retry_scheduled than the wait was long has stepped back since the retry was
+    scheduled, so the retry is due now instead of being held for the size of the step. A retry from before the
+    column holds 0 and gets the old rule: due once more than RETRY_LIMIT ahead, the furthest an outbox retry went."""
+    return ('({0}.next_attempt<=? OR {0}.retry_scheduled-?>{0}.next_attempt-{0}.retry_scheduled'
+            ' OR ({0}.retry_scheduled=0 AND {0}.next_attempt-?>%d))' % RETRY_LIMIT).format(alias)
 
 
 MESSAGE_LIMIT = 4096
@@ -101,11 +122,6 @@ def _known_token_scrubber(vault=None, strict=False, min_length=16):
     return Scrubber.of((form, '[token]') for form, _ in forms)
 
 
-def _redact_known_tokens(text, vault=None):
-    clean = _known_token_scrubber(vault)(text)
-    return clean, clean != text
-
-
 def _open_fence_at(text, cut):
     opening = None
     position = 0
@@ -133,10 +149,6 @@ def _cut_parts(text, cut):
     return text[:cut].rstrip(), text[cut:].lstrip()
 
 
-def _rendered_length(text):
-    return len(html_to_text(markdown_to_html(text), link_urls=False))
-
-
 def _take_rendered(text, limit, next_limit=None):
     length = _rendered_length(text)
     if length <= limit:
@@ -145,7 +157,7 @@ def _take_rendered(text, limit, next_limit=None):
     remaining_capacity = ((max(0, length - limit) + next_limit - 1) // next_limit) * next_limit
     end = min(len(text), limit * 2)
     while True:
-        spans = list(inline_spans(text, end))
+        spans = protected_spans(text, end)
         end = max([end] + [finish for _, finish in spans])
         window = text[:end]
         if end == len(text) or _rendered_length(window) > limit:
@@ -187,9 +199,12 @@ def _take_rendered(text, limit, next_limit=None):
     return _cut_parts(text, low)
 
 
-def _split_rendered(text, limit):
+def _split_rendered(text, limit, most=None):
+    """Parts of at most `limit` rendered characters; past `most` parts the unsplit rest is one last item."""
     parts = []
     while text:
+        if len(parts) == most:
+            return parts + [text]
         part, text = _take_rendered(text, limit)
         parts.append(part)
     return parts
@@ -237,6 +252,7 @@ class Store(WaitStore):
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS job_size_alarms (task INTEGER PRIMARY KEY, base INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS job_results_sizes (task INTEGER PRIMARY KEY, bytes INTEGER NOT NULL, measured REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS storage_samples (root TEXT NOT NULL, taken REAL NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(root,taken));
                 CREATE TABLE IF NOT EXISTS topics (
                     id TEXT PRIMARY KEY, chat INTEGER NOT NULL, thread INTEGER NOT NULL,
                     name TEXT NOT NULL, telegram_title TEXT, cwd TEXT NOT NULL, provider TEXT,
@@ -285,7 +301,8 @@ class Store(WaitStore):
                     host TEXT, work TEXT NOT NULL DEFAULT 'research', started_at REAL, no_handoff INTEGER,
                     handoff TEXT, kind TEXT, routed_from TEXT,
                     iteration INTEGER NOT NULL DEFAULT 0 CHECK(iteration>=0),
-                    resume_of INTEGER REFERENCES workers(id), pstack_at_pin INTEGER);
+                    resume_of INTEGER REFERENCES workers(id), pstack_at_pin INTEGER, launch_source TEXT,
+                    route_reason TEXT, resolved_route TEXT, override_source TEXT, override_message INTEGER);
                 CREATE UNIQUE INDEX IF NOT EXISTS workers_resume_of ON workers(resume_of) WHERE resume_of IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS worker_briefs (
                     worker INTEGER PRIMARY KEY REFERENCES workers(id) ON DELETE CASCADE,
@@ -324,9 +341,16 @@ class Store(WaitStore):
                     reaction_state TEXT NOT NULL DEFAULT 'sent', reaction_retry REAL NOT NULL DEFAULT 0,
                     reaction_attempts INTEGER NOT NULL DEFAULT 0, reaction_first_failed REAL,
                     as_document INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL DEFAULT 0,
-                    image_source TEXT, task INTEGER, sender TEXT);
+                    image_source TEXT, task INTEGER, sender TEXT, retry_scheduled REAL NOT NULL DEFAULT 0,
+                    reply_quote TEXT, album_parent INTEGER, stream TEXT);
                 CREATE TABLE IF NOT EXISTS outbox_uploads (
                     outbox INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE, error TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS outbox_media (
+                    outbox INTEGER NOT NULL REFERENCES outbox(id) ON DELETE CASCADE, position INTEGER NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('photo','video')), path TEXT NOT NULL, cover TEXT,
+                    start_timestamp INTEGER, telegram_message INTEGER, PRIMARY KEY(outbox,position));
+                CREATE INDEX IF NOT EXISTS outbox_media_messages ON outbox_media(telegram_message)
+                    WHERE telegram_message IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS attachments (
                     id INTEGER PRIMARY KEY, topic TEXT NOT NULL REFERENCES topics(id),
                     message INTEGER NOT NULL, file_id TEXT NOT NULL, mime TEXT NOT NULL,
@@ -359,7 +383,8 @@ class Store(WaitStore):
                     message INTEGER, text TEXT, attempts INTEGER NOT NULL DEFAULT 0,
                     next_attempt REAL NOT NULL DEFAULT 0,
                     state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','done','failed')),
-                    created REAL NOT NULL, thread INTEGER, retry INTEGER NOT NULL DEFAULT 0);
+                    created REAL NOT NULL, thread INTEGER, retry INTEGER NOT NULL DEFAULT 0,
+                    retry_scheduled REAL NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS problems (
                     id INTEGER PRIMARY KEY, created REAL NOT NULL, area TEXT NOT NULL, code TEXT NOT NULL,
                     detail TEXT, topic TEXT, task INTEGER, worker INTEGER, message INTEGER, attachment INTEGER);
@@ -391,7 +416,7 @@ class Store(WaitStore):
                 CREATE TABLE IF NOT EXISTS worker_ledger_pending (
                     message INTEGER PRIMARY KEY REFERENCES messages(id), worker INTEGER NOT NULL REFERENCES workers(id),
                     attempted REAL NOT NULL DEFAULT 0);
-            """
+            """ + land_requests.SCHEMA
             version = self.db.execute('PRAGMA user_version').fetchone()[0]
             upgrade = version < SCHEMA_VERSION and self.db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone() is not None
@@ -400,6 +425,18 @@ class Store(WaitStore):
             for statement in schema.split(';'):
                 if statement.strip():
                     self.db.execute(statement)
+            for table in ('outbox', 'envelope_effects'):
+                if 'retry_scheduled' not in self._columns(table):
+                    self.db.execute('ALTER TABLE %s ADD COLUMN retry_scheduled REAL NOT NULL DEFAULT 0' % table)
+            if 'reply_quote' not in self._columns('outbox'):
+                self.db.execute('ALTER TABLE outbox ADD COLUMN reply_quote TEXT')
+            if 'album_parent' not in self._columns('outbox'):
+                self.db.execute('ALTER TABLE outbox ADD COLUMN album_parent INTEGER')
+            if 'holder' not in self._columns('land_requests'):
+                self.db.execute('ALTER TABLE land_requests ADD COLUMN ' + land_requests.HOLDER_COLUMN)
+            for column in WORKER_PROVENANCE:
+                if column.split()[0] not in self._columns('workers'):
+                    self.db.execute('ALTER TABLE workers ADD COLUMN ' + column)
             for event in ('INSERT', 'UPDATE OF status'):
                 self.db.execute('''CREATE TRIGGER IF NOT EXISTS worker_temp_%s AFTER %s ON workers
                     WHEN NEW.status IN ('done','interrupted') BEGIN
@@ -429,6 +466,8 @@ class Store(WaitStore):
                 message INTEGER PRIMARY KEY REFERENCES messages(id), host TEXT NOT NULL, turn TEXT NOT NULL,
                 FOREIGN KEY(host,turn) REFERENCES parent_reply_turns(host,turn))''')
             self.db.execute('CREATE INDEX IF NOT EXISTS parent_reply_owner_turn ON parent_reply_owners(host,turn)')
+            from .parent_streams import install as install_streams
+            install_streams(self)
             for statement in (
                 'CREATE UNIQUE INDEX IF NOT EXISTS messages_telegram ON messages(topic,telegram_message) WHERE telegram_message IS NOT NULL',
                 'CREATE INDEX IF NOT EXISTS messages_workers ON messages(source_worker)',
@@ -489,7 +528,7 @@ class Store(WaitStore):
                                  self.directory / 'records'))
 
     def _retire(self):
-        """Drop the tables, triggers, columns and settings of retired features, once."""
+        """Drop the tables, triggers, columns, settings and sweep failures of retired features, once."""
         for name in RETIRED_TRIGGERS:
             self.db.execute('DROP TRIGGER IF EXISTS ' + name)
         for name in RETIRED_TABLES:
@@ -501,6 +540,7 @@ class Store(WaitStore):
         self.db.execute('DELETE FROM settings WHERE key IN (%s) OR %s' % (
             ','.join('?' * len(RETIRED_SETTINGS)), ' OR '.join(['key GLOB ?'] * len(RETIRED_SETTING_PATTERNS))),
             RETIRED_SETTINGS + RETIRED_SETTING_PATTERNS)
+        self.db.execute('DELETE FROM sweep_failures WHERE sweep IN (%s)' % ','.join('?' * len(RETIRED_SWEEPS)), RETIRED_SWEEPS)
 
     def chat(self):
         return self.get('group')
@@ -563,24 +603,15 @@ class Store(WaitStore):
     @contextmanager
     def transaction(self):
         nested = self.db.in_transaction
-        self.db.execute('SAVEPOINT store_change' if nested else 'BEGIN IMMEDIATE')
+        self.db.open_change('BEGIN IMMEDIATE')
         started = time.monotonic()
-        pending = set()
         try:
             yield
         except BaseException:
-            if nested:
-                self.db.execute('ROLLBACK TO store_change')
-                self.db.execute('RELEASE store_change')
-            else:
-                self.db.rollback()
+            self.db.close_change(False)
             raise
         else:
-            if nested:
-                self.db.execute('RELEASE store_change')
-            else:
-                self.db.commit()
-                pending, self.record_pending = self.record_pending, set()
+            self.db.close_change(True)
         finally:
             elapsed = time.monotonic() - started
             if not nested and elapsed >= 5:
@@ -589,6 +620,10 @@ class Store(WaitStore):
                 logger.warning('slow transaction seconds=%.3f caller=%s:%s function=%s pid=%s',
                                elapsed, Path(caller.f_code.co_filename).name, caller.f_lineno,
                                caller.f_code.co_name, os.getpid())
+
+    def committed(self):
+        """Write the records of jobs closed by the transaction that just committed."""
+        pending, self.record_pending = self.record_pending, set()
         if pending:
             from .records_documents import write_closes
             write_closes(self, task_ids=pending)
@@ -738,8 +773,7 @@ class Store(WaitStore):
             fields['secrets'] = json.dumps(fields['secrets']) if fields['secrets'] else None
         fields['updated'] = time.time()
         with self.transaction():
-            if reason is not None:
-                self.task_note(task_id, reason, by)
+            entry = self.task_note(task_id, reason, by) if reason is not None else {}
             if fields.get('notes'):
                 records_journal.add_refs(self, task_id, records_journal.folder_refs(fields['notes']))
             self.task_row_write(task_id, fields)
@@ -790,11 +824,11 @@ class Store(WaitStore):
                                       error='The job closed before this worker completed.')
                         self.worker_complete(worker['id'], result, 'interrupted')
                 self.host_logs_changed(task=task_id)
-            if fields.get('status') in ('done', 'dropped'):
                 self.wait_hook('round-end-failed', self.wait_end_blocking, task_id, fields['status'])
                 self.wait_hook('job-trigger-failed', self.wait_task_changed, task_id, fields['status'])
             self.wait_hook('card-refresh-failed', self.refresh_owner_waiting)
-        return self.task_get(task_id)
+        updated = self.task_get(task_id)
+        return dict(updated, land_stops=entry['land_stops']) if 'land_stops' in entry else updated
 
     def _task(self, row):
         task = dict(row)
@@ -870,7 +904,7 @@ class Store(WaitStore):
         return dict(row)
 
     def message_event(self, topic, text, from_name=None, preview=True, source_worker=None):
-        """Post an event silently, or show the owner a note when from_name is set."""
+        """Post an event to a topic, and echo a Telegram note when from_name and event_notes are set."""
         if not self.db.in_transaction:
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
@@ -881,13 +915,10 @@ class Store(WaitStore):
         self.db.execute("INSERT INTO messages(topic,kind,text,created,updated,from_name,source_worker) VALUES (?,'event',?,?,?,?,?)",
                         (topic, text, now, now, from_name, source_worker))
         event = dict(self.db.execute('SELECT * FROM messages WHERE id=last_insert_rowid()').fetchone())
-        if preview and from_name is not None and not self.get('topic_lifecycle:' + topic):
-            preview = text
-            if len(preview) > 800:
-                cut = max(preview.rfind('\n', 400, 799), preview.rfind(' ', 400, 799))
-                preview = preview[:cut if cut > 0 else 799].rstrip() + '…'
-            self.db.execute("INSERT INTO outbox(topic,kind,text) VALUES (?,'local-note',?)",
-                            (topic, '🤖 ' + from_name + '\n' + preview))
+        if preview and from_name is not None and self.get('event_notes', False) is True and not self.get('topic_lifecycle:' + topic):
+            note = note_text(self, from_name, text)
+            if note is not None:
+                self.db.execute("INSERT INTO outbox(topic,kind,text) VALUES (?,'local-note',?)", (topic, note))
         return event
 
     def record_cli_call(self, op, from_name, topic, state, process):
@@ -959,6 +990,8 @@ class Store(WaitStore):
                  isinstance(receipt, dict) and receipt.get('status') == 'uncertain' else 'received')
         saved = receipt if isinstance(receipt, str) else json.dumps(receipt)
         with self.db:
+            if state == 'uncertain':
+                self.uncover_lapsed_notice_rows()
             self.db.executemany('''UPDATE messages SET delivered=?,receipt=?,updated=?
                 WHERE id=? AND (delivered='sent' OR (? AND delivered='pending'))''',
                                 [(state, saved, time.time(), message_id, not sent_only) for message_id in message_ids])
@@ -975,8 +1008,9 @@ class Store(WaitStore):
 
     def messages_uncertain(self):
         with self.db:
-            self.db.execute("""UPDATE messages SET delivered='uncertain',receipt='service_restarted',updated=?
-                WHERE delivered='sent' OR delivered='received' AND receipt='written'""",
+            self.uncover_lapsed_notice_rows()
+            self.db.execute("""UPDATE messages SET delivered='uncertain',updated=?,receipt=CASE delivered
+                WHEN 'sent' THEN 'restarted_unwritten' ELSE 'service_restarted' END WHERE delivered='sent' OR delivered='received' AND receipt='written'""",
                             (time.time(),))
 
     def messages_confirm(self, message_ids, receipt, *, settle_notices=True):
@@ -989,10 +1023,24 @@ class Store(WaitStore):
             if settle_notices:
                 self.settle_restart_notices(message_ids)
 
+    def uncover_lapsed_notice_rows(self):
+        """Before rows can turn uncertain again, uncover the ones that left uncertain since a restart notice named them.
+
+        A notice settles only the uncertainty it named, whatever the wall clock does; a later uncertainty waits for a
+        later notice. An [id, updated] pair saved before this rule covers its row only while that uncertainty lasts."""
+        for key, value in self.db.execute("SELECT key,value FROM settings WHERE key GLOB 'restart_notice:*'").fetchall():
+            notice = json.loads(value)
+            rows = [row for row, updated in (item if isinstance(item, list) else (item, None) for item in notice['rows'])
+                    if self.db.execute("SELECT 1 FROM messages WHERE id=? AND delivered='uncertain' "
+                                       'AND updated=coalesce(?,updated)', (row, updated)).fetchone()]
+            if rows != notice['rows']:
+                self.put(key, dict(notice, rows=rows))
+
     def settle_restart_notices(self, message_ids):
-        """Settle the unchanged uncertain rows covered by confirmed notices."""
+        """Settle the uncertain rows confirmed notices still cover."""
         if not message_ids:
             return
+        self.uncover_lapsed_notice_rows()
         notices = self.db.execute("""SELECT s.key,s.value FROM messages m
             JOIN settings s ON s.key='restart_notice:' || m.topic
             WHERE m.id IN (SELECT value FROM json_each(?)) AND m.kind='restarted'
@@ -1003,13 +1051,13 @@ class Store(WaitStore):
             now = time.time()
             self.db.executemany("""UPDATE messages SET delivered='received',updated=?,
                 receipt=CASE WHEN receipt='prepare_failed' THEN receipt ELSE 'restart_notice' END
-                WHERE id=? AND delivered='uncertain' AND updated=?""",
-                                [(now, row, updated) for row, updated in json.loads(notice['value'])['rows']])
+                WHERE id=? AND delivered='uncertain'""", [(now, row) for row in json.loads(notice['value'])['rows']])
             self.db.execute('DELETE FROM settings WHERE key=?', (notice['key'],))
 
     def messages_unconfirmed(self, message_ids, receipt):
         """A written message the session never replayed before it closed may not be in the conversation."""
         with self.db:
+            self.uncover_lapsed_notice_rows()
             self.db.executemany("""UPDATE messages SET delivered='uncertain',receipt=?,updated=?
                 WHERE id=? AND delivered='received'""",
                                 [(receipt, time.time(), message_id) for message_id in message_ids])
@@ -1026,7 +1074,7 @@ class Store(WaitStore):
                 raise ValueError('Unknown worker')
             saved = self.db.execute("SELECT * FROM messages WHERE source_worker=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
                                     (worker_id,)).fetchone()
-            if saved and saved['created'] >= worker['updated']:
+            if saved and worker['status'] in ('done', 'interrupted'):
                 return dict(saved)
             now = time.time()
             from .worker_storage import handoff_missing
@@ -1175,43 +1223,66 @@ class Store(WaitStore):
                 self.put('coordinator_home_topic', topic_id)
             logger.info("topic bound topic=%s cwd=%s", topic_id, cwd)
 
-    def enqueue_report(self, topic, text, kind="report", reply_to=None, reply_markup=None, edit=None,
-                       image=None, as_document=False, image_source=None, task=None, sender=None):
-        """Queue text for a topic. `edit` names a delivered card to replace in place when the text fits one message."""
-        text = text.strip() or "Finished with no text result."
-        text, known_hit = _redact_known_tokens(text, self.vault)
+    def _redact_report(self, text, known=None):
+        clean = (known or _known_token_scrubber(self.vault))(text)
         labels = Counter()
-        text, count = records_redact.redact(text, counts=labels, replacement='[token]', assignments=False, outbound=True)
+        if clean != text:
+            labels['known'] += 1
+        text, _ = records_redact.redact(clean, counts=labels, replacement='[token]', assignments=False, outbound=True)
         text, shapes = TOKEN.subn('[token]', text)
-        rotation = ''
-        if known_hit or count or shapes:
-            if known_hit:
-                labels['known'] += 1
-            if shapes:
-                labels['shape'] += 1
-            problems.record(self, 'secrets', 'outbound-token', 'labels=' + ','.join(sorted(labels)))
-            rotation = '\n\nA credential was redacted. Rotate it.'
-            text += rotation
-        if image:
-            first, remaining = _take_rendered(text, 1024, next_limit=MESSAGE_LIMIT)
-            parts = [first]
-            if remaining:
-                parts.extend(_split_rendered(remaining, MESSAGE_LIMIT))
-        else:
-            parts = _split_rendered(text, MESSAGE_LIMIT)
+        if shapes:
+            labels['shape'] += 1
+        if not labels:
+            return text, ''
+        problems.record(self, 'secrets', 'outbound-token', 'labels=' + ','.join(sorted(labels)))
+        rotation = '\n\nA credential was redacted. Rotate it.'
+        return text + rotation, rotation
+
+    def enqueue_report(self, topic, text, kind="report", reply_to=None, reply_markup=None, edit=None,
+                       image=None, as_document=False, image_source=None, task=None, sender=None, reply_quote=None,
+                       media=None, rows=None):
+        """Queue text for a topic. `edit` names a delivered card to replace in place when the text fits one message.
+        Only a call with `reply_quote` touches that column, so older databases still take ordinary reports.
+
+        `media` is the staged album manifest beside `image`. The album row never carries a keyboard, so a
+        keyboard whose text fits the caption moves with that text to one companion row. Companions name
+        the album row in album_parent. A `rows` list gains every inserted ID in order; the last one is returned."""
+        text = text.replace('\x00', '').strip()
+        if not text and not image:
+            text = "Finished with no text result."
+        text, rotation = self._redact_report(text)
+        text = fit(text, MESSAGE_LIMIT)
+        first, remaining = _take_rendered(text, 1024 if image else MESSAGE_LIMIT, next_limit=MESSAGE_LIMIT)
+        parts = [first, *_split_rendered(remaining, MESSAGE_LIMIT, 3 if kind == 'parent-reply' else None)]
         if kind == 'parent-reply' and len(parts) > 4:
             notice = "\n\n(Cut here. The rest is in this chat's own history.)" + rotation
             parts = parts[:3] + [_split_rendered(parts[3], MESSAGE_LIMIT - len(notice))[0] + notice]
         edit = edit if len(parts) == 1 and not image else None
+        if media and reply_markup and len(parts) == 1:
+            parts = ['', *parts]
+        album = None
         for index, part in enumerate(parts):
             markup = json.dumps(reply_markup) if reply_markup and index == len(parts) - 1 else None
             cursor = self.db.execute("""INSERT INTO outbox
                 (topic,kind,text,reply_to,reply_markup,edit_message,image,as_document,created,retired,image_source,task,
                 sender) VALUES (?,?,?,?,?,?,?,?,?,
-                EXISTS(SELECT 1 FROM settings WHERE key=? AND json_extract(value,'$.state') IS NOT NULL),?,?,?)""",
+                ?!='poll-stop' AND EXISTS(SELECT 1 FROM settings WHERE key=? AND json_extract(value,'$.state') IS NOT NULL),
+                ?,?,?)""",
                                      (topic, kind, part, None if edit else reply_to, markup, edit,
                                       image if index == 0 else None, int(bool(as_document and image and index == 0)),
-                                      time.time(), 'topic_lifecycle:' + topic, image_source if index == 0 else None, task, sender))
+                                      time.time(), kind, 'topic_lifecycle:' + topic, image_source if index == 0 else None,
+                                      task, sender))
+            if rows is not None:
+                rows.append(cursor.lastrowid)
+            if reply_quote and index == 0 and not edit:
+                self.db.execute('UPDATE outbox SET reply_quote=? WHERE id=?', (reply_quote, cursor.lastrowid))
+            if album:
+                self.db.execute('UPDATE outbox SET album_parent=? WHERE id=?', (album, cursor.lastrowid))
+            if media and index == 0:
+                album = cursor.lastrowid
+                self.db.executemany('INSERT INTO outbox_media(outbox,position,kind,path,cover,start_timestamp) '
+                                    'VALUES (?,?,?,?,?,?)', [(album, item['position'], item['kind'], item['path'],
+                                                              item['cover'], item['start_timestamp']) for item in media])
         return cursor.lastrowid
 
     def _forwarded_from(self, message):
@@ -1275,6 +1346,10 @@ class Store(WaitStore):
             if 'my_chat_member' in update:
                 from .setup_flow import membership
                 return membership(self, update['my_chat_member'])
+            if ('poll_answer' in update or 'poll' in update) and 'message' not in update:
+                from . import polls
+                handler = polls.accept_answer if 'poll_answer' in update else polls.accept_poll
+                return self.wait_hook('poll-update-failed', handler, self, update.get('poll_answer', update.get('poll'))) or 'invalid'
             if 'message' not in update:
                 return 'ignored'
             message = update['message']
@@ -1459,7 +1534,7 @@ class Store(WaitStore):
         elif message.get('text'):
             text = entities_to_markdown(text, message.get('entities'))
         row = self._save_owner_message(topic, message["message_id"], text, reply,
-                                       [media] if media else None, forwarded_from=forwarded_from)
+                                       [media] if media else None, forwarded_from=forwarded_from, quote=quote_text(message))
         if forwarded_from is None and reply is not None and not text.lstrip().startswith('/'):
             from .waits import accept_reply
             self.wait_hook('reply-trigger-failed', accept_reply, self, topic, reply, row['id'], text)
@@ -1485,54 +1560,71 @@ class Store(WaitStore):
                     '%.1f' % (time.time() - date) if type(date) is int else 'unknown')
         return "queued"
 
-    def _save_owner_message(self, topic, message, text, reply=None, images=None, reacted_to=None, forwarded_from=None):
+    def _save_owner_message(self, topic, message, text, reply=None, images=None, reacted_to=None, forwarded_from=None,
+                            quote=None):
+        """Save an owner message. A reply names its same-topic parent: the exact selected line as one JSON
+        string when Telegram sent a valid quote, otherwise the parent's first 300 characters."""
         if images is None:
             images = [dict(row) for row in self.db.execute(
                 'SELECT file_id,mime,size,group_id,name,path FROM attachments WHERE topic=? AND message=?',
                 (topic, message))] or None
         if reply is not None:
-            row = self.db.execute('''SELECT text FROM outbox WHERE topic=? AND telegram_message=?''',
-                                  (topic, reply)).fetchone()
+            row = self.db.execute('''SELECT o.text,m.position,(SELECT COUNT(*) FROM outbox_media c WHERE c.outbox=o.id)
+                AS items FROM outbox_media m JOIN outbox o ON o.id=m.outbox WHERE m.telegram_message=? AND o.topic=?
+                ORDER BY o.id DESC LIMIT 1''', (reply, topic)).fetchone()
+            if row is not None:
+                row = {'text': 'Album item %d of %d. %s' % (row['position'] + 1, row['items'], row['text'])}
+            if row is None:
+                row = self.db.execute('''SELECT text FROM outbox WHERE topic=? AND telegram_message=?''',
+                                      (topic, reply)).fetchone()
             if row is None:
                 row = self.db.execute('SELECT text FROM messages WHERE topic=? AND telegram_message=?',
                                       (topic, reply)).fetchone()
             if row:
-                quote = ' '.join(row['text'].split())[:300]
-                text = 'Replying to: ' + quote + '\n' + text
+                preview = json.dumps(quote, ensure_ascii=False) if quote else ' '.join(row['text'].split())[:300]
+                text = 'Replying to: ' + preview + '\n' + text
         kind = 'owner'
         if forwarded_from is not None:
             kind = 'forwarded'
             text = 'Forwarded from ' + json.dumps(forwarded_from, ensure_ascii=False) + ':\n' + text
         return self.message_save(topic, kind, text, telegram_message=message, images=images, reacted_to=reacted_to)
 
-
     def pending_delivery(self, media=None, busy=()):
         """Return the oldest ready row of a topic not in busy, text before images; media picks one lane."""
         if self.get('setup_problem') == 'removed':
             return None
+        now = time.time()
         row = self.db.execute("""SELECT o.*,t.chat,t.thread,u.error AS upload_error
             FROM outbox o JOIN topics t ON t.id=o.topic LEFT JOIN outbox_uploads u ON u.outbox=o.id
-            WHERE o.delivered=0 AND o.retired=0 AND (t.chat=? OR o.kind='group-setup') AND o.next_attempt<=?
+            WHERE o.delivered=0 AND o.retired=0 AND (t.chat=? OR o.kind='group-setup')
+            AND """ + retry_due('o') + """
             AND (o.kind!='local-note' OR NOT EXISTS
                 (SELECT 1 FROM settings WHERE key='topic_lifecycle:'||o.topic AND json_extract(value,'$.state') IS NOT NULL))
             AND (? != 'topics_off' OR t.thread=0) AND NOT EXISTS
             (SELECT 1 FROM outbox p WHERE p.topic=o.topic AND p.delivered=0 AND p.retired=0 AND p.id<o.id)
             AND (? IS NULL OR (o.image IS NOT NULL)=?) AND o.topic NOT IN (SELECT value FROM json_each(?))
-            ORDER BY o.image IS NOT NULL, o.id LIMIT 1""", (self.chat(), time.time(), self.get('setup_problem') or '',
-                                                          media, media, json.dumps(list(busy)))).fetchone()
-        if row is None:
-            return None
-        result = dict(row)
-        return result
+            ORDER BY o.image IS NOT NULL, o.id LIMIT 1""", (self.chat(), now, now, now,
+                                                          self.get('setup_problem') or '', media, media,
+                                                          json.dumps(list(busy)))).fetchone()
+        return dict(row, text=row['text'].replace('\x00', '')) if row else None
 
     def outbox_has_pending(self):
+        """Whether a queued row can still go out. A topic whose oldest open row is a held album waits for the
+        owner, not a restart, and so does every row queued behind it in that topic."""
         if self.get('owner') is None or self.chat() is None:
             return False
         return self.db.execute('''SELECT 1 FROM outbox o JOIN topics t ON t.id=o.topic
-            WHERE o.delivered=0 AND o.retired=0 AND t.chat=? LIMIT 1''',
-                               (self.chat(),)).fetchone() is not None
+            WHERE o.delivered=0 AND o.retired=0 AND t.chat=? AND NOT EXISTS (SELECT 1 FROM settings
+            WHERE key='album_attempt:'||(SELECT MIN(h.id) FROM outbox h WHERE h.topic=o.topic AND h.delivered=0 AND h.retired=0)
+            AND json_extract(value,'$.held') IS NOT NULL) LIMIT 1''', (self.chat(),)).fetchone() is not None
 
     def delivered(self, row_id, telegram_message):
+        """Mark a row delivered. An album passes its ordered message IDs; the row keeps the first.
+        A poll prompt passes its message ID with the poll identity, bound in the same transaction."""
+        from .polls import bind, receipt
+        poll = receipt(telegram_message)
+        ids = telegram_message if isinstance(telegram_message, list) and poll is None else None
+        telegram_message = ids[0] if ids else poll['message_id'] if poll else telegram_message
         with self.db:
             previous = self.db.execute("""SELECT reaction_desired,reaction_sent,reaction_state,
                 reaction_retry,reaction_attempts,reaction_first_failed FROM outbox WHERE telegram_message=? AND id!=?
@@ -1545,15 +1637,22 @@ class Store(WaitStore):
                                AND topic=(SELECT topic FROM outbox WHERE id=?)""", (telegram_message, row_id, row_id))
             self.db.execute("UPDATE outbox SET delivered=1,telegram_message=? WHERE id=?", (telegram_message, row_id))
             self.db.execute('DELETE FROM outbox_uploads WHERE outbox=?', (row_id,))
+            if ids:
+                self.db.executemany('UPDATE outbox_media SET telegram_message=? WHERE outbox=? AND position=?',
+                                    [(value, row_id, position) for position, value in enumerate(ids)])
+            self.db.execute('DELETE FROM settings WHERE key=?', ('album_attempt:%d' % row_id,))
+            if poll:
+                bind(self, row_id, poll)
             image = self.db.execute('SELECT image FROM outbox WHERE id=?', (row_id,)).fetchone()
+            if image and image['image']:
+                self.db.cleanup_outbox_file(image['image'], self.directory / 'outbox-attachments')
             logger.info("outbox delivered id=%s", row_id)
-        if image and image['image']:
-            remove_outbox_file(image['image'], self.directory / 'outbox-attachments', self)
 
     def effect_failed(self, effect, retry_after=None):
         """Schedule an envelope effect again. The caller owns the transaction."""
-        self.db.execute('UPDATE envelope_effects SET attempts=attempts+1,next_attempt=? WHERE id=?',
-                        (time.time() + retry_delay(effect['attempts'], retry_after), effect['id']))
+        now = time.time()
+        self.db.execute('UPDATE envelope_effects SET attempts=attempts+1,next_attempt=?,retry_scheduled=? WHERE id=?',
+                        (now + retry_delay(effect['attempts'], retry_after), now, effect['id']))
 
     def edit_failed(self, row_id):
         """The card cannot be edited any more; send the page as a new message instead."""
@@ -1570,10 +1669,12 @@ class Store(WaitStore):
                 self.db.cleanup_outbox_file(image['image'], self.directory / 'outbox-attachments')
 
     def refuse_upload(self, row, text):
-        """Record the refusal before releasing the row and its staged file."""
+        """Record the refusal before releasing the row, its unsent album companions, and its staged files."""
         with self.transaction():
             status = self.db.execute('SELECT error FROM outbox_uploads WHERE outbox=?', (row['id'],)).fetchone()
-            self.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (row['id'],))
+            self.db.execute('UPDATE outbox SET retired=1 WHERE id=? OR album_parent=? AND delivered=0',
+                            (row['id'], row['id']))
+            self.db.execute('DELETE FROM settings WHERE key=?', ('album_attempt:%d' % row['id'],))
             self.db.execute('INSERT INTO outbox_uploads(outbox,error) VALUES (?,?) '
                             'ON CONFLICT(outbox) DO UPDATE SET error=excluded.error', (row['id'], text))
             self.db.cleanup_outbox_file(row['image'], self.directory / 'outbox-attachments')
@@ -1581,8 +1682,18 @@ class Store(WaitStore):
                 self.message_event(row['sender'], 'Telegram refused the queued attachment (outbox %d). %s' %
                                    (row['id'], text), from_name='Telegram', preview=False)
 
+    def retire_text(self, row, reason):
+        with self.db:
+            self.db.execute('UPDATE outbox SET retired=1 WHERE id=?', (row['id'],))
+            if row['kind'] == 'owner-waiting' and reason == 'telegram=400':
+                self.put('owner_waiting_rejected', row['id'])
+            problems.record(self, 'outbox', 'text-retired', 'outbox=%s kind=%s %s' % (row['id'], row['kind'], reason),
+                            topic=row['topic'])
+
     def delivery_failed(self, row, retry_after=None):
         delay = retry_delay(row["attempts"], retry_after)
+        now = time.time()
         with self.db:
-            self.db.execute("UPDATE outbox SET attempts=attempts+1,next_attempt=? WHERE id=?", (time.time() + delay, row["id"]))
+            self.db.execute("UPDATE outbox SET attempts=attempts+1,next_attempt=?,retry_scheduled=? WHERE id=?",
+                            (now + delay, now, row["id"]))
             logger.info("outbox retry id=%s delay=%s", row["id"], delay)

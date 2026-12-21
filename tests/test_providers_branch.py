@@ -1,8 +1,6 @@
 """Adapters without provider branches cannot borrow another provider's launch or result."""
 
-import ast
 import asyncio
-import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,18 +39,25 @@ class ProviderBranchTests(unittest.IsolatedAsyncioTestCase):
             child.assert_not_called()
             self.runner.codex_broker.environment.assert_not_called()
 
-    def test_unknown_argv_branch_raises(self):
-        """Kills m0-else-codex at the branch behind the unchanged admission gate."""
-        tree = ast.parse(inspect.getsource(providers))
-        branch = next(node for node in ast.walk(tree)
-                      if isinstance(node, ast.If) and isinstance(node.body[0], ast.Assign)
-                      and any(isinstance(target, ast.Name) and target.id == 'command'
-                              for target in node.body[0].targets))
-        code = compile(ast.Module(body=[branch], type_ignores=[]), providers.__file__, 'exec')
-        scope = dict(provider='zz', acp_factory=None, command=['dummy-adapter'],
-                     effort='medium', control=None, secret_names=(), fresh=True, self=self.runner)
-        with self.assertRaisesRegex(ValueError, '^Unknown provider$'):
-            exec(code, providers.__dict__.copy(), scope)
+    async def test_unknown_name_without_an_adapter_never_gets_a_command_line(self):
+        """Kills m0-else-codex: a name with a binary and no adapter is refused before a host or an argv exists."""
+        self.runner.binaries['yy'] = 'dummy-binary'
+        self.runner.codex_broker = Mock()
+        for attach in (False, True):
+            with self.subTest(attach=attach), \
+                    patch('coordinator.providers.HostClient.launch',
+                          AsyncMock(side_effect=AssertionError('host launched'))) as launch, \
+                    patch('coordinator.providers.HostClient.attach',
+                          side_effect=AssertionError('host attached')) as attached, \
+                    patch.object(self.runner, 'launch_secrets', AsyncMock()) as secrets:
+                with self.assertRaisesRegex(ValueError, '^Unknown provider$'):
+                    await self.runner.run('yy', 'dummy prompt', self.root, None, fresh=True, attach=attach,
+                                          host_id='dummy-host' if attach else None)
+                launch.assert_not_awaited()
+                attached.assert_not_called()
+                secrets.assert_not_awaited()
+        self.runner.codex_broker.environment.assert_not_called()
+        self.assertFalse((self.store.directory / 'hosts').exists())
 
     async def test_unknown_adapter_is_refused_without_a_host_or_environment(self):
         """A registered adapter alone must not receive a Codex home or inherited environment."""

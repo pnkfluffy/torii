@@ -15,12 +15,20 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('public_snapshot', ROOT / 'scripts/public_snapshot.py')
 snapshot = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(snapshot)
-KEEP = set(json.loads((ROOT / snapshot.MANIFEST).read_text())['keep'])
+MANIFEST = json.loads((ROOT / snapshot.MANIFEST).read_text())
+KEEP = set(MANIFEST['keep'])
+OMIT = set(MANIFEST['omit'])
 TORII = 'coordinator/defaults/Torii.md'
+SKILLS_PREFIX = '.agents/skills/'
 SOURCES = sorted([TORII, 'AGENTS.md'] + [path.relative_to(ROOT).as_posix()
                                          for path in (ROOT / '.agents/skills').rglob('*') if path.is_file()])
 FILE_SUFFIXES = {'md', 'py', 'json', 'jsonl', 'txt', 'sh', 'sqlite', 'toml'}
 PLACEHOLDER = re.compile(r'\{(\w+)\}')
+
+
+def unclassified_sources(sources=SOURCES, keep=KEEP, omit=OMIT):
+    return [name for name in sources
+            if name not in keep and not (name.startswith(SKILLS_PREFIX) and name in omit)]
 
 
 def variants():
@@ -41,8 +49,23 @@ def code_words(exists):
 
 
 class InstructionReferenceTests(unittest.TestCase):
-    def test_sources_are_all_kept_in_public(self):
-        self.assertEqual([name for name in SOURCES if name not in KEEP], [])
+    def test_sources_are_classified_and_core_instructions_are_kept(self):
+        self.assertEqual(unclassified_sources(), [])
+        self.assertEqual(KEEP & OMIT, set())
+        self.assertIn('.agents/skills/verify/SKILL.md', KEEP)
+        self.assertEqual(unclassified_sources([TORII, 'AGENTS.md'], set(), {TORII, 'AGENTS.md'}),
+                         [TORII, 'AGENTS.md'])
+        self.assertEqual(unclassified_sources(['.agents/skills/private/SKILL.md'], set(),
+                                              {'.agents/skills/private/SKILL.md'}), [])
+        self.assertEqual(unclassified_sources(['.agents/skills/unclassified/SKILL.md'], set(), set()),
+                         ['.agents/skills/unclassified/SKILL.md'])
+        sides = {}
+        for name, side, _, _ in variants():
+            sides.setdefault(name, set()).add(side)
+        for name in SOURCES:
+            expected = {'private', 'public'} if name in KEEP else {'private'}
+            with self.subTest(source=name):
+                self.assertEqual(sides.get(name), expected)
 
     def test_test_modules_exist(self):
         for name, side, text, exists in variants():

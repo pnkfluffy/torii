@@ -5,7 +5,7 @@ import json
 import re
 import time
 
-from . import opencode_accounts, parent_replies, parent_state
+from . import opencode_accounts, parent_replies, parent_state, stream_stops
 
 
 RETRY_SECONDS = 30
@@ -72,6 +72,12 @@ def owner_cursor(store, key):
                             (parent_state.key_topic(store, key),)).fetchone()[0]
 
 
+def written(store, rows):
+    """The rows an earlier session of the chat can prove: not the ones a restart caught before their host write."""
+    return {row[0] for row in store.db.execute("SELECT id FROM messages WHERE id IN (SELECT value FROM json_each(?)) "
+                                               "AND receipt IS NOT 'restarted_unwritten'", (json.dumps(list(rows)),))}
+
+
 def confirm(session):
     from . import opencode_runtime
     if not session.session_id:
@@ -79,7 +85,8 @@ def confirm(session):
     rows = [row['id'] for row in session.store.db.execute(
         "SELECT id FROM messages WHERE topic=? AND (delivered='uncertain' OR receipt='written')",
         (parent_state.key_topic(session.store, session.key),))]
-    seen = opencode_runtime.parent_receipts(session.root, session.session_id, rows, all_sessions=True) if rows else set()
+    seen = opencode_runtime.parent_receipts(session.root, session.session_id, rows,
+                                            earlier=written(session.store, rows)) if rows else set()
     session.store.messages_confirm(seen, 'transcript', settle_notices=False)
 
 
@@ -90,7 +97,7 @@ def unanswered(store, key, rows):
         "SELECT id FROM messages WHERE topic=? AND delivered='uncertain'", (topic,))]
     if uncertain:
         seen = opencode_runtime.parent_receipts(opencode_runtime.parent_root(store, key),
-                                               store.get(key + '_session'), uncertain, all_sessions=True)
+                                               store.get(key + '_session'), uncertain, earlier=written(store, uncertain))
         store.messages_confirm(seen, 'transcript', settle_notices=False)
     recovery = store.get(key + '_lost_turns') or {}
     wanted = set(rows) | set(store.get(key + '_turn') or []) | set(store.get(key + '_lost') or [])
@@ -108,7 +115,8 @@ def unanswered(store, key, rows):
                 wanted.update(int(item) for item in re.findall(r'\bmessage=(\d+)\b', row['text']))
         elif row['delivered'] in ('pending', 'sent', 'uncertain'):
             wanted.add(row['id'])
-    actual = [row['id'] for row in messages if row['id'] in wanted and row['id'] not in noise]
+    wanted -= noise | stream_stops.fenced(store, wanted)
+    actual = [row['id'] for row in messages if row['id'] in wanted]
     store.db.executemany("UPDATE messages SET delivered='received',receipt='superseded',updated=? WHERE id=? "
                          "AND (receipt IS NULL OR receipt!='superseded')",
                          [(time.time(), row) for row in noise])
@@ -120,9 +128,14 @@ def unanswered(store, key, rows):
 
 
 def failed(session, code, detail, rows, owner=None):
-    """Record a dead turn: wait out a quota, retry a transient failure up to MAX_ATTEMPTS, or settle it."""
+    """Record a dead turn: wait out a quota, retry a transient failure up to MAX_ATTEMPTS, or settle it. A turn
+    whose every message the owner stopped has nothing left to recover, and a settled failure leaves out each
+    message the owner stopped, of this turn or an earlier attempt."""
     store, key, session_id = session.store, session.key, session.session_id
     previous = state(store, key)
+    held = stream_stops.fenced(store, set(rows) | set(previous.get('rows', [])))
+    if rows and not set(rows) - held:
+        return
     same = previous.get('identity') == identity(store) and (previous.get('code') == code or
                                                             not {code, previous.get('code')} & set(QUOTA))
     attempts = previous.get('attempts', 0) + 1 if same else 1
@@ -133,8 +146,8 @@ def failed(session, code, detail, rows, owner=None):
         turn = store.db.execute('SELECT turn FROM parent_reply_turns WHERE host=? AND checked=0 ORDER BY rowid DESC',
                                 (session.host_id,)).fetchone()
         with store.transaction():
-            parent_replies.failed(session, turn[0] if turn else 'recovery', sorted(set(rows) | set(previous.get('rows', []))),
-                                  code, detail)
+            parent_replies.failed(session, turn[0] if turn else 'recovery',
+                                  sorted((set(rows) | set(previous.get('rows', []))) - held), code, detail)
             for name in ('_opencode_recovery', '_lost_turns', '_lost', '_turn'):
                 store.put(key + name, None)
         return

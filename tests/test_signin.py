@@ -555,6 +555,45 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.envelopes()[1]['state'], 'cancelled')
         self.assertNotIn(kept[0].name, discover_accounts(self.store, self.accounts))
 
+    async def test_cancel_while_the_login_process_starts_stops_the_sign_in(self):
+        spawn = asyncio.create_subprocess_exec
+        cancels = []
+
+        async def spawn_then_cancel(*arguments, **options):
+            process = await spawn(*arguments, **options)
+            if 'login' in arguments and not cancels:
+                cancels.append(self.account_control('account.signin_cancel').ok)
+            return process
+
+        self.start()
+        self.assertTrue(self.account_control().ok)
+        with patch('coordinator.signin.asyncio.create_subprocess_exec', spawn_then_cancel):
+            await until(lambda: self.store.get(KEY) is None or self.envelopes(), 'the sign-in to end or post a card')
+        self.assertEqual(cancels, [True])
+        self.assertEqual(self.envelopes(), [])
+        self.assertIsNone(self.store.get(KEY))
+        self.assertIn('Claude sign-in cancelled. No account was added.', self.texts()[-1])
+
+    async def test_cancel_as_the_link_appears_is_not_overwritten_by_the_card(self):
+        find = sign_in_link
+        cancels = []
+
+        def find_then_cancel(text):
+            link = find(text)
+            if link and not cancels:
+                cancels.append(None)
+                asyncio.get_running_loop().call_soon(
+                    lambda: cancels.append(self.account_control('account.signin_cancel').ok))
+            return link
+
+        self.start()
+        self.assertTrue(self.account_control().ok)
+        with patch('coordinator.signin.sign_in_link', find_then_cancel):
+            await until(lambda: self.store.get(KEY) is None or (cancels[1:] and self.store.get(KEY)['state'] == 'code'),
+                        'the sign-in to end or overwrite the cancel')
+        self.assertEqual(cancels, [None, True])
+        self.assertIsNone(self.store.get(KEY))
+
     def pid_gone(self, pid):
         try:
             os.kill(pid, 0)
@@ -680,9 +719,9 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
         envelope, _, _ = await self.card_posted()
         self.store.delivered(envelope['card_outbox'], 555)
         self.assertEqual(self.store.accept(update(self.next_number(), 'please continue',
-                                                 reply_to_message={'message_id': 555})), 'control')
+                                                 reply_to_message={'message_id': 555})), 'queued')
         self.assertEqual(self.effects('delete'), [])
-        self.assertEqual(self.texts()[-1], 'This form has expired. Open the command again.')
+        self.assertNotIn('This form has expired. Open the command again.', self.texts())
 
     async def test_code_reply_to_signin_card_in_project_topic_signs_in(self):
         self.start()

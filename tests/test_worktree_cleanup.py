@@ -13,6 +13,7 @@ from coordinator import control_api, host_os, workspaces
 from coordinator.service import Service
 from coordinator.store import Store
 from coordinator.workspaces import prepare_task_workspace
+from tests.support import owner_request
 
 
 TOPIC = '1:2'
@@ -396,7 +397,8 @@ class WorktreeCleanupTests(unittest.TestCase):
         branches = self.git('show-ref', '--heads').stdout
         self.assertIn('worktree ' + str(target) + '\n', registrations)
         self.call('tasks.update', task=task['id'], status='open')
-        worker = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Resume external copy').data
+        worker = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Resume external copy',
+                           kind='general', message=owner_request(self.store, task['id'])).data
         row = self.store.db.execute('SELECT cwd,status FROM workers WHERE id=?', (worker['worker'],)).fetchone()
         self.assertEqual((row['cwd'], row['status']), (str(target / 'nested'), 'queued'))
         self.assertTrue(Path(row['cwd']).is_dir())
@@ -429,7 +431,7 @@ class WorktreeCleanupTests(unittest.TestCase):
         task = self.job(closed=False)
         self.store.task_update(task['id'], worktree=str(self.root / 'missing-custom-folder'))
         before = self.registrations()
-        for op, extra in (('worktree.create', {}), ('workers.spawn', {'provider': 'codex', 'prompt': 'Resume'})):
+        for op, extra in (('worktree.create', {}), ('workers.spawn', {'kind': 'general', 'prompt': 'Resume'})):
             result = control_api.call(self.store, op, dict(task=task['id'], **extra))
             self.assertFalse(result.ok)
             if op == 'worktree.create':

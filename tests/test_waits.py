@@ -12,7 +12,7 @@ from coordinator import control_api, mcp, topics, workspaces
 from coordinator.service import Service
 from coordinator.providers import RunResult
 from coordinator.store import Store
-from tests.support import plain
+from tests.support import plain, owner_request
 from tests.test_service import ServiceTestsSupport, TOPIC, owner_update
 
 
@@ -215,14 +215,16 @@ class WaitTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
     async def test_cross_chat_job_wait_wakes_coordinator_while_other_worker_runs(self):
         dependency = self.job('Dependency', self.other_topic())
         task = self.job('Waiter')
-        spawned = self.call('workers.spawn', task=task['id'], provider='codex', prompt='First')
+        spawned = self.call('workers.spawn', task=task['id'], provider='codex', prompt='First',
+                            kind='general', message=owner_request(self.store, task['id']))
         worker = spawned.data['worker']
         with self.store.db:
             self.store.db.execute("UPDATE workers SET status='done',session='saved-session',fresh=0 WHERE id=?", (worker,))
         wait = self.wait(task, kind='job', ask='Dependency is ready', job=dependency['id'])
         self.assertEqual(self.store.task_get(task['id'])['status'], 'open')
         self.call('workers.steer', worker=worker, prompt='Continue')
-        other = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Other work').data['worker']
+        other = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Other work',
+                          kind='general', message=owner_request(self.store, task['id'])).data['worker']
         self.call('tasks.update', task=dependency['id'], status='done', delivered='Closed in test.', decisions='none', open='none')
         self.assertEqual(self.store.wait_get(wait['id'])['state'], 'fired')
         self.assertEqual([row[0] for row in self.store.db.execute('SELECT id FROM workers WHERE task=? ORDER BY id',
@@ -403,7 +405,8 @@ class WaitTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.root / 'state')
         self.service = Service(self.store, self.telegram, self.runner, self.root,
                                session_factory=self.service.session_factory)
-        spawned = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Continue')
+        spawned = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Continue',
+                            kind='general', message=owner_request(self.store, task['id']))
         worker = self.store.db.execute(
             'SELECT iteration FROM workers WHERE id=?', (spawned.data['worker'],)).fetchone()
         self.assertEqual(worker['iteration'], 1)
@@ -448,7 +451,7 @@ class WaitTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         wait = self.wait(task)
         answer = self.store.message_save(TOPIC, 'owner', 'Continue with A', telegram_message=907)
         spawned = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Implement A',
-                            message=answer['id'])
+                            message=answer['id'], kind='general')
         worker = dict(self.store.db.execute('SELECT * FROM workers WHERE id=?',
                                             (spawned.data['worker'],)).fetchone())
         self.assertEqual((worker['task'], worker['status'], worker['iteration']), (task['id'], 'queued', 1))
@@ -483,7 +486,8 @@ class WaitTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM messages WHERE kind='callback' AND delivered='pending'").fetchone()[0], 1)
         current = self.store.task_iterations(task['id'])[-1]
         self.assertEqual((current['k'], current['origin']), (1, answer['id']))
-        self.call('workers.spawn', task=task['id'], provider='codex', prompt='After the callback')
+        self.call('workers.spawn', task=task['id'], provider='codex', prompt='After the callback',
+                  kind='general', message=owner_request(self.store, task['id']))
         current = self.store.task_iterations(task['id'])[-1]
         self.assertEqual((current['k'], current['origin']), (2, callback['id']))
 
@@ -583,7 +587,7 @@ class WaitTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         for job in jobs:
             self.assertEqual(self.store.task_get(job['id'])['iteration'], 0)
             self.call('workers.spawn', task=job['id'], provider='codex', prompt='Continue',
-                      context_topic=job['topic'])
+                      context_topic=job['topic'], kind='general', message=owner_request(self.store, job['id']))
             current = self.store.task_iterations(job['id'])[-1]
             self.assertEqual((current['k'], current['wait'], current['origin']),
                              (1, waits[0]['id'], callbacks[job['topic']]))
@@ -617,8 +621,8 @@ class WaitTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         await self.service.waits_once()
         self.assertEqual(self.store.wait_get(wait['id'])['state'], 'fired')
         message = int(self.store.wait_get(wait['id'])['fired_by'])
-        spawned = self.call('workers.spawn', task=task['id'], provider='codex', prompt='Build it',
-                            work='dev', message=message)
+        spawned = self.call('workers.spawn', task=task['id'], prompt='Build it', work='dev', message=message,
+                            kind='general')
         worker = self.service.workers.get(spawned.data['worker'])
         self.assertTrue(json.loads(worker['workspace'])['pending_worktree'])
         self.service.workers.runner.run = AsyncMock(return_value=RunResult(
@@ -733,6 +737,334 @@ class WaitTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row['id'] for row in json.loads(scoped['content'][0]['text'].splitlines()[-1])['waits']],
                          [wait['id']])
 
+    def events(self):
+        return [dict(row) for row in self.store.db.execute("SELECT * FROM messages WHERE kind='event' ORDER BY id")]
+
+    async def test_firing_owner_wait_posts_lost_timer_notice_for_cancelled_future_time_wait(self):
+        with self.store.db:
+            self.store.put('coordinator_home_topic', None)
+            self.store.put('event_notes', True)
+        task = self.job()
+        owner_wait = self.wait(task, ask='Approve next step')
+        long_ask = 'Check Gmail for a PrintPot reply and spawn one follow-up call ' + 'x' * 200
+        timer = self.wait(task, kind='time', ask=long_ask, at='2999-01-01T00:05:00Z')
+        self.store.wait_fire(owner_wait['id'])
+        self.assertEqual(self.store.wait_get(timer['id'])['state'], 'cancelled')
+        events = self.events()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual((event['topic'], event['kind'], event['from_name']), (TOPIC, 'event', 'Torii'))
+        self.assertIn('Job %d reopened.' % task['number'], event['text'])
+        self.assertIn('1 timer that was still due', event['text'])
+        self.assertIn('wait %d, 2999-01-01T00:05:00+00:00:' % timer['id'], event['text'])
+        self.assertIn(long_ask[:199] + '…', event['text'])
+        self.assertNotIn(long_ask[:200], event['text'])
+        self.assertIn('Re-arm it on its own job if it is still needed.', event['text'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+
+    async def test_reopening_round_with_future_time_wait_posts_one_notice(self):
+        with self.store.db:
+            self.store.put('event_notes', True)
+        task = self.job()
+        timer = self.wait(task, kind='time', ask='Follow up with vendor', at='2999-01-02T09:05:00Z')
+        message = self.store.message_save(TOPIC, 'owner', 'Start next round now', telegram_message=930)
+        self.store.wait_open_round(task['id'], message['id'], opened_by='owner')
+        self.assertEqual(self.store.wait_get(timer['id'])['state'], 'cancelled')
+        events = self.events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]['topic'], events[0]['from_name']), (TOPIC, 'Torii'))
+        self.assertIn('wait %d, 2999-01-02T09:05:00+00:00: "Follow up with vendor"' % timer['id'], events[0]['text'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+
+    async def test_more_than_five_cancelled_future_timers_cap_at_five_with_overflow_line(self):
+        task = self.job()
+        timers = [self.wait(task, kind='time', ask='Timer %d' % index,
+                            at='2999-01-0%dT00:00:00Z' % (index + 1)) for index in range(7)]
+        message = self.store.message_save(TOPIC, 'owner', 'Reopen now', telegram_message=931)
+        self.store.wait_open_round(task['id'], message['id'], opened_by='owner')
+        self.assertTrue(all(self.store.wait_get(item['id'])['state'] == 'cancelled' for item in timers))
+        events = self.events()
+        self.assertEqual(len(events), 1)
+        text = events[0]['text']
+        self.assertIn('7 timers that were still due', text)
+        for index in range(5):
+            self.assertIn('wait %d, 2999-01-0%dT00:00:00+00:00: "Timer %d"' % (
+                timers[index]['id'], index + 1, index), text)
+        for index in (5, 6):
+            self.assertNotIn('wait %d,' % timers[index]['id'], text)
+        self.assertIn('and 2 more: pending.list', text)
+
+    async def test_no_lost_timer_notice_for_non_time_past_due_closed_shared_or_closing_topic(self):
+        non_time_job = self.job('Non-time only')
+        owner_wait = self.wait(non_time_job, ask='Answer me')
+        signal_wait = self.wait(non_time_job, kind='signal', ask='Wait signal', signal='sibling.ready')
+        self.store.wait_fire(owner_wait['id'])
+        self.assertEqual(self.store.wait_get(signal_wait['id'])['state'], 'cancelled')
+        self.assertEqual(self.events(), [])
+
+        for due_at, now in (('1970-01-01T00:33:20+00:00', 2001), ('1970-01-01T00:33:20+00:00', 2000)):
+            with self.subTest(due_at=due_at, now=now):
+                past_job = self.job('Past due %d' % now)
+                past_timer = self.wait(past_job, kind='time', ask='Already due', at=due_at)
+                message = self.store.message_save(TOPIC, 'owner', 'Reopen %d' % now)
+                with patch('coordinator.waits.time.time', return_value=now):
+                    self.store.wait_open_round(past_job['id'], message['id'], opened_by='owner')
+                self.assertEqual(self.store.wait_get(past_timer['id'])['state'], 'cancelled')
+                self.assertEqual(self.events(), [])
+
+        for status in ('done', 'dropped'):
+            with self.subTest(close_status=status):
+                closing_job = self.job('Close ' + status)
+                timer = self.wait(closing_job, kind='time', ask='Future on close', at='2999-01-01T00:00:00Z')
+                self.call('tasks.update', task=closing_job['id'], status=status,
+                          delivered='Closed in test.', decisions='none', open='none')
+                self.assertEqual(self.store.wait_get(timer['id'])['state'], 'cancelled')
+                self.assertEqual(self.events(), [])
+
+        first = self.job('Shared first')
+        second = self.job('Shared second')
+        shared_timer = self.wait(first, kind='time', key='shared-future-timer', ask='Shared check',
+                                 at='2999-01-01T00:00:00Z')
+        self.wait(second, kind='time', key='shared-future-timer', ask='Shared check',
+                  at='2999-01-01T00:00:00Z')
+        message = self.store.message_save(TOPIC, 'owner', 'Reopen first only')
+        self.store.wait_open_round(first['id'], message['id'], opened_by='owner')
+        reloaded = self.store.wait_get(shared_timer['id'])
+        self.assertEqual(reloaded['state'], 'armed')
+        self.assertEqual([link['task'] for link in reloaded['jobs']], [second['id']])
+        self.assertEqual(self.events(), [])
+
+        closing_topic = self.other_topic()
+        closing_topic_job = self.job('Closing topic job', topic=closing_topic)
+        closing_timer = self.wait(closing_topic_job, kind='time', ask='Still due in closing chat',
+                                  at='2999-01-01T00:00:00Z', context_topic=closing_topic)
+        with self.store.db:
+            self.store.put('topic_lifecycle:' + closing_topic, {'state': 'closing'})
+        closing_message = self.store.message_save(closing_topic, 'owner', 'Reopen while closing')
+        self.store.wait_open_round(closing_topic_job['id'], closing_message['id'], opened_by='owner')
+        self.assertEqual(self.store.wait_get(closing_timer['id'])['state'], 'cancelled')
+        self.assertEqual(self.events(), [])
+
+    async def test_recurring_time_wait_rearms_aligned_to_anchor_and_preserves_series(self):
+        from coordinator import waits as waits_mod
+        anchor = '1970-01-01T01:00:00+00:00'
+        first = self.wait(topic=TOPIC, kind='time', ask='Daily audit', at=anchor, every='1d')
+        self.assertEqual(first['detail'], {'at': anchor, 'every': 86400, 'anchor': anchor, 'series': first['id']})
+        self.assertEqual(first['next_check'], 3600.0)
+        self.assertIn(':every:86400:' + anchor + ':', first['key'])
+        self.assertEqual(waits_mod._wait_status(self.store, first), 'Torii: Waiting.')
+
+        with patch('coordinator.store.time.time', return_value=3605):
+            await self.service.waits_once()
+            await self.service.waits_once()
+        fired_first = self.store.wait_get(first['id'])
+        self.assertEqual((fired_first['state'], fired_first['outcome']), ('fired', 'due'))
+        armed = self.store.waits_list(TOPIC)
+        self.assertEqual(len(armed), 1)
+        second = armed[0]
+        self.assertNotEqual(second['id'], first['id'])
+        self.assertEqual((second['kind'], second['key'], second['topic'], second['ask'], second['source_worker']),
+                         ('time', first['key'], TOPIC, 'Daily audit', None))
+        self.assertEqual(second['detail'], {
+            'at': '1970-01-02T01:00:00+00:00', 'every': 86400, 'anchor': anchor, 'series': first['id']})
+        self.assertEqual(second['next_check'], 3600.0 + 86400.0)
+        callbacks = [row for row in self.store.messages_pending() if row['kind'] == 'callback']
+        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(callbacks[0]['text'], 'The scheduled time arrived. Daily audit')
+
+        with patch('coordinator.store.time.time', return_value=3600 + 86400 + 42):
+            await self.service.waits_once()
+        self.assertEqual(self.store.wait_get(second['id'])['state'], 'fired')
+        third, = self.store.waits_list(TOPIC)
+        self.assertEqual(third['detail'], {
+            'at': '1970-01-03T01:00:00+00:00', 'every': 86400, 'anchor': anchor, 'series': first['id']})
+        self.assertEqual(third['next_check'], 3600.0 + 2 * 86400.0)
+        self.assertEqual(third['key'], first['key'])
+        callbacks = [row for row in self.store.messages_pending() if row['kind'] == 'callback']
+        self.assertEqual(len(callbacks), 2)
+
+    async def test_recurring_time_wait_skips_missed_periods_after_downtime(self):
+        anchor = '1970-01-01T00:05:00+00:00'
+        for offset, expected_step in ((0, 4), (120, 4)):
+            with self.subTest(offset=offset):
+                wait = self.wait(topic=TOPIC, kind='time', ask='Downtime check %d' % offset,
+                                 at=anchor, every='1d')
+                now = 300 + 3 * 86400 + offset
+                with patch('coordinator.store.time.time', return_value=now):
+                    await self.service.waits_once()
+                    await self.service.waits_once()
+                self.assertEqual(self.store.wait_get(wait['id'])['state'], 'fired')
+                armed = [item for item in self.store.waits_list(TOPIC) if item['key'] == wait['key']]
+                self.assertEqual(len(armed), 1)
+                expected_ts = 300.0 + expected_step * 86400.0
+                self.assertGreater(armed[0]['next_check'], now)
+                self.assertEqual(armed[0]['next_check'], expected_ts)
+                self.assertEqual(armed[0]['detail']['at'], '1970-01-05T00:05:00+00:00')
+                self.assertEqual(armed[0]['detail']['anchor'], anchor)
+                self.assertEqual(armed[0]['detail']['series'], wait['id'])
+                self.call('pending.cancel', wait=armed[0]['id'], reason='Cleanup subtest')
+
+    async def test_recurring_time_wait_repeat_is_idempotent_and_rejects_mismatched_key(self):
+        anchor = '1970-01-01T01:00:00+00:00'
+        first = self.wait(topic=TOPIC, kind='time', ask='Hourly pulse', at=anchor, every='1h')
+        again = self.wait(topic=TOPIC, kind='time', ask='Hourly pulse', at=anchor, every='3600')
+        self.assertEqual(again['id'], first['id'])
+        self.assertEqual(len(self.store.waits_list(TOPIC)), 1)
+
+        with patch('coordinator.store.time.time', return_value=3600):
+            await self.service.waits_once()
+        second, = self.store.waits_list(TOPIC)
+        self.assertNotEqual(second['id'], first['id'])
+        repeated_after_fire = self.wait(topic=TOPIC, kind='time', ask='Hourly pulse', at=anchor, every='1h')
+        self.assertEqual(repeated_after_fire['id'], second['id'])
+        self.assertEqual(len(self.store.waits_list(TOPIC)), 1)
+
+        keyed = self.wait(topic=TOPIC, kind='time', ask='Keyed pulse', key='series:pulse', at=anchor, every='1h')
+        self.assertEqual(self.wait(topic=TOPIC, kind='time', ask='Keyed pulse', key='series:pulse',
+                                   at=anchor, every='1h')['id'], keyed['id'])
+        for bad in (
+            {'at': anchor, 'every': '2h'},
+            {'at': '1970-01-01T02:00:00+00:00', 'every': '1h'},
+            {'at': anchor},
+        ):
+            with self.subTest(bad=bad):
+                refused = control_api.call(self.store, 'tasks.wait', dict(
+                    topic=TOPIC, kind='time', ask='Keyed pulse', key='series:pulse', **bad), topic=TOPIC)
+                self.assertFalse(refused.ok, refused.text)
+                self.assertIn('different trigger', refused.text)
+
+    async def test_recurring_time_wait_ends_on_cancel_and_closing_chat(self):
+        anchor = '1970-01-01T01:00:00+00:00'
+        series = self.wait(topic=TOPIC, kind='time', ask='Cancelable check', at=anchor, every='5m')
+        with patch('coordinator.store.time.time', return_value=3600):
+            await self.service.waits_once()
+        second, = self.store.waits_list(TOPIC)
+        self.call('pending.cancel', wait=second['id'], reason='Series no longer needed')
+        self.assertEqual(self.store.wait_get(second['id'])['state'], 'cancelled')
+        self.assertEqual(self.store.waits_list(TOPIC), [])
+        with patch('coordinator.store.time.time', return_value=7200):
+            await self.service.waits_once()
+        self.assertEqual(self.store.waits_list(TOPIC), [])
+
+        closing = self.other_topic()
+        closing_wait = self.wait(topic=closing, kind='time', ask='Closing chat timer',
+                                 at=anchor, every='1h', context_topic=closing)
+        request = self.store.service_request('topic.close', {'topic': closing})
+        row = dict(self.store.db.execute('SELECT * FROM service_requests WHERE id=?', (request,)).fetchone())
+        await topics._close(SimpleNamespace(store=self.store), row, {'topic': closing}, {'phase': 'stopped'})
+        self.assertEqual(self.store.wait_get(closing_wait['id'])['state'], 'cancelled')
+        self.assertEqual(self.store.waits_list(closing), [])
+
+        lifecycle_topic = '-10042:12'
+        with self.store.db:
+            self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                                  (lifecycle_topic, -10042, 12, 'Lifecycle', str(self.root)))
+        lifecycle_wait = self.wait(topic=lifecycle_topic, kind='time', ask='Lifecycle check',
+                                   at=anchor, every='1h', context_topic=lifecycle_topic)
+        with self.store.db:
+            self.store.put('topic_lifecycle:' + lifecycle_topic, {'state': 'closing'})
+        with patch('coordinator.store.time.time', return_value=3600):
+            self.store.wait_fire(lifecycle_wait['id'])
+        self.assertEqual(self.store.wait_get(lifecycle_wait['id'])['state'], 'fired')
+        self.assertEqual(self.store.waits_list(lifecycle_topic), [])
+
+    async def test_recurring_time_wait_refuses_invalid_inputs_task_and_non_time_kinds(self):
+        task = self.job()
+        anchor = '2030-01-01T00:00:00Z'
+        with_task = control_api.call(self.store, 'tasks.wait', {
+            'task': task['id'], 'kind': 'time', 'ask': 'Job repeat', 'at': anchor, 'every': '1d'}, topic=TOPIC)
+        self.assertFalse(with_task.ok, with_task.text)
+        self.assertEqual(with_task.text, 'A recurring wait is chat-level: give topic, not task.')
+
+        for bad_every in ('4m', '299s', '299', '31d', '721h', '2592001', '0m', '-5m', '1w', '1.5h', 'daily', ''):
+            with self.subTest(every=bad_every):
+                result = control_api.call(self.store, 'tasks.wait', {
+                    'topic': TOPIC, 'kind': 'time', 'ask': 'Bad period', 'at': anchor, 'every': bad_every}, topic=TOPIC)
+                self.assertFalse(result.ok, result.text)
+
+        non_time = [
+            {'kind': 'owner', 'ask': 'Owner repeat'},
+            {'kind': 'job', 'ask': 'Job repeat', 'job': task['id']},
+            {'kind': 'pr', 'ask': 'PR repeat', 'pr': 'https://github.com/example/repo/pull/1'},
+            {'kind': 'torii_update', 'ask': 'Update repeat', 'commit': 'a' * 40},
+            {'kind': 'signal', 'ask': 'Signal repeat', 'signal': 'build.ready'},
+        ]
+        for params in non_time:
+            with self.subTest(kind=params['kind']):
+                result = control_api.call(self.store, 'tasks.wait', dict(params, topic=TOPIC, every='1h'), topic=TOPIC)
+                self.assertFalse(result.ok, result.text)
+                self.assertIn('Unexpected fields', result.text)
+
+        self.assertEqual(self.store.waits_list(), [])
+
+    async def test_recurring_time_wait_survives_store_and_service_restart(self):
+        anchor = '1970-01-01T00:33:20+00:00'
+        first = self.wait(topic=TOPIC, kind='time', ask='Periodic check', at=anchor, every='1h')
+        with patch('coordinator.store.time.time', return_value=1999):
+            await self.service.waits_once()
+        self.assertEqual(self.store.wait_get(first['id'])['state'], 'armed')
+
+        self.store.close()
+        self.store = Store(self.root / 'state')
+        self.service = Service(self.store, self.telegram, self.runner, self.root,
+                               session_factory=self.service.session_factory)
+        with patch('coordinator.store.time.time', return_value=2000):
+            await self.service.waits_once()
+            await self.service.waits_once()
+        self.assertEqual((self.store.wait_get(first['id'])['state'], self.store.wait_get(first['id'])['outcome']),
+                         ('fired', 'due'))
+        second, = self.store.waits_list(TOPIC)
+        self.assertEqual((second['detail']['series'], second['next_check']), (first['id'], 5600.0))
+
+        self.store.close()
+        self.store = Store(self.root / 'state')
+        self.service = Service(self.store, self.telegram, self.runner, self.root,
+                               session_factory=self.service.session_factory)
+        with patch('coordinator.store.time.time', return_value=5600):
+            await self.service.waits_once()
+        self.assertEqual(self.store.wait_get(second['id'])['state'], 'fired')
+        third, = self.store.waits_list(TOPIC)
+        self.assertEqual((third['detail']['series'], third['next_check']), (first['id'], 9200.0))
+
+    async def test_pending_list_and_pending_text_display_repeat_period_and_next_time(self):
+        from coordinator.waits import pending_data, pending_text
+        at = '2026-12-22T00:05:00+00:00'
+        self.wait(topic=TOPIC, kind='time', ask='Daily audit', at=at, every='1d')
+        self.wait(topic=TOPIC, kind='time', ask='Five min check', at=at, every='5m')
+        self.wait(topic=TOPIC, kind='time', ask='Ninety min check', at=at, every='90m')
+        self.wait(topic=TOPIC, kind='time', ask='Hourly check', at=at, every='1h')
+        self.wait(topic=TOPIC, kind='time', ask='Odd check', at=at, every='305s')
+        self.wait(topic=TOPIC, kind='time', ask='One shot', at=at)
+
+        listed = self.call('pending.list', topic=TOPIC)
+        lines = listed.text.splitlines()
+        self.assertIn('Torii: Waiting. Daily audit Repeats every 1d, next %s.' % at, lines)
+        self.assertIn('Torii: Waiting. Five min check Repeats every 5m, next %s.' % at, lines)
+        self.assertIn('Torii: Waiting. Ninety min check Repeats every 90m, next %s.' % at, lines)
+        self.assertIn('Torii: Waiting. Hourly check Repeats every 1h, next %s.' % at, lines)
+        self.assertIn('Torii: Waiting. Odd check Repeats every 305s, next %s.' % at, lines)
+        self.assertIn('Torii: Waiting. One shot', lines)
+
+        rendered = pending_text(self.store, pending_data(self.store, topic=TOPIC, owner=False))
+        self.assertIn('Torii: Daily audit Repeats every 1d, next %s.' % at, rendered.splitlines())
+        self.assertIn('Torii: One shot', rendered.splitlines())
+
+    async def test_failed_rearm_rolls_back_recurring_fire(self):
+        first = self.wait(topic=TOPIC, kind='time', ask='Atomic repeat',
+                          at='1970-01-01T01:00:00+00:00', every='1h')
+        with self.store.db:
+            self.store.db.execute('''CREATE TRIGGER fail_rearm BEFORE INSERT ON waits
+                BEGIN SELECT RAISE(ABORT,'rearm failed'); END''')
+        try:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'rearm failed'):
+                with patch('coordinator.store.time.time', return_value=3600):
+                    self.store.wait_fire(first['id'])
+        finally:
+            with self.store.db:
+                self.store.db.execute('DROP TRIGGER fail_rearm')
+        self.assertEqual(self.store.wait_get(first['id'])['state'], 'armed')
+        self.assertEqual([row for row in self.store.messages_pending() if row['kind'] == 'callback'], [])
+
 
 class IdleReminderTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
     def add_topic(self, thread, enabled=True):
@@ -747,7 +1079,8 @@ class IdleReminderTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
 
     def spawn(self, task, prompt='Next round'):
         result = control_api.call(self.store, 'workers.spawn',
-                                  {'task': task['id'], 'provider': 'codex', 'prompt': prompt}, topic=task['topic'])
+                                  {'task': task['id'], 'provider': 'codex', 'prompt': prompt,
+                                   'kind': 'general', 'message': owner_request(self.store, task['id'])}, topic=task['topic'])
         self.assertTrue(result.ok, result.text)
         return result.data['worker']
 

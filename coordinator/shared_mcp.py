@@ -8,9 +8,18 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 from . import problems
 from .scrub import Scrubber
+
+
+CONTEXT_HEADERS = frozenset(('x-torii-topic', 'x-torii-task'))
+LOOPBACK_HOSTS = frozenset(('127.0.0.1', '::1', 'localhost'))
+
+
+def context_header(url, header):
+    return loopback(url) and isinstance(header, str) and header.lower() in CONTEXT_HEADERS
 
 
 def extend_scrubber(entries, scrub):
@@ -18,8 +27,30 @@ def extend_scrubber(entries, scrub):
     for name, entry in entries.items():
         values[name + '-url'] = entry['url']
         values.update((name + '-header-' + str(index), value)
-                      for index, value in enumerate(entry['headers'].values()) if value)
+                      for index, (header, value) in enumerate(entry['headers'].items())
+                      if value and not context_header(entry['url'], header))
     scrub.extend(Scrubber(values).forms)
+
+
+def loopback(url):
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    return parts.scheme in ('http', 'https') and '@' not in parts.netloc and host in LOOPBACK_HOSTS
+
+
+def context_headers(url, headers, topic=None, task=None):
+    """The headers, plus the calling chat and job for a server on this Mac only."""
+    context = {name: str(value) for name, value in (('X-Torii-Topic', topic), ('X-Torii-Task', task))
+               if value is not None and str(value)}
+    if not context or not loopback(url):
+        return headers
+    named = {name.lower() for name in context}
+    return dict({header: value for header, value in headers.items() if header.lower() not in named}, **context)
 
 
 def codex_launch(entries):
@@ -75,7 +106,7 @@ def codex_selected(store, selected, inherited, topic=None):
     return {name: entry for name, entry in selected.items() if name not in taken}
 
 
-def read_entries(store, scrub=None, *, topic=None, reserved_names=('torii',)):
+def read_entries(store, scrub=None, *, topic=None, task=None, reserved_names=('torii',)):
     from .chat_mcp import selection
     names = selection(store, topic)
     if names is None:
@@ -109,7 +140,7 @@ def read_entries(store, scrub=None, *, topic=None, reserved_names=('torii',)):
                           for key, value in entry.get('headers', {}).items())):
                 problems.record(store, 'shared-mcp', 'entry-invalid', 'entry=' + name)
             else:
-                entries[name] = dict(entry, headers=entry.get('headers', {}))
+                entries[name] = dict(entry, headers=context_headers(entry['url'], entry.get('headers', {}), topic, task))
     if not entries:
         return {}
     if scrub is not None:
@@ -117,8 +148,8 @@ def read_entries(store, scrub=None, *, topic=None, reserved_names=('torii',)):
     return entries
 
 
-def write_config(store, scrub=None, *, topic=None):
-    entries = read_entries(store, scrub, topic=topic)
+def write_config(store, scrub=None, *, topic=None, task=None):
+    entries = read_entries(store, scrub, topic=topic, task=task)
     if not entries:
         return None
     content = json.dumps({'mcpServers': entries}, sort_keys=True, separators=(',', ':'))

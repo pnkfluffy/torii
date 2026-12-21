@@ -217,11 +217,6 @@ INSERT INTO "topics" VALUES('-1001073001:0',-1001073001,0,'General',NULL,'',NULL
 CREATE TABLE updates (id INTEGER PRIMARY KEY);
 INSERT INTO "updates" VALUES(1);
 INSERT INTO "updates" VALUES(2);
-CREATE TABLE usage_events (
-        id INTEGER PRIMARY KEY, worker INTEGER NOT NULL REFERENCES workers(id), host TEXT NOT NULL,
-        at REAL NOT NULL, provider TEXT NOT NULL, account TEXT, model TEXT,
-        input INTEGER NOT NULL, output INTEGER NOT NULL, cached INTEGER NOT NULL,
-        thought INTEGER NOT NULL, conversation TEXT);
 CREATE TABLE wait_jobs (
         wait INTEGER NOT NULL REFERENCES waits(id), task INTEGER NOT NULL REFERENCES tasks(id),
         blocking INTEGER NOT NULL DEFAULT 1 CHECK(blocking IN (0,1)),
@@ -315,10 +310,6 @@ CREATE INDEX service_requests_states ON service_requests(state,id);
 CREATE INDEX close_items_task ON close_items(task,k);
 CREATE INDEX task_journal_task ON task_journal(task,kind,id);
 CREATE UNIQUE INDEX tasks_uid ON tasks(uid);
-CREATE UNIQUE INDEX usage_events_run ON usage_events(worker,host) WHERE conversation IS NULL;
-CREATE UNIQUE INDEX usage_events_conversation ON usage_events(worker,conversation)
-        WHERE conversation IS NOT NULL;
-CREATE INDEX usage_events_at ON usage_events(at);
 CREATE INDEX workers_native_session ON workers(provider,session);
 CREATE UNIQUE INDEX waits_armed_key
         ON waits(key,COALESCE(source_worker,0)) WHERE state='armed';

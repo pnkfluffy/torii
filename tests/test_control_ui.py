@@ -1,5 +1,6 @@
 import json
 import time
+import unittest
 from unittest.mock import patch
 
 from coordinator import control_api, routing
@@ -7,6 +8,7 @@ from coordinator.formatting import markdown_to_html
 from coordinator.health import _plain
 from coordinator.store import Store
 from tests.test_onboarding import OnboardingFixture
+from tests.test_service import ServiceTestsSupport, owner_update
 from tests.test_store import update
 
 
@@ -72,6 +74,33 @@ class ControlUITests(OnboardingFixture):
         self.assertNotIn('work', self.store.get('accounts'))
         self.assertIsNone(self.store.get('claude_account_pick'))
         self.assertTrue((self.root / 'work').is_dir())
+        removed = self.deliver()
+        self.assertEqual(self.labels(removed)[0], '✓ Remove')
+        import asyncio
+        from coordinator import control_ui
+        with self.store.db:
+            self.store.put('account_status_refresh_completed', self.store.get('account_status_refresh_requested'))
+        asyncio.run(control_ui.refresh_cards(self.store))
+        self.assertEqual(self.latest()['id'], removed['id'])
+
+    def test_a_changed_account_refresh_keeps_the_finished_remove(self):
+        import asyncio
+        from coordinator import control_ui
+        self.account('personal', 'personal@example.com')
+        self.account('work', 'work@example.com')
+        self.send(2, '/accounts')
+        self.click(3, 'Remove work (Claude)', row=self.deliver())
+        self.click(4, 'Remove', row=self.deliver())
+        removed = self.deliver()
+        self.assertEqual(self.labels(removed)[0], '✓ Remove')
+        self.account('third', 'third@example.com')
+        with self.store.db:
+            self.store.put('account_status_refresh_completed', self.store.get('account_status_refresh_requested'))
+        asyncio.run(control_ui.refresh_cards(self.store))
+        refreshed = self.latest()
+        self.assertNotEqual(refreshed['id'], removed['id'])
+        self.assertEqual(refreshed['edit_message'], removed['telegram_message'])
+        self.assertEqual(self.labels(refreshed)[:3], ['✓ Remove', 'Remove personal (Claude)', 'Remove third (Claude)'])
 
     def test_one_antigravity_add_button_uses_the_default_browser(self):
         with self.store.db:
@@ -202,7 +231,8 @@ class ControlUITests(OnboardingFixture):
                       if button['text'] == label)
         return self.store.accept({'update_id': number, 'callback_query': {
             'id': str(number), 'from': {'id': user}, 'data': button['callback_data'],
-            'message': {'message_id': 1000 + row['id'], 'message_thread_id': thread,
+            'message': {'message_id': row['telegram_message'] or row['edit_message'] or 1000 + row['id'],
+                        'message_thread_id': thread,
                         'chat': {'id': -10042, 'type': 'supergroup'}}}})
 
     def bind_topic(self):
@@ -375,31 +405,61 @@ class ControlUITests(OnboardingFixture):
                         'chat': {'id': -10042, 'type': 'supergroup'}}}})
         self.assertEqual(outcome, 'stale_callback')
 
+    def test_models_toggle_delegation_acks_and_status(self):
+        self.bind_topic()
+        self.send(2, '/accounts')
+        self.click(3, 'Models ›')
+        self.assertEqual(self.action('Turn delegation acks off'),
+                         {'op': 'delegation.acks', 'params': {'enabled': False}, 'page': 'settings'})
+        self.click(4, 'Turn delegation acks off')
+        self.assertIn('Delegation acks: off', self.latest()['text'])
+        self.assertIn('Turn delegation acks on', self.labels())
+        self.assertIn('Delegation acks: off', self.send(5, '/status')[1])
+        self.send(6, '/accounts')
+        self.click(7, 'Models ›')
+        self.click(8, 'Turn delegation acks on')
+        self.assertIn('Delegation acks: on', self.latest()['text'])
+        self.assertIn('Turn delegation acks off', self.labels())
+        self.assertIs(self.store.get('delegation_acks'), True)
+
     def test_models_view_keeps_only_model_settings_and_policy(self):
         self.send(2, '/accounts')
         self.click(3, 'Models ›')
         self.assertEqual(self.latest()['text'], '\n'.join([
             '**Models**', 'Worker model: opus', 'Codex model: Codex CLI default',
             'Coordinator model: service default', 'Codex: on', *routing.table_lines(self.store),
+            'Event notes: off', 'Delegation acks: on',
             'Worker and Codex changes apply to future dispatches. The coordinator change applies at its next launch.']))
-        self.assertEqual(self.labels(), ['Worker model', 'Codex model', 'Coordinator model', 'Usage policy', 'Back'])
+        self.assertEqual(self.labels(), ['Worker model', 'Codex model', 'Coordinator model', 'Turn event notes on',
+                                         'Turn delegation acks off', 'Usage policy', 'Back'])
+        self.assertEqual(self.action('Turn event notes on'),
+                         {'op': 'events.notes', 'params': {'enabled': True}, 'page': 'settings'})
         self.assertEqual(self.action('Back'), {'view': 'accounts:0'})
+        self.click(4, 'Turn event notes on')
+        self.assertIs(self.store.get('event_notes'), True)
+        self.assertIn('Event notes: on', self.latest()['text'])
+        self.assertIn('Turn event notes off', self.labels())
+        self.click(5, 'Turn event notes off')
+        self.assertIs(self.store.get('event_notes'), False)
+        self.assertIn('Event notes: off', self.latest()['text'])
+        self.assertIn('Turn event notes on', self.labels())
         with self.store.db:
             self.assertTrue(control_api.call(self.store, 'delegation.codex', {'enabled': False}).ok)
             self.assertTrue(control_api.call(self.store, 'service.updates', {'enabled': True}).ok)
         self.show('settings')
         self.assertIn('Codex: off', self.latest()['text'])
-        self.assertEqual(self.labels(), ['Worker model', 'Codex model', 'Coordinator model', 'Usage policy', 'Back'])
-        self.click(5, 'Usage policy')
+        self.assertEqual(self.labels(), ['Worker model', 'Codex model', 'Coordinator model', 'Turn event notes on',
+                                         'Turn delegation acks off', 'Usage policy', 'Back'])
+        self.click(6, 'Usage policy')
         self.assertEqual(self.labels(), ['Back'])
         self.assertEqual(self.action('Back'), {'view': 'settings'})
-        self.click(6, 'Back')
-        self.click(7, 'Worker model')
+        self.click(7, 'Back')
+        self.click(8, 'Worker model')
         self.assertEqual(self.action('Back'), {'view': 'settings'})
-        self.click(8, 'Opus 5.5')
+        self.click(9, 'Opus 5.5')
         self.assertEqual(self.store.get('worker_model'), 'claude-opus-5-5')
         self.assertIn('**Models**\nWorker model: claude-opus-5-5', self.latest()['text'])
-        self.click(9, 'Back')
+        self.click(10, 'Back')
         self.assertTrue(self.latest()['text'].startswith('**Accounts**'))
 
     def test_old_models_and_delegation_views_render_settings(self):
@@ -437,7 +497,8 @@ class ControlUITests(OnboardingFixture):
         lines = text.split('\n')
         self.assertEqual(lines[lines.index('Codex: on') + 1],
                          'OpenCode workers: off · account host · model example-host/example-model · host api.example.test')
-        self.assertEqual(self.labels(), ['Worker model', 'Codex model', 'Coordinator model', 'Usage policy', 'Back'])
+        self.assertEqual(self.labels(), ['Worker model', 'Codex model', 'Coordinator model', 'Turn event notes on',
+                                         'Turn delegation acks off', 'Usage policy', 'Back'])
 
     def test_settings_shows_example_workers_on(self):
         with self.store.db:
@@ -537,9 +598,9 @@ class ControlUITests(OnboardingFixture):
     def test_codex_model_presets_and_other_choices(self):
         self.show('settings')
         self.click(4, 'Codex model')
-        self.assertEqual(self.labels(), ['GPT-6.2 Sol (default)', 'GPT-6 Luna', 'GPT-6 Astra', 'GPT-6.2 Astra',
+        self.assertEqual(self.labels(), ['GPT-6.3 Astra (default)', 'GPT-6 Luna', 'GPT-6 Astra', 'GPT-6.2 Astra',
                                          'Custom model', 'Codex CLI default', 'Back'])
-        for number, (label, model) in enumerate((('GPT-6.2 Sol (default)', 'gpt-6.2-sol'),
+        for number, (label, model) in enumerate((('GPT-6.3 Astra (default)', 'gpt-6.3-astra'),
                                                   ('GPT-6 Luna', 'gpt-6-luna'),
                                                   ('GPT-6 Astra', 'gpt-6-astra'),
                                                   ('GPT-6.2 Astra', 'gpt-6.2-astra')), 5):
@@ -555,15 +616,25 @@ class ControlUITests(OnboardingFixture):
         finished = self.store.task_create(TOPIC, 'Old work')
         with self.store.db:
             self.store.db.execute("UPDATE tasks SET status='done' WHERE id=?", (finished['id'],))
-        self.show('project')
-        self.assertEqual(self.click(3, 'Open jobs'), 'control_callback')
-        self.assertEqual(self.latest()['text'], 'Open jobs\nJob 1: Ship the widget')
-        self.assertEqual(self.labels(), ['Back'])
+        self.send(2, '/projects')
+        menu = self.deliver()
+        self.assertEqual(self.click(3, 'This topic ›'), 'control_callback')
+        self.deliver()
+        self.assertEqual(self.click(4, 'Open jobs'), 'control_callback')
+        self.assertEqual(self.latest()['edit_message'], menu['telegram_message'])
+        self.assertEqual(self.latest()['text'], 'Jobs · 1 open · 0 waiting · 0 interrupted\n#1  Open · Ship the widget')
+        self.assertEqual(self.labels(), ['Refresh', 'Back'])
+        refresh, back = self.latest()['markup']['inline_keyboard'][0]
+        self.assertEqual(refresh['style'], 'primary')
+        self.assertNotIn('style', back)
+        self.deliver()
         with self.store.db:
             self.store.db.execute("UPDATE tasks SET status='done'")
-        self.click(4, 'Back')
-        self.click(5, 'Open jobs')
-        self.assertEqual(self.latest()['text'], 'Open jobs\nNo open jobs in this channel.')
+        self.assertEqual(self.click(5, 'Back'), 'control_callback')
+        self.deliver()
+        self.assertEqual(self.click(6, 'Open jobs'), 'control_callback')
+        self.assertEqual(self.latest()['text'], 'Jobs · 0 open · 0 waiting · 0 interrupted\nNo open jobs in this channel.')
+        self.assertIn('\nChat agent: ', self.send(7, '/status')[1])
 
     def test_open_jobs_stays_one_message_when_a_topic_has_many_open_jobs(self):
         self.bind_topic()
@@ -572,8 +643,8 @@ class ControlUITests(OnboardingFixture):
         self.show('jobs')
         lines = self.latest()['text'].split('\n')
         self.assertEqual(len(lines), 27)
-        self.assertTrue(lines[25].startswith('Job 25: '))
-        self.assertEqual(lines[26], '…and 5 more open jobs.')
+        self.assertTrue(lines[25].startswith('#25  Open · Job title '))
+        self.assertEqual(lines[26], '…and 5 more jobs.')
         self.assertLess(len(self.latest()['text']), 4096)
 
     def test_setup_menu_has_no_worker_limit(self):
@@ -682,6 +753,86 @@ class ControlUITests(OnboardingFixture):
         self.assertEqual(outcome, 'control')
         self.assertNotEqual(self.store.get('worker_model'), 'wrong')
         self.assertEqual(self.latest()['text'], 'This form has expired. Open the command again.')
+
+    def test_reply_to_an_agent_report_with_buttons_reaches_the_agent(self):
+        self.bind_topic()
+        self.show('model:worker')
+        self.click(5, 'Custom model')
+        with self.store.db:
+            report = self.store.enqueue_report(TOPIC, 'Pick one', reply_markup={'inline_keyboard': [
+                [{'text': 'Later', 'callback_data': 'later'}]]})
+        self.store.delivered(report, 901)
+        self.assertEqual(self.store.accept(update(9, 'Use the first', reply_to_message={'message_id': 901})), 'queued')
+        self.assertNotIn('This form has expired. Open the command again.',
+                         [row[0] for row in self.store.db.execute('SELECT text FROM outbox')])
+
+    def test_reply_to_cleared_or_update_status_card_does_not_say_form_expired(self):
+        self.bind_topic()
+        self.show('model:worker')
+        self.click(5, 'Custom model')
+        with self.store.db:
+            cleared = self.store.enqueue_report(TOPIC, 'Superseded by a newer /update.', kind='status',
+                                                reply_markup={'inline_keyboard': []})
+            offer = self.store.enqueue_report(TOPIC, 'Update Torii?', kind='status', reply_markup={'inline_keyboard': [
+                [{'text': 'Update', 'callback_data': 'update:abc:confirm'},
+                 {'text': 'Cancel', 'callback_data': 'update:abc:cancel'}]]})
+        self.store.delivered(cleared, 902)
+        self.store.delivered(offer, 903)
+        self.assertEqual(self.store.accept(update(9, 'yes', reply_to_message={'message_id': 902})), 'queued')
+        self.assertEqual(self.store.accept(update(10, 'yes later', reply_to_message={'message_id': 903})), 'queued')
+        self.assertNotIn('This form has expired. Open the command again.',
+                         [row[0] for row in self.store.db.execute('SELECT text FROM outbox')])
+
+    def test_reply_to_damaged_status_markup_advances_offset_without_form_expired(self):
+        self.bind_topic()
+        self.show('model:worker')
+        self.click(5, 'Custom model')
+        superseded = self.deliver()
+        damaged = ('{', '[]', 'null', '"x"', '{"inline_keyboard": "bad"}', '{"inline_keyboard": null}',
+                   '{"inline_keyboard": ["bad"]}', '{"inline_keyboard": [[123]]}', '{"inline_keyboard": [[null]]}',
+                   '{"inline_keyboard": ["bad", [123]]}', '{"inline_keyboard": [[{"callback_data": 123}]]}',
+                   '{"inline_keyboard": ["bad", [{"callback_data": "torii:abc:0"}]]}')
+        for index, markup in enumerate(damaged):
+            with self.subTest(markup=markup):
+                with self.store.db:
+                    row = self.store.enqueue_report(TOPIC, 'Old status', kind='status')
+                self.store.delivered(row, 910 + index)
+                with self.store.db:
+                    self.store.db.execute('UPDATE outbox SET reply_markup=? WHERE id=?', (markup, row))
+                update_id = 20 + index
+                outcome = self.store.accept(update(update_id, 'ordinary reply',
+                                                   reply_to_message={'message_id': 910 + index}))
+                self.assertEqual(outcome, 'queued')
+                self.assertEqual(self.store.get('offset'), update_id + 1)
+        self.assertNotIn('This form has expired. Open the command again.',
+                         [row[0] for row in self.store.db.execute('SELECT text FROM outbox')])
+        self.show('model:worker')
+        expired = self.store.accept(update(99, 'stale model',
+                                           reply_to_message={'message_id': superseded['telegram_message']}))
+        self.assertEqual(expired, 'control')
+        self.assertEqual(self.latest()['text'], 'This form has expired. Open the command again.')
+
+    def test_cards_render_copy_and_disabled_buttons_without_callback_indices(self):
+        from coordinator.control_ui import emit
+        with self.store.db:
+            emit(self.store, TOPIC, 'Copy card', [[('Copy status', {'copy': 'git status --short'}),
+                                                   ('Copy secret', {'copy': 'export TOKEN=$X'})],
+                                                  [('✓ Done', {'disabled': True}), ('Back', {'view': 'settings'})]])
+        self.assertEqual(self.latest()['markup']['inline_keyboard'], [
+            [{'text': 'Copy status', 'copy_text': {'text': 'git status --short'}}],
+            [{'text': '✓ Done', 'disabled': {}}, {'text': 'Back', 'callback_data': self.action_data('Back')}]])
+        self.assertEqual(self.store.get('control_ui:' + TOPIC)['actions'], [{'view': 'settings'}])
+
+    def test_current_token_from_another_message_is_stale(self):
+        self.bind_topic()
+        self.show('settings')
+        card = self.deliver()
+        self.assertEqual(self.click(5, 'Usage policy', row=dict(card, telegram_message=555)), 'stale_callback')
+        self.assertEqual(self.click(6, 'Usage policy', row=card), 'control_callback')
+
+    def action_data(self, label):
+        return next(button['callback_data'] for line in self.latest()['markup']['inline_keyboard'] for button in line
+                    if button['text'] == label)
 
     def test_every_tap_and_form_answer_edits_the_one_settings_message(self):
         self.send(2, '/accounts')
@@ -923,13 +1074,13 @@ class ControlUITests(OnboardingFixture):
                     self.assertIsNone(card)
                 elif 'signed out' in account:
                     self.assertEqual(card, (account, [[('Sign in', {'op': 'account.add', 'params': {'alias': alias},
-                                                                    'page': 'accounts:0'}),
+                                                                    'page': 'accounts:0', 'style': 'primary'}),
                                                        ('Remove', {'view': 'remove:' + alias})]]))
                 else:
                     self.assertEqual(card, (account, [[('Turn on', {'op': 'account.enable', 'params': {'alias': alias},
-                                                                    'page': 'accounts:0'})]]))
+                                                                    'page': 'accounts:0', 'style': 'primary'})]]))
                 self.assertEqual(_remove_view(self.store, alias), (remove, [[('Remove', {
-                    'op': 'account.remove', 'params': {'alias': alias}, 'page': 'accounts:0'})]]))
+                    'op': 'account.remove', 'params': {'alias': alias}, 'page': 'accounts:0', 'style': 'danger'})]]))
 
     def test_worker_and_coordinator_model_presets(self):
         from coordinator.control_ui import _model_view
@@ -942,7 +1093,7 @@ class ControlUITests(OnboardingFixture):
                      [('Custom model', {'input': 'model:' + role})],
                      [(unset, {'op': 'model.' + role, 'params': {'model': None}, 'page': 'settings'})]]))
         codex = [[(label, {'op': 'model.codex', 'params': {'model': model}, 'page': 'settings'}) for label, model in row]
-                 for row in ((('GPT-6.2 Sol (default)', 'gpt-6.2-sol'), ('GPT-6 Luna', 'gpt-6-luna')),
+                 for row in ((('GPT-6.3 Astra (default)', 'gpt-6.3-astra'), ('GPT-6 Luna', 'gpt-6-luna')),
                              (('GPT-6 Astra', 'gpt-6-astra'), ('GPT-6.2 Astra', 'gpt-6.2-astra')))]
         self.assertEqual(_model_view(self.store, 'codex')[1][:2], codex)
         self.assertIsNone(_model_view(self.store, 'opencode'))
@@ -1245,7 +1396,7 @@ class ControlUITests(OnboardingFixture):
             jobs.append({'id': job['id'], 'topic': TOPIC, 'channel': 'Test', 'number': 102 + index})
             with self.store.db:
                 self.store.db.execute('UPDATE tasks SET number=? WHERE id=?', (102 + index, job['id']))
-                spawned = control_api.call(self.store, 'workers.spawn', {'task': job['id'], 'kind': 'design',
+                spawned = control_api.call(self.store, 'workers.spawn', {'task': job['id'], 'kind': 'design', 'reason': 'UI design',
                     'prompt': 'Use key'}, topic=TOPIC, source='mcp')
                 self.assertTrue(spawned.ok, spawned.text)
                 record_use(self.store, [(envelope, 'DEPLOY_KEY')], spawned.data['worker'])
@@ -1311,9 +1462,12 @@ class ControlUITests(OnboardingFixture):
         self.assertEqual(self.latest()['text'], 'Revoke DEPLOY_KEY? This deletes the stored value. Workers already '
                                                 'running keep their copy until they exit.')
         self.assertEqual(self.labels(), ['Revoke', 'Back'])
+        self.assertEqual(self.latest()['markup']['inline_keyboard'][0][0]['style'], 'danger')
         self.assertEqual(self.action('Back'), {'view': 'secret:DEPLOY_KEY'})
         self.assertEqual(self.click(4, 'Revoke'), 'control_callback')
         self.assertTrue(self.latest()['text'].startswith('Queued for the running service.\n\n**DEPLOY_KEY** · filled'))
+        self.assertEqual(self.latest()['markup']['inline_keyboard'][0], [{'text': '✓ Revoke', 'disabled': {}}])
+        self.assertEqual(self.labels(), ['✓ Revoke', 'Rotate', 'Revoke', 'Back'])
         request = self.store.db.execute('SELECT op,params FROM service_requests').fetchone()
         self.assertEqual((request['op'], json.loads(request['params'])), ('secret.revoke', {'name': 'DEPLOY_KEY'}))
         self.assertEqual(self.click(5, 'Rotate'), 'control_callback')
@@ -1406,3 +1560,42 @@ class ControlUITests(OnboardingFixture):
         self.assertIsNone(find('account.select'))
         self.assertIsNone(find('account.rename'))
         self.assertFalse(self.store.get('account_selection'))
+
+
+class ControlUIPollTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
+    async def test_poll_batch_with_damaged_status_markup_advances_offset_and_runs_ping(self):
+        class Drained(Exception):
+            pass
+
+        damaged = ('{', '[]', 'null', '{"inline_keyboard": "bad"}', '{"inline_keyboard": ["bad", [123]]}')
+        for index, markup in enumerate(damaged):
+            with self.subTest(markup=markup):
+                message_id = 400 + index
+                base = 700 + index * 2
+                with self.store.db:
+                    card = self.store.enqueue_report(TOPIC, 'Old status', kind='status',
+                                                     reply_markup={'inline_keyboard': []})
+                self.store.delivered(card, message_id)
+                with self.store.db:
+                    self.store.db.execute('UPDATE outbox SET reply_markup=? WHERE id=?', (markup, card))
+                    self.store.put('offset', base)
+                batch = [owner_update(base, 'ordinary reply', reply=message_id), owner_update(base + 1, '/ping')]
+
+                async def poll(offset, current=batch):
+                    pending = [item for item in current if item['update_id'] >= offset]
+                    if not pending:
+                        raise Drained
+                    return pending
+
+                self.telegram.updates = poll
+                with self.assertRaises(Drained):
+                    await self.service.poll()
+                accepted = [row[0] for row in self.store.db.execute(
+                    'SELECT id FROM updates WHERE id>=? ORDER BY id', (base,))]
+                self.assertEqual((self.store.get('offset'), accepted), (base + 2, [base, base + 1]))
+                ping_reply = self.store.db.execute(
+                    'SELECT text FROM outbox WHERE reply_to=? ORDER BY id DESC LIMIT 1', (base + 1,)).fetchone()
+                self.assertIsNotNone(ping_reply)
+                self.assertEqual(ping_reply['text'], 'Bridge received your message. No agent was started.')
+        self.assertNotIn('This form has expired. Open the command again.',
+                         [row[0] for row in self.store.db.execute('SELECT text FROM outbox')])

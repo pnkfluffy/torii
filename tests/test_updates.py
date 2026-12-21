@@ -271,19 +271,22 @@ class OwnerTests(TemporaryStore):
 
 
 class ReplyTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
-    async def offer(self):
+    async def offer(self, offer_id='reply-offer', deliver=True):
         self.store.put('telegram_updates_enabled', True)
-        with patch.object(updates.uuid, 'uuid4', return_value=SimpleNamespace(hex='reply-offer')):
+        with patch.object(updates.uuid, 'uuid4', return_value=SimpleNamespace(hex=offer_id)):
             self.assertEqual(await self.service.accept_update(owner_update(self.next_id(), '/update')), 'control')
-        self.assertTrue(await self.service.deliver_once())
-        with patch.object(updates, 'inventory', return_value=plan(['fix'], [tool()])), \
-                patch('coordinator.control_ui.secrets.token_hex', return_value='0123456789abcdef'):
+        while await self.service.deliver_once():
+            pass
+        with patch.object(updates, 'inventory', return_value=plan(['fix'], [tool()])):
             self.assertTrue(await self.service.updater.once())
-        self.assertTrue(await self.service.deliver_once())
+        if deliver:
+            while await self.service.deliver_once():
+                pass
         self.offered = self.store.get(updates.KEY)
-        self.card_message = self.store.db.execute('SELECT telegram_message FROM outbox WHERE id=?',
-                                                 (self.offered['outbox'],)).fetchone()[0]
-        self.buttons = json.loads(self.telegram.sent[-1]['reply_markup'])['inline_keyboard'][0]
+        row = self.store.db.execute('SELECT telegram_message,reply_markup FROM outbox WHERE id=?',
+                                    (self.offered['outbox'],)).fetchone()
+        self.card_message = row['telegram_message'] or self.offered['message']
+        self.buttons = json.loads(row['reply_markup'])['inline_keyboard'][0]
         return self.telegram.sent[-1]
 
     def next_id(self):
@@ -413,34 +416,147 @@ class ReplyTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.service.accept_update(self.reply()), 'control_callback')
         self.assertEqual(self.store.get(updates.KEY)['phase'], 'queued')
 
-    async def test_yes_reply_to_replaced_menu_matches_button_refusal(self):
-        for command in ('/help', '/health', '/accounts', '/projects'):
-            for button in (0, 1):
-                with self.subTest(command=command, button=('Update', 'Cancel')[button]):
+    async def test_control_commands_do_not_expire_update_offer_or_disturb_control_ui(self):
+        for command in ('/status', '/help', '/health', '/accounts', '/projects'):
+            for mode in ('yes', 'confirm', 'cancel'):
+                with self.subTest(command=command, mode=mode):
                     await self.offer()
                     try:
                         self.assertEqual(await self.service.accept_update(owner_update(self.next_id(), command)),
                                          'control')
                         while await self.service.deliver_once():
                             pass
-                        self.assertNotEqual(self.store.get('control_ui:' + TOPIC)['outbox'], self.offered['outbox'])
-                        tap = self.tap()
-                        tap['callback_query']['data'] = self.buttons[button]['callback_data']
-                        self.assertEqual(await self.service.accept_update(tap), 'stale_callback')
-                        self.assertEqual(self.store.get(updates.KEY), self.offered)
-                        reply = self.reply('yes')
-                        outcome = await self.service.accept_update(reply)
-                        self.assertEqual(self.store.get(updates.KEY), self.offered)
-                        self.assertEqual(outcome, 'control')
-                        self.assertEqual(self.edit()['text'], 'This form has expired. Open the command again.')
-                        self.assertIsNone(self.store.db.execute('SELECT id FROM messages WHERE telegram_message=?',
-                                                               (reply['message']['message_id'],)).fetchone())
+                        control_state = self.store.get('control_ui:' + TOPIC)
+                        self.assertNotEqual(control_state['outbox'], self.offered['outbox'])
+                        if mode == 'yes':
+                            outcome = await self.service.accept_update(self.reply('yes'))
+                        else:
+                            tap = self.tap()
+                            tap['callback_query']['data'] = self.buttons[0 if mode == 'confirm' else 1]['callback_data']
+                            outcome = await self.service.accept_update(tap)
+                        self.assertEqual(outcome, 'control_callback')
+                        self.assertEqual(self.store.get(updates.KEY)['phase'],
+                                         'cancelled' if mode == 'cancel' else 'queued')
+                        self.assertEqual(self.store.get('control_ui:' + TOPIC), control_state)
+                        self.assertNotEqual(self.edit()['text'], 'This form has expired. Open the command again.')
                     finally:
                         while await self.service.deliver_once():
                             pass
                         self.store.put(updates.KEY, dict(self.offered, phase='cancelled'))
+        self.assertEqual(await self.service.accept_update(owner_update(self.next_id(), '/accounts')), 'control')
+        while await self.service.deliver_once():
+            pass
+        accounts_state = self.store.get('control_ui:' + TOPIC)
+        await self.offer(offer_id='offer-keeps-accounts')
+        self.assertEqual(self.store.get('control_ui:' + TOPIC), accounts_state)
+        self.assertEqual(await self.service.accept_update(self.reply('yes')), 'control_callback')
+        self.assertEqual(self.store.get(updates.KEY)['phase'], 'queued')
+        while await self.service.deliver_once():
+            pass
+        self.store.put(updates.KEY, dict(self.offered, phase='cancelled'))
+        from coordinator.control_ui import prompt
+        with self.store.db:
+            self.assertTrue(prompt(self.store, TOPIC, 'model:worker'))
+        while await self.service.deliver_once():
+            pass
+        form_state = self.store.get('control_ui:' + TOPIC)
+        form_msg = self.store.db.execute('SELECT telegram_message FROM outbox WHERE id=?',
+                                         (form_state['outbox'],)).fetchone()[0]
+        await self.offer(offer_id='offer-keeps-form')
+        self.assertEqual(self.store.get('control_ui:' + TOPIC), form_state)
+        self.assertEqual(await self.service.accept_update(owner_update(self.next_id(), 'my-model', reply=form_msg)),
+                         'control')
+        self.assertEqual(self.store.get('worker_model'), 'my-model')
+        self.assertEqual(await self.service.accept_update(self.reply('yes')), 'control_callback')
+        self.assertEqual(self.store.get(updates.KEY)['phase'], 'queued')
         await self.drain_feed()
         self.assertEqual(self.sessions, [])
+
+    async def test_fast_yes_reply_confirms_while_offer_edit_is_undelivered(self):
+        await self.offer(offer_id='fast-yes', deliver=False)
+        row = self.store.db.execute('SELECT delivered,edit_message FROM outbox WHERE id=?',
+                                    (self.offered['outbox'],)).fetchone()
+        self.assertEqual((row['delivered'], row['edit_message']), (0, self.offered['message']))
+        self.assertEqual(await self.service.accept_update(self.reply('yes')), 'control_callback')
+        self.assertEqual(self.store.get(updates.KEY)['phase'], 'queued')
+        self.assertEqual(self.edit()['edit_message'], self.offered['message'])
+        self.store.put(updates.KEY, dict(self.offered, phase='cancelled'))
+        await self.offer(offer_id='fast-no-message', deliver=False)
+        no_message = dict(self.offered, message=None)
+        self.store.put(updates.KEY, no_message)
+        await self.assert_parent_receives(self.reply('yes'))
+        self.assertEqual(self.store.get(updates.KEY), no_message)
+        self.store.put(updates.KEY, self.offered)
+        with self.store.db:
+            self.store.db.execute('UPDATE outbox SET edit_message=NULL WHERE id=?', (self.offered['outbox'],))
+        await self.assert_parent_receives(self.reply('yes'))
+        self.assertEqual(self.store.get(updates.KEY), self.offered)
+
+    async def test_second_update_supersedes_prior_offer_card_and_retires_buttons(self):
+        await self.offer(offer_id='offer-one')
+        first_card = self.card_message
+        first_buttons = list(self.buttons)
+        with patch.object(updates.uuid, 'uuid4', return_value=SimpleNamespace(hex='offer-two')):
+            self.assertEqual(await self.service.accept_update(owner_update(self.next_id(), '/update')), 'control')
+        superseded = self.store.db.execute('SELECT text,edit_message,reply_markup FROM outbox WHERE edit_message=?'
+                                           ' ORDER BY id DESC LIMIT 1', (first_card,)).fetchone()
+        self.assertIsNotNone(superseded)
+        self.assertEqual(superseded['text'], 'Superseded by a newer /update.')
+        self.assertEqual(superseded['reply_markup'], '{"inline_keyboard": []}')
+        while await self.service.deliver_once():
+            pass
+        with patch.object(updates, 'inventory', return_value=plan(['fix two'], [tool()])):
+            self.assertTrue(await self.service.updater.once())
+        while await self.service.deliver_once():
+            pass
+        second = self.store.get(updates.KEY)
+        self.assertEqual((second['id'], second['phase']), ('offer-two', 'offer'))
+        for button in first_buttons:
+            tap = dict(update_id=self.next_id(), callback_query=dict(
+                id='old-tap', **{'from': {'id': 7}}, data=button['callback_data'],
+                message=dict(message_id=first_card, message_thread_id=4,
+                             chat=dict(id=-10042, type='supergroup'))))
+            self.assertEqual(await self.service.accept_update(tap), 'stale_callback')
+        self.assertEqual(self.store.get(updates.KEY), second)
+        reply = owner_update(self.next_id(), 'yes', reply=first_card)
+        await self.assert_parent_receives(reply)
+        self.assertEqual(self.store.get(updates.KEY), second)
+        texts = [row[0] for row in self.store.db.execute('SELECT text FROM outbox')]
+        self.assertNotIn('This form has expired. Open the command again.', texts)
+        second_card = self.store.db.execute('SELECT telegram_message FROM outbox WHERE id=?',
+                                            (second['outbox'],)).fetchone()[0]
+        self.assertEqual(await self.service.accept_update(owner_update(self.next_id(), 'yes', reply=second_card)),
+                         'control_callback')
+        self.assertEqual(self.store.get(updates.KEY)['phase'], 'queued')
+
+    async def test_malformed_wrong_message_and_legacy_update_callbacks(self):
+        await self.offer()
+        outbox_before = self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0]
+        for bad in ('update:', 'update:reply-offer:other', 'update::confirm', 'update:bad id:confirm',
+                    'Update:reply-offer:confirm', 'UPDATE:reply-offer:confirm', 'update:reply-offer:Confirm',
+                    'update:reply-offer:confirm ', ' update:reply-offer:confirm', 'update:reply-offer:cancel\n',
+                    'update:reply-offer:cancel '):
+            tap = self.tap()
+            tap['callback_query']['data'] = bad
+            self.assertEqual(await self.service.accept_update(tap), 'stale_callback', bad)
+        wrong_msg = self.tap()
+        wrong_msg['callback_query']['message']['message_id'] = self.card_message + 77
+        self.assertEqual(await self.service.accept_update(wrong_msg), 'stale_callback')
+        self.assertIsNone(self.store.db.execute('SELECT 1 FROM outbox WHERE edit_message=?',
+                                                (self.card_message + 77,)).fetchone())
+        wrong_topic = self.tap()
+        wrong_topic['callback_query']['message']['message_thread_id'] = 99
+        self.assertEqual(await self.service.accept_update(wrong_topic), 'stale_callback')
+        self.assertEqual(self.store.get(updates.KEY), self.offered)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], outbox_before)
+        with self.store.db:
+            self.store.put('control_ui:' + TOPIC, {
+                'token': '0101010101010101', 'outbox': self.offered['outbox'], 'pending': None, 'where': None,
+                'actions': [{'update': {'id': self.offered['id'], 'action': 'confirm'}}]})
+        legacy = self.tap()
+        legacy['callback_query']['data'] = 'torii:0101010101010101:0'
+        self.assertEqual(await self.service.accept_update(legacy), 'control_callback')
+        self.assertEqual(self.store.get(updates.KEY)['phase'], 'queued')
 
     async def test_photo_caption_yes_reply_reaches_parent_without_starting_update(self):
         await self.offer()
@@ -488,8 +604,8 @@ class ReplyTests(ServiceTestsSupport, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(card['text'].encode(), ('Update Torii and 1 tool?\nTorii aaaaaaa → bbbbbbb\n'
                          '• fix\nClaude Code 1.0.0 → 2.0.0\nRunning chats and workers keep going.').encode())
         self.assertEqual(card['reply_markup'].encode(), b'{"inline_keyboard": [[{"text": "Update", '
-                         b'"callback_data": "torii:0123456789abcdef:0"}, {"text": "Cancel", '
-                         b'"callback_data": "torii:0123456789abcdef:1"}]]}')
+                         b'"callback_data": "update:reply-offer:confirm"}, {"text": "Cancel", '
+                         b'"callback_data": "update:reply-offer:cancel"}]]}')
         self.assertEqual(await self.service.accept_update(self.reply()), 'control_callback')
         row = self.store.db.execute('SELECT text,reply_markup FROM outbox WHERE id=?',
                                     (self.offered['outbox'],)).fetchone()

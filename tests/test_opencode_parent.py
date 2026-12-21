@@ -13,17 +13,90 @@ import time
 import unittest
 from unittest.mock import patch
 
-from coordinator import mcp, opencode_parent, opencode_runtime, parent, parent_replies, parent_state
+from coordinator import mcp, opencode_parent, opencode_recovery, opencode_runtime, parent, parent_replies, parent_state, stream_stops
+from coordinator.host import HostClient
 from coordinator.opencode_parent import OpenCodeParentSession
+from coordinator.parent_streams import Activity, Answer, Progress
 from coordinator.policy import chat_policy
 from coordinator.providers import ProviderRunner, RunResult
 from coordinator.service import Service
 from coordinator.session import message_uuid
 from coordinator.store import Store
 from tests.fake_opencode import install_fake_opencode, install_versioned_opencode
-from tests.support import read_jsonl, stop_test_hosts, until
+from tests.mcp_authority_support import check_parent_authority
+from tests.support import read_jsonl, settle, stop_test_hosts, until, owner_request
 from tests.test_opencode_runtime import ACCOUNT
 from tests.test_service import FakeTelegram
+
+
+class Observed:
+    def __init__(self, fail=False):
+        self.calls = []
+        self.fail = fail
+
+    def __call__(self, ref, event):
+        self.calls.append((ref, event))
+        if self.fail:
+            raise RuntimeError('observer failed')
+
+    def events(self, turn=None):
+        return [event for ref, event in self.calls if turn is None or ref.turn == turn]
+
+
+class StopChecks:
+    """What the owner, the outbox and the provider host show after one owner Stop on an ACP parent."""
+
+    def stream_of(self, row):
+        return next((saved for saved in self.store.db.execute('SELECT * FROM parent_streams ORDER BY created, rowid')
+                     if row['id'] in json.loads(saved['members'])), None)
+
+    def stop_receipts(self):
+        return [tuple(item) for item in self.store.db.execute(
+            "SELECT text,sender,reply_to FROM outbox WHERE topic='chat' AND kind='stream-stop' ORDER BY id")]
+
+    def answers(self):
+        return [item['text'] for item in self.store.db.execute(
+            "SELECT text FROM outbox WHERE topic='chat' AND kind='parent-reply' ORDER BY id")]
+
+    def cancels(self):
+        return [call['message'] for call in self.calls('session/cancel')]
+
+    def owner_row(self, row):
+        return self.store.db.execute('SELECT * FROM messages WHERE id=?', (row['id'],)).fetchone()
+
+    async def opened(self, row):
+        await until(lambda: self.stream_of(row) is not None, 'the written prompt to open its stream')
+        return self.stream_of(row)
+
+    async def stop(self, session, row):
+        found = stream_stops.request(self.store, (await self.opened(row))['turn_id'], 'owner')
+        self.assertIsNotNone(found)
+        self.assertTrue(await settle(stream_stops.dispatch(session)))
+        await until(lambda: self.stream_of(row)['decision'] == 'stopped', 'the stop to settle')
+        return found
+
+    def assert_cancelled_once(self, session, found):
+        self.assertEqual(self.cancels(), [{'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {
+            'sessionId': session.session_id, '_meta': {'toriiStop': found.interrupt}}}])
+
+    def assert_stopped(self, session, row, receipt=stream_stops.RECEIPT):
+        saved = self.stream_of(row)
+        self.assertEqual((saved['decision'], saved['dispatch'], json.loads(saved['owners'])),
+                         ('stopped', 'terminal', [row['id']]))
+        self.assertEqual(self.store.db.execute('SELECT checked FROM parent_reply_turns WHERE host=? AND turn=?',
+                                               (saved['host'], saved['turn'])).fetchone()[0], 1)
+        self.assertEqual([tuple(link) for link in self.store.db.execute(
+            'SELECT host,turn FROM parent_reply_owners WHERE message=?', (row['id'],))], [(saved['host'], saved['turn'])])
+        self.assertEqual(self.stop_receipts(), [(receipt, None, None)])
+        self.assertEqual(self.answers(), [])
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM problems WHERE code='parent-turn-failed'").fetchone())
+        self.assertEqual(self.store.messages_pending(), [])
+        owner = self.owner_row(row)
+        self.assertEqual((owner['delivered'], owner['turn_started'], owner['turn_eyes'], owner['reaction_desired']),
+                         ('received', None, 0, None))
+        self.assertFalse(parent_state.owner_replied(self.store, 'chat', owner))
+        for suffix in ('_turn', '_lost', '_reply_retry'):
+            self.assertNotIn(row['id'], self.store.get(session.key + suffix) or [])
 
 
 class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
@@ -78,8 +151,8 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         calls = read_jsonl(self.binary.parent / 'calls.jsonl')
         return [row for row in calls if method is None or row['message'].get('method') == method]
 
-    async def start(self, instructions='COORDINATOR_TEST_POLICY'):
-        session = await parent.start(self.store, self.runner, self.cwd, 'ignored', instructions, topic='chat')
+    async def start(self, instructions='COORDINATOR_TEST_POLICY', topic='chat'):
+        session = await parent.start(self.store, self.runner, self.cwd, 'ignored', instructions, topic=topic)
         self.parents.append(session)
         return session
 
@@ -182,6 +255,21 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         host = self.store.get(self.session_key + '_host')
         self.assertEqual((host['picked'], host['effort'], host['model']), (True, None, ACCOUNT['model']))
 
+    async def test_chat_memory_reaches_launch_and_edits_keep_host(self):
+        index = self.store.directory / 'chats' / 'chat' / 'memory' / 'MEMORY.md'
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text('[Notes](notes.md)\n')
+        session = await self.start()
+        prompt = (self.data / 'instructions.md').read_text()
+        self.assertIn(f'Chat memory: {index.parent}\n', prompt)
+        self.assertIn('Keep MEMORY.md at or below 40 lines.\nMEMORY.md:\n[Notes](notes.md)', prompt)
+        await session.detach()
+        self.parents.remove(session)
+        index.write_text('[Edited](edited.md)\n')
+        attached = await self.start()
+        self.assertEqual(attached.host_id, session.host_id)
+        self.assertFalse(attached.outdated)
+
     async def test_prompt_is_in_instructions_file_not_first_message(self):
         self.scenario(compaction=True, tool_calls=[{'sessionUpdate': 'tool_call', 'toolCallId': 'tool',
                                                    'title': 'torii_tasks_list', 'status': 'pending'}])
@@ -193,7 +281,8 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         config = json.loads((self.data / 'config/opencode/opencode.json').read_text())
         self.assertEqual(config['instructions'], [str(self.data / 'instructions.md'), str(self.cwd / 'AGENTS.md')])
         self.assertEqual((self.data / 'instructions.md').read_text(),
-                         'COORDINATOR_TEST_POLICY\nCurrent usage policy:\n' + chat_policy(self.store, self.session_key))
+                         'COORDINATOR_TEST_POLICY\nCurrent usage policy:\n' + chat_policy(self.store, self.session_key)
+                         + f'\nChat memory: {self.store.directory}/chats/chat/memory\nKeep MEMORY.md at or below 40 lines.')
         prompts = self.calls('session/prompt')
         self.assertEqual(len(prompts), 3)
         self.assertEqual([row['message']['params']['prompt'][0]['text'] for row in prompts],
@@ -229,13 +318,15 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         task = self.store.task_create('chat', 'Queue an OpenCode worker', worktree=str(self.cwd))
         session = await self.start()
         spec = json.loads((session.process.directory / 'spec.json').read_text())
-        server = self.calls('session/new')[0]['message']['params']['mcpServers'][0]
+        server = session.protocol.mcp_servers[0]
         environment = dict(spec['env'], **{item['name']: item['value'] for item in server['env']})
         requests = [
             {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
             {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
             {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'workers_spawn',
-                'arguments': {'task': task['id'], 'provider': 'opencode', 'prompt': 'Check the queue.'}}},
+                'arguments': {'task': task['id'],
+                              'kind': 'general', 'provider': 'opencode', 'prompt': 'Check the queue.',
+                              'message': owner_request(self.store, task['id'])}}},
         ]
         process = await asyncio.create_subprocess_exec(server['command'], *server['args'], cwd=self.cwd,
             env=environment, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -291,11 +382,19 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
                           'mcp.tools_list = fail\n'
                           'store = Store(Path(sys.argv[1]))\nmcp.serve(store, None)\nstore.close()\n')
         original = opencode_parent.mcp_servers
-        def servers(store, topic, ready):
-            result = original(store, topic, ready)
+        def servers(store, topic, ready, authority=None):
+            result = original(store, topic, ready, authority)
             result[0]['args'] = [str(script), str(self.store.directory)]
             return result
         return patch.object(opencode_parent, 'mcp_servers', servers)
+
+    async def test_parent_mcp_authority_on_home_and_project_reattach(self):
+        with self.store.db:
+            self.store.put('coordinator_selection', self.store.get('coordinator:chat_selection'))
+        self.scenario(mcp_real=True)
+        for topic in ('home', 'chat'):
+            with self.subTest(topic=topic):
+                await check_parent_authority(self, 'opencode', topic)
 
     async def test_mcp_ready_needs_tools_list_not_initialize(self):
         self.scenario(mcp_real=True)
@@ -514,6 +613,36 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.persisted(first)['delivered'], 'received')
         self.assertEqual(self.persisted(queued)['delivered'], 'pending')
         self.assertEqual(self.store.get(self.session_key + '_turn'), [])
+
+    async def test_an_owner_message_the_agent_read_before_its_host_died_is_not_sent_again(self):
+        self.scenario(release=str(self.root / 'release'))
+        service = Service(self.store, None, self.runner, self.cwd)
+        session = await service.start_session('chat')
+        self.parents.append(session)
+        protocol = session.protocol
+        original = protocol.write
+
+        async def write(event, *rest):
+            await original(event, *rest)
+            if event.get('method') == 'session/prompt' and 'read-then-crash' in json.dumps(event):
+                await until(lambda: opencode_runtime.parent_receipts(self.data, session.session_id, [row['id']]))
+                protocol.disconnect()
+                asyncio.ensure_future(session.process.stop())
+
+        protocol.write = write
+        row = self.row('read-then-crash')
+        await service.feed_once()
+        await session.wait_closed()
+        (self.root / 'release').touch()
+        for _ in range(10):
+            await service.feed_once()
+            await asyncio.sleep(.1)
+        self.parents.extend(service.sessions.values())
+        prompts = [call for call in self.calls('session/prompt') if 'read-then-crash' in json.dumps(call)]
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(self.persisted(row)['delivered'], 'received')
+        callback, = [item for item in self.store.messages_pending() if item['kind'] == 'callback']
+        self.assertIn('message=%d' % row['id'], callback['text'])
 
     async def test_idle_wind_down_then_load_same_session(self):
         session = await self.start()
@@ -762,7 +891,7 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls('initialize')), 2)
         self.assertIsNone(attached.protocol.background)
 
-    async def test_settle_previous_uses_opencode_receipts_and_clears_cost_on_switch(self):
+    async def test_a_switch_away_from_opencode_names_the_lost_message_and_clears_cost(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
         session = await self.start()
@@ -778,7 +907,395 @@ class OpenCodeParentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(switched.switched)
         self.assertIsNone(self.store.get(self.session_key + '_opencode'))
         self.assertIsNone(self.store.get(self.session_key + '_session'))
-        self.assertEqual(self.persisted(row)['delivered'], 'pending')
+        self.assertEqual(self.persisted(row)['delivered'], 'received')
+        self.assertIsNone(self.store.get(self.session_key + '_lost'))
+
+
+    async def start_observed(self, observer):
+        session = await parent.start(self.store, self.runner, self.cwd, 'ignored', 'COORDINATOR_TEST_POLICY',
+                                     topic='chat', observer=observer)
+        self.parents.append(session)
+        return session
+
+    def streams(self):
+        return [(saved['turn'], json.loads(saved['members']), saved['reply_to'], saved['decision'])
+                for saved in self.store.db.execute('SELECT * FROM parent_streams ORDER BY created, rowid')]
+
+    def parent_replies(self):
+        return [item['text'] for item in self.store.db.execute(
+            "SELECT text FROM outbox WHERE topic='chat' AND kind='parent-reply' ORDER BY id")]
+
+    def feed(self, session, kind, text=None, **fields):
+        update = {'sessionUpdate': kind, **fields}
+        if text is not None:
+            update['content'] = {'type': 'text', 'text': text}
+        raw = {'jsonrpc': '2.0', 'method': 'session/update',
+               'params': {'sessionId': session.session_id, 'update': update}}
+        event = session.stream.acp(session.protocol, raw)
+        if event is not None:
+            session._apply_event(event)
+
+    async def held_turn(self, observer, **options):
+        release = self.root / 'release'
+        self.scenario(release=str(release), **options)
+        session = await self.start_observed(observer)
+        row = self.row()
+        await self.send(session, row)
+        await until(self.streams, 'the written prompt to open its stream')
+        return session, row, release
+
+    async def test_stream_opens_on_the_written_prompt_and_cumulative_chunks_grow_one_snapshot(self):
+        observed = Observed()
+        release = self.root / 'release'
+        self.scenario(release=str(release))
+        session = await self.start_observed(observed)
+        self.assertEqual((observed.calls, self.streams()), ([], []))
+        row = self.row('Hello')
+        await self.send(session, row)
+        turn = str(self.calls('session/prompt')[-1]['message']['id'])
+        self.assertEqual(self.streams(), [(turn, [row['id']], row['id'] + 100, 'active')])
+        self.assertEqual(observed.calls, [])
+        release.touch()
+        await until(session.idle)
+        self.assertEqual([ref.host for ref, event in observed.calls], [session.host_id] * 2)
+        self.assertEqual([(ref.turn, event) for ref, event in observed.calls],
+                         [(turn, Answer('1', 'fresh ')), (turn, Answer('1', 'fresh answer'))])
+        self.assertEqual(self.parent_replies(), ['fresh answer'])
+        self.assertEqual(self.streams(), [(turn, [row['id']], row['id'] + 100, 'sealed')])
+
+    async def test_a_tool_call_or_thought_starts_a_new_answer_segment_that_is_not_appended_to_the_old_one(self):
+        observed = Observed()
+        session, row, release = await self.held_turn(observed)
+        self.feed(session, 'agent_message_chunk', 'Let me ')
+        self.feed(session, 'agent_message_chunk', 'check.')
+        self.feed(session, 'tool_call', toolCallId='call', title='lookup', status='pending')
+        self.feed(session, 'agent_message_chunk', 'Found ')
+        self.feed(session, 'agent_message_chunk', 'it.')
+        self.feed(session, 'agent_thought_chunk', 'hmm')
+        self.feed(session, 'agent_message_chunk', 'Done')
+        self.feed(session, 'tool_call_update', toolCallId='call', status='completed')
+        self.assertEqual(observed.events(), [
+            Answer('1', 'Let me '), Answer('1', 'Let me check.'), Progress(Activity.TOOL),
+            Answer('2', 'Found '), Answer('2', 'Found it.'), Progress(Activity.THINKING),
+            Answer('3', 'Done'), Progress(Activity.TOOL)])
+        release.touch()
+        await until(session.idle)
+        self.assertEqual(observed.events()[-2:], [Answer('4', 'fresh '), Answer('4', 'fresh answer')])
+        self.assertEqual(self.parent_replies(), ['fresh answer'])
+
+    async def test_thoughts_and_tool_calls_show_only_progress_never_their_text_or_title(self):
+        observed = Observed()
+        session, row, release = await self.held_turn(observed)
+        self.feed(session, 'agent_thought_chunk', 'PRIVATE-THOUGHT')
+        self.feed(session, 'agent_thought_chunk', 'MORE-PRIVATE-THOUGHT')
+        self.feed(session, 'tool_call', toolCallId='call', title='PRIVATE-TOOL-TITLE', status='pending',
+                  rawInput={'path': 'PRIVATE-INPUT'})
+        self.feed(session, 'tool_call_update', toolCallId='call', status='completed', title='PRIVATE-UPDATE-TITLE',
+                  rawOutput={'output': 'PRIVATE-OUTPUT'})
+        self.assertEqual(observed.events(), [Progress(Activity.THINKING), Progress(Activity.TOOL)])
+        self.assertNotIn('PRIVATE', repr(observed.calls))
+        release.touch()
+        await until(session.idle)
+        self.assertNotIn('PRIVATE', repr(observed.calls))
+
+    async def test_a_queued_steer_registers_nothing_until_its_own_prompt_is_written(self):
+        observed = Observed()
+        session, first, release = await self.held_turn(observed)
+        first_turn = self.streams()[0][0]
+        self.feed(session, 'tool_call', toolCallId='call', title='lookup', status='pending')
+        second = self.row('second ask')
+        await self.send(session, second)
+        self.assertEqual([wire for wire, text in session.protocol.queued], [str(second['id'])])
+        self.assertEqual(self.streams(), [(first_turn, [first['id']], first['id'] + 100, 'active')])
+        self.assertEqual({ref.turn for ref, event in observed.calls}, {first_turn})
+        release.touch()
+        await until(lambda: len(self.streams()) == 2 and session.idle())
+        (turn_one, members_one, _, sealed_one), (turn_two, members_two, reply_to, sealed_two) = self.streams()
+        self.assertEqual((turn_one, members_one, sealed_one), (first_turn, [first['id']], 'sealed'))
+        self.assertNotEqual(turn_two, first_turn)
+        self.assertEqual((members_two, reply_to, sealed_two), ([second['id']], second['id'] + 100, 'sealed'))
+        refs = [ref.turn for ref, event in observed.calls]
+        self.assertEqual(refs, sorted(refs, key=[first_turn, turn_two].index))
+        self.assertEqual(observed.events(turn_two), [Answer('1', 'fresh '), Answer('1', 'fresh answer')])
+
+    async def test_replayed_history_after_a_reattach_reaches_no_observer_and_registers_nothing(self):
+        release = self.root / 'release'
+        self.scenario(release=str(release), tool_calls=[
+            {'sessionUpdate': 'tool_call', 'toolCallId': 'call', 'title': 'lookup', 'status': 'pending'}])
+        session = await self.start()
+        row = self.row()
+        await self.send(session, row)
+        await until(lambda: self.calls('session/prompt'))
+        await session.detach()
+        self.parents.remove(session)
+        observed = Observed()
+        attached = await self.start_observed(observed)
+        self.assertEqual(attached.host_id, session.host_id)
+        self.assertEqual((observed.calls, self.streams()), ([], []))
+        release.touch()
+        await until(attached.idle)
+        self.assertEqual((observed.calls, self.streams()), ([], []))
+        self.assertEqual(self.parent_replies(), ['fresh answer'])
+
+    async def test_an_observer_that_raises_turns_the_preview_off_and_leaves_the_reply_unchanged(self):
+        observed = Observed(fail=True)
+        session, row, release = await self.held_turn(observed, tool_calls=[
+            {'sessionUpdate': 'tool_call', 'toolCallId': 'call', 'title': 'lookup', 'status': 'pending'}])
+        self.feed(session, 'agent_thought_chunk', 'hmm')
+        self.feed(session, 'tool_call', toolCallId='call', title='lookup', status='pending')
+        self.assertEqual(len(observed.calls), 1)
+        release.touch()
+        await until(session.idle)
+        self.assertEqual(len(observed.calls), 1)
+        self.assertEqual(self.parent_replies(), ['fresh answer'])
+        self.assertEqual(self.store.messages_pending(), [])
+        self.assertEqual(self.streams()[0][3], 'sealed')
+        self.assertIsNone(self.persisted(row)['turn_started'])
+
+    async def test_the_reply_with_an_observer_equals_the_reply_without_one(self):
+        replies = {}
+        for name, observer in (('without', None), ('with', Observed())):
+            with self.subTest(observer=name):
+                earlier = len(self.parent_replies())
+                self.scenario(chunks=['partial ', 'answer ', 'text'], tool_calls=[
+                    {'sessionUpdate': 'tool_call', 'toolCallId': 'call', 'title': 'lookup', 'status': 'pending'}])
+                session = await self.start_observed(observer)
+                await self.send(session, self.row())
+                await until(session.idle)
+                replies[name] = self.parent_replies()[earlier:]
+                await session.stop()
+        self.assertEqual(replies['with'], replies['without'])
+        self.assertEqual(replies['with'], ['partial answer text'])
+
+    async def test_a_sealed_turn_sends_later_events_to_no_observer(self):
+        observed = Observed()
+        session, row, release = await self.held_turn(observed)
+        release.touch()
+        await until(session.idle)
+        self.assertEqual(self.streams()[0][3], 'sealed')
+        before = list(observed.calls)
+        self.feed(session, 'agent_message_chunk', 'late text')
+        self.feed(session, 'tool_call', toolCallId='call', title='late', status='pending')
+        self.assertEqual(observed.calls, before)
+        self.assertEqual(len(self.streams()), 1)
+
+
+class OpenCodeStopTests(StopChecks, unittest.IsolatedAsyncioTestCase):
+    asyncTearDown = OpenCodeParentTests.asyncTearDown
+    scenario, calls, row, send = (OpenCodeParentTests.scenario, OpenCodeParentTests.calls, OpenCodeParentTests.row,
+                                  OpenCodeParentTests.send)
+    start_observed = OpenCodeParentTests.start_observed
+
+    def setUp(self):
+        OpenCodeParentTests.setUp(self)
+        self.release = self.root / 'release'
+        self.results = None
+        read = HostClient.next_event
+
+        async def next_event(client):
+            event = await read(client)
+            if self.results is not None and event is not None:
+                parsed = json.loads(event)
+                if 'error' in parsed or 'stopReason' in (parsed.get('result') or {}):
+                    await self.results.wait()
+            return event
+
+        patched = patch.object(HostClient, 'next_event', next_event)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    async def held(self, text='Hello', **options):
+        self.scenario(release=str(self.release), **options)
+        session = await self.start_observed(Observed())
+        row = self.row(text)
+        await self.send(session, row)
+        await self.opened(row)
+        return session, row
+
+    async def assert_answers_next(self, session, row, answers=1):
+        self.assertFalse(session.closed)
+        self.assertIsNone(session.process.returncode)
+        self.release.touch()
+        await until(lambda: self.stream_of(row) is not None and session.idle(), 'the next prompt to finish')
+        self.assertEqual(self.answers(), ['fresh answer'] * answers)
+        self.assertEqual(self.stream_of(row)['decision'], 'sealed')
+        self.assertTrue(parent_state.owner_replied(self.store, 'chat', self.owner_row(row)))
+
+    async def test_a_stopped_text_turn_settles_once_and_the_queued_owner_message_gets_its_answer(self):
+        session, first = await self.held('first ask')
+        second = self.row('second ask')
+        await self.send(session, second)
+        self.assertIsNone(self.stream_of(second))
+        found = await self.stop(session, first)
+        self.assert_cancelled_once(session, found)
+        self.assert_stopped(session, first)
+        await self.assert_answers_next(session, second)
+        self.assertEqual(len(self.cancels()), 1)
+        self.assertEqual(len(self.stop_receipts()), 1)
+        self.assertFalse(parent_state.owner_replied(self.store, 'chat', self.owner_row(first)))
+
+    async def test_a_stopped_tool_turn_clears_its_reaction_and_the_next_owner_message_gets_its_answer(self):
+        session, first = await self.held(tool_calls=[
+            {'sessionUpdate': 'tool_call', 'toolCallId': 'call', 'title': 'torii_workers_spawn', 'status': 'pending'}])
+        await until(lambda: self.owner_row(first)['reaction_desired'] == '👀', 'the tool reaction')
+        found = await self.stop(session, first)
+        self.assert_cancelled_once(session, found)
+        self.assert_stopped(session, first)
+        self.assertEqual(opencode_recovery.unanswered(self.store, session.key, [first['id']]), [])
+        self.assertEqual(self.owner_row(first)['delivered'], 'received')
+        second = self.row('next ask')
+        await self.send(session, second)
+        await self.assert_answers_next(session, second)
+
+    async def test_a_prompt_that_ends_before_the_cancel_is_answered_and_its_successor_gets_no_cancel(self):
+        session, first = await self.held('first ask')
+        found = stream_stops.request(self.store, self.stream_of(first)['turn_id'], 'owner')
+        self.assertIsNotNone(found)
+        second = self.row('second ask')
+        await self.send(session, second)
+        self.release.touch()
+        await until(lambda: self.stream_of(second) is not None and session.idle(), 'both prompts to finish')
+        self.assertFalse(await settle(stream_stops.dispatch(session)))
+        self.assertIsNone(stream_stops.request(self.store, found.turn_id, 'owner'))
+        self.assertEqual(self.answers(), ['fresh answer', 'fresh answer'])
+        self.assertEqual([self.stream_of(row)['decision'] for row in (first, second)], ['sealed', 'sealed'])
+        self.assertEqual((self.cancels(), self.stop_receipts()), ([], []))
+        self.assertTrue(parent_state.owner_replied(self.store, 'chat', self.owner_row(first)))
+
+    async def test_a_stopping_turn_cut_at_the_output_limit_settles_stopped_without_a_max_tokens_notice(self):
+        usage = {'inputTokens': 9, 'outputTokens': ACCOUNT['output']}
+        for reason in ('end_turn', 'cancelled'):
+            with self.subTest(reason=reason):
+                self.store.db.execute('DELETE FROM outbox')
+                self.store.db.commit()
+                self.release.unlink(missing_ok=True)
+                session, row = await self.held(finish='length', chunks=['a truncated ans'], usage=usage,
+                                               stop_reason=reason, cancel_mode='ignore')
+                found = await self.stop_after_release(session, row)
+                self.assert_cancelled_once(session, found)
+                self.assert_stopped(session, row)
+                self.assertTrue(opencode_runtime.truncated(self.data, session.session_id, {
+                    'output_tokens': ACCOUNT['output']}, ACCOUNT['output']))
+                await session.stop()
+                self.parents.remove(session)
+                (self.binary.parent / 'calls.jsonl').unlink()
+
+    async def stop_after_release(self, session, row):
+        found = stream_stops.request(self.store, self.stream_of(row)['turn_id'], 'owner')
+        self.assertTrue(await settle(stream_stops.dispatch(session)))
+        self.release.touch()
+        await until(lambda: self.stream_of(row)['decision'] == 'stopped', 'the stop to settle')
+        await until(session.idle)
+        return found
+
+    async def test_a_stopping_turn_whose_prompt_fails_on_the_account_settles_stopped_and_is_not_recovered(self):
+        self.results = asyncio.Event()
+        self.scenario(http_error=429)
+        session = await self.start_observed(Observed())
+        row = self.row()
+        await self.send(session, row)
+        found = stream_stops.request(self.store, (await self.opened(row))['turn_id'], 'owner')
+        self.assertTrue(await settle(stream_stops.dispatch(session)))
+        self.results.set()
+        await settle(session.wait_closed())
+        self.assert_cancelled_once(session, found)
+        self.assert_stopped(session, row, stream_stops.ENDED)
+        self.assertEqual(self.store.get('opencode_account_blocks')['one']['reason'], 'rate_limited')
+        self.assertFalse(self.store.get(session.key + '_opencode_recovery'))
+
+    async def test_two_dispatches_of_one_stop_write_one_cancel(self):
+        session, row = await self.held()
+        found = stream_stops.request(self.store, self.stream_of(row)['turn_id'], 'owner')
+        self.assertIsNone(stream_stops.request(self.store, found.turn_id, 'owner'))
+        written = await settle(asyncio.gather(stream_stops.dispatch(session), stream_stops.dispatch(session)))
+        self.assertEqual(sorted(written), [False, True])
+        await until(lambda: self.stream_of(row)['decision'] == 'stopped', 'the stop to settle')
+        self.assertFalse(await settle(stream_stops.dispatch(session)))
+        self.assert_cancelled_once(session, found)
+        self.assert_stopped(session, row)
+
+    async def reattached(self, session):
+        await session.detach()
+        self.parents.remove(session)
+        attached = await self.start_observed(Observed())
+        self.assertEqual(attached.host_id, session.host_id)
+        return attached
+
+    async def test_a_restart_after_the_cancel_was_journaled_does_not_write_it_again(self):
+        response = self.root / 'response.json'
+        response.write_text('{}')
+        session, row = await self.held(cancel_mode='ignore', response_file=str(response))
+        found = stream_stops.request(self.store, self.stream_of(row)['turn_id'], 'owner')
+        self.assertTrue(await settle(stream_stops.dispatch(session)))
+        attached = await self.reattached(session)
+        self.assertEqual(self.stream_of(row)['dispatch'], 'claimed')
+        self.assertFalse(await settle(stream_stops.dispatch(attached)))
+        self.assert_cancelled_once(attached, found)
+        response.write_text(json.dumps({'stop_reason': 'cancelled'}))
+        self.release.touch()
+        await until(lambda: self.stream_of(row)['decision'] == 'stopped', 'the stop to settle')
+        self.assert_stopped(attached, row)
+        response.write_text(json.dumps({'stop_reason': 'end_turn'}))
+        second = self.row('next ask')
+        await self.send(attached, second)
+        await self.assert_answers_next(attached, second)
+        self.assert_cancelled_once(attached, found)
+
+    async def test_a_restart_after_a_claim_whose_cancel_never_left_writes_it_once(self):
+        session, row = await self.held()
+        found = stream_stops.request(self.store, self.stream_of(row)['turn_id'], 'owner')
+        self.assertTrue(stream_stops.claim(self.store, found))
+        attached = await self.reattached(session)
+        self.assertEqual(self.cancels(), [])
+        self.assertTrue(await settle(stream_stops.dispatch(attached)))
+        await until(lambda: self.stream_of(row)['decision'] == 'stopped', 'the stop to settle')
+        self.assertFalse(await settle(stream_stops.dispatch(attached)))
+        self.assert_cancelled_once(attached, found)
+        self.assert_stopped(attached, row)
+
+
+    async def test_a_reattach_after_the_stop_settled_keeps_the_session_without_a_second_receipt(self):
+        session, row = await self.held()
+        await self.stop(session, row)
+        self.assert_stopped(session, row)
+        attached = await self.reattached(session)
+        self.assertIsNone(attached.protocol.failure)
+        second = self.row('next ask')
+        await self.send(attached, second)
+        await self.assert_answers_next(attached, second)
+        self.assertEqual(self.stop_receipts(), [(stream_stops.RECEIPT, None, None)])
+
+    async def test_a_final_failure_recovers_only_the_message_the_owner_did_not_stop(self):
+        session, first = await self.held()
+        second = self.row('second')
+        await self.send(session, second)
+        self.assertIsNone(self.stream_of(second))
+        stop = stream_stops.request(self.store, self.stream_of(first)['turn_id'], 'owner')
+        rows = set(session._turn_rows)
+        self.assertEqual(rows, {first['id'], second['id']})
+        self.assertTrue(parent_replies.ended(self.store, session.host_id, stop.turn))
+        opencode_recovery.failed(session, 'auth_failed', 'fixture', rows)
+        self.assertEqual([tuple(link) for link in self.store.db.execute(
+            'SELECT message,turn FROM parent_reply_owners ORDER BY message')], [(first['id'], stop.turn), (second['id'], 'recovery')])
+        self.assertFalse(parent_state.owner_replied(self.store, 'chat', self.owner_row(first)))
+
+    async def test_a_stopped_prompt_that_fails_on_the_account_with_a_waiting_neighbour_recovers_only_the_neighbour(self):
+        self.results = asyncio.Event()
+        self.scenario(http_error=401)
+        session = await self.start_observed(Observed())
+        first = self.row('first')
+        await self.send(session, first)
+        await self.opened(first)
+        second = self.row('other')
+        await self.send(session, second)
+        self.assertIsNone(self.stream_of(second))
+        stream_stops.request(self.store, self.stream_of(first)['turn_id'], 'owner')
+        self.assertTrue(await settle(stream_stops.dispatch(session)))
+        self.results.set()
+        await settle(session.wait_closed())
+        self.assertEqual(self.stream_of(first)['decision'], 'stopped')
+        self.assertFalse(parent_state.owner_replied(self.store, 'chat', self.owner_row(first)))
+        self.assertTrue(parent_state.owner_replied(self.store, 'chat', self.owner_row(second)))
 
 
 class OpenCodeRestartReceiptTests(unittest.IsolatedAsyncioTestCase):
@@ -1035,4 +1552,19 @@ class OpenCodeRestartReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.chat.persisted(row)['delivered'], 'uncertain')
         self.assertEqual(self.chat.persisted(row)['receipt'], 'service_restarted')
         self.assertIn('This chat moved from OpenCode to OpenCode', self.restart_prompt())
+        self.assertIn(row['text'], self.restart_prompt())
+
+    async def test_reattach_after_an_account_change_keeps_an_unsent_row_the_new_session_lacks(self):
+        self.chat.scenario(unique_sessions=True)
+        session, row = await self.completed_message()
+        await self.restart(session, False)
+        self.chat.store.put('opencode_active_account', 'two')
+        changed = await self.start()
+        self.assertTrue(changed.switched)
+        self.chat.store.requeue_messages([row['id']])
+        self.assertTrue(self.chat.store.message_batch_sending([row['id']]))
+        await self.restart(changed, True)
+        resumed = await self.start()
+        self.assertEqual((resumed.host_id, resumed.session_id), (changed.host_id, changed.session_id))
+        self.assertEqual(self.chat.persisted(row)['delivered'], 'uncertain')
         self.assertIn(row['text'], self.restart_prompt())

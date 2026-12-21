@@ -11,6 +11,7 @@ import time
 from . import antigravity_accounts, native_ids
 from .acp_protocol import REDACTED, AcpAdapter
 from .control_api import Refused
+from .shared_mcp import context_header
 
 
 SOURCE = 'Antigravity token counts'
@@ -76,7 +77,8 @@ def mcp_secrets(servers):
             name = str(server.get('name'))
             values[name + '-url'] = server.get('url')
             values.update((name + '-header-' + str(index), header.get('value'))
-                          for index, header in enumerate(server.get('headers') or []) if isinstance(header, dict))
+                          for index, header in enumerate(server.get('headers') or [])
+                          if isinstance(header, dict) and not context_header(server.get('url'), header.get('name')))
     return {name: value for name, value in values.items() if isinstance(value, str) and value and value != REDACTED}
 
 
@@ -415,6 +417,13 @@ def subagent_usage(session_home, session_id):
             continue
         usage[conversation] = counts
     return usage
+
+
+def skills_pointer(skills):
+    """Where the agent reads the pinned pstack skills, which it must not change."""
+    return ('Skills: pstack is installed read-only at %s. A skill named pstack:<name> is at %s/<name>/SKILL.md. '
+            'Read a SKILL.md in full before you use its skill; poteto-mode/references/agy-tools.md maps '
+            'Claude tool names to Antigravity. Do not change files in that folder.' % (skills, skills))
 
 
 def subagent_nudge(session_home):

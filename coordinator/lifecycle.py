@@ -17,14 +17,14 @@ ACTIVE_WORKERS = "('queued','running','waiting_for_secret','waiting_for_quota')"
 REPORTED = ('blocked', 'partial')
 
 
-def _last_line(text):
-    lines = (text or '').strip().splitlines()
-    return lines[-1].strip().strip('*`_ ') if lines else ''
+def last_line(text):
+    lines = map(str.strip, reversed((text or '').splitlines()))
+    return next((line for line in lines if line and not re.fullmatch(r'<!--(?:(?!-->).)*-->', line)), '')
 
 
 def result_line(payload):
     """`done`, `blocked` or `partial` from the worker's last line `RESULT: <status> [why]`, or None."""
-    found = re.match(r'RESULT:\s*(done|blocked|partial)\b', _last_line(payload.get('text')), re.IGNORECASE)
+    found = re.match(r'RESULT:\s*(done|blocked|partial)\b', last_line(payload.get('text')).strip('*`_ '), re.IGNORECASE)
     return found.group(1).lower() if found else None
 
 
@@ -90,7 +90,7 @@ class JobLifecycle:
         row = self.store.db.execute('''SELECT json_extract(m.text,'$.text') FROM workers w
             JOIN messages m ON m.source_worker=w.id AND m.kind='worker_result'
             WHERE w.task=? ORDER BY m.id DESC LIMIT 1''', (task,)).fetchone()
-        return one_line(_last_line(row[0]), 300) if row else ''
+        return one_line(last_line(row[0]).strip('*`_ '), 300) if row else ''
 
     def _idle_reminder(self, topic, now):
         if topics.lifecycle(self.store, topic):

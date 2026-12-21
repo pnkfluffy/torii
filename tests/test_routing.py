@@ -51,6 +51,26 @@ class RoutingTests(unittest.TestCase):
                 routing.parse_order(bad)
         for entries in routing.DEFAULT_ROUTES.values():
             self.assertTrue(all(isinstance(routing.parse(entry), dict) for entry in entries))
+            self.assertFalse(any(entry.endswith('@persistent') for entry in entries))
+
+    def test_persistent_effort_route_only_allows_codex_gpt_6_3_astra(self):
+        self.assertEqual(routing.parse('codex/gpt-6.3-astra@persistent'),
+                         {'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'persistent'})
+        for bad in ('codex@persistent', 'codex/gpt-6-luna@persistent', 'codex/gpt-6.2-astra@persistent',
+                    'codex/gpt-6-astra@persistent', 'claude@persistent', 'claude/claude-opus-5-5@persistent',
+                    'antigravity/gemini-4-neon-high@persistent'):
+            with self.subTest(entry=bad), self.assertRaises(control_api.Refused) as caught:
+                routing.parse(bad)
+            self.assertIn('Codex gpt-6.3-astra', str(caught.exception))
+        ok = self.call('routing.set', kind='general', order='codex/gpt-6.3-astra@persistent, claude/claude-opus-5-5@high')
+        self.assertTrue(ok.ok, ok.text)
+        self.assertEqual(self.spawn(kind='general'),
+                         {'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'persistent', 'kind': 'general'})
+        for bad_order in ('claude/claude-opus-5-5@persistent', 'codex/gpt-6-luna@persistent', 'codex@persistent'):
+            with self.subTest(order=bad_order):
+                refused = self.call('routing.set', kind='general', order=bad_order)
+                self.assertFalse(refused.ok)
+                self.assertIn('Codex gpt-6.3-astra', refused.text)
 
     def test_each_provider_route_names_only_models_its_plan_runs(self):
         claude, chatgpt = 'A Claude route must name a Claude model.', 'A ChatGPT route must name a ChatGPT model.'
@@ -89,16 +109,15 @@ class RoutingTests(unittest.TestCase):
 
     def test_spawn_by_kind_uses_the_first_route_that_can_take_the_worker(self):
         self.assertEqual(self.spawn(kind='general'),
-                         {'provider': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high', 'kind': 'general'})
-        self.assertEqual(self.spawn(), self.spawn(kind='general'))
-        self.assertEqual(self.spawn(kind='judgment', effort='max'),
+                         {'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'high', 'kind': 'general'})
+        self.assertEqual(self.spawn(kind='judgment', effort='max', reason='Blind judge'),
                          {'provider': 'claude', 'model': 'claude-fable-5-2', 'effort': 'max', 'kind': 'judgment'})
         self.assertEqual(self.spawn(kind='writing'),
                          {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'medium', 'kind': 'writing'})
-        self.assertEqual(self.spawn(kind='design', provider='codex', model='gpt-6-luna'),
+        owner = self.store.message_save('1:2', 'owner', 'Use Luna for this design.')['id']
+        self.assertEqual(self.spawn(kind='design', reason='UI design', provider='codex', model='gpt-6-luna', message=owner),
                          {'provider': 'codex', 'model': 'gpt-6-luna', 'effort': 'high', 'kind': 'design'})
-        self.assertEqual(self.spawn(provider='codex', effort='low')['kind'], None)
-        for params, text in (({'kind': 'poetry'}, 'judgment, design'),
+        for params, text in (({}, 'workers.spawn needs kind.'), ({'kind': 'poetry'}, 'judgment, design'),
                              ({'kind': 'general', 'model': 'gpt-6-luna'}, 'Give model only with provider.')):
             with self.subTest(params=params):
                 result = self.spawn(**params)
@@ -124,7 +143,7 @@ class RoutingTests(unittest.TestCase):
 
         other = data(tool('tasks_create', message=owner, cross_topic=True, title='Draft a story'))['id']
         self.assertEqual(self.store.task_get(other)['topic'], '1:2')
-        for route in ({'kind': 'writing'}, {'provider': 'claude', 'message': owner}):
+        for route in ({'kind': 'writing'}, {'kind': 'writing', 'provider': 'claude', 'message': owner}):
             with self.subTest(route=route):
                 refused = tool('workers_spawn', task=other, prompt='Write a draft', **route)
                 self.assertTrue(refused['isError'], refused)
@@ -137,53 +156,34 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual([(row['topic'], row['source_worker']) for row in self.store.messages_pending()
                           if row['kind'] == 'worker_result'], [('1:3', worker)])
 
-    def test_coordinator_spawn_requires_an_owner_citation_for_claude_or_codex_overrides(self):
-        with self.store.db:
-            self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
-                                  ('1:3', 1, 3, 'Other chat', self.temp.name))
-            owner = self.store.message_save('1:2', 'owner', 'Use Claude for this job.')['id']
-            callback = self.store.message_save('1:2', 'callback', 'Resume')['id']
-            other = self.store.message_save('1:3', 'owner', 'Use Claude here.')['id']
-
-        def spawn(topic='1:2', **params):
-            return mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
-                'name': 'workers_spawn', 'arguments': dict(task=self.task['id'], prompt='Brief', **params)}}, topic=topic)
-
-        for topic, params in (
-                ('1:2', {'provider': 'claude', 'kind': 'general'}),
-                ('1:2', {'provider': 'codex', 'model': 'gpt-6-luna'}),
-                ('1:2', {'kind': 'design', 'model': 'haiku'}),
-                ('1:2', {'provider': 'claude', 'message': callback}),
-                ('1:2', {'provider': 'claude', 'message': other})):
-            with self.subTest(topic=topic, params=params):
-                result = spawn(topic, **params)
-                self.assertTrue(result['isError'], result)
-                self.assertIn('Pass kind and let Torii pick', result['content'][0]['text'])
-        with patch('coordinator.workers.spawn_refusal', return_value=None):
-            for params, expected in (
-                    ({'provider': 'claude', 'kind': 'general', 'model': 'haiku', 'message': owner}, ('claude', 'haiku', 'general')),
-                    ({'provider': 'antigravity', 'model': 'gemini-4-argon-high'}, ('antigravity', 'gemini-4-argon-high', None)),
-                    ({'provider': 'opencode'}, ('opencode', None, None)),
-                    ({'kind': 'design'}, ('claude', 'claude-opus-5-5', 'design')),
-                    ({}, ('codex', 'gpt-6.2-sol', 'general'))):
-                with self.subTest(params=params):
-                    result = spawn(**params)
-                    self.assertFalse(result['isError'], result)
-                    worker = json.loads(result['content'][0]['text'].splitlines()[-1])['worker']
-                    self.assertEqual(tuple(self.store.db.execute(
-                        'SELECT provider,model,kind FROM workers WHERE id=?', (worker,)).fetchone()), expected)
-        self.assertEqual(self.spawn(provider='claude', kind='general', model='haiku')['model'], 'haiku')
-
-    def test_an_available_antigravity_route_takes_writing_without_goal_secret_or_plugin(self):
+    def test_an_available_antigravity_route_takes_writing_and_plugin_chats(self):
         with patch('coordinator.workers.spawn_refusal', return_value=None):
             self.assertEqual(self.spawn(kind='writing')['provider'], 'antigravity')
             self.assertEqual(self.spawn(kind='writing')['model'], 'gemini-4-argon-high')
             with patch('coordinator.claude_settings.plugin_switches', return_value={'p': True}):
-                self.assertEqual(self.spawn(kind='image')['provider'], 'codex')
-            self.store.put('chat_tags:3:4', ['dev_agent'])
-            self.assertEqual(self.spawn(kind='image')['provider'], 'antigravity')
+                self.assertEqual(self.spawn(kind='image')['provider'], 'antigravity')
             self.store.put('chat_tags:1:2', ['dev_agent'])
-            self.assertEqual(self.spawn(kind='image')['provider'], 'codex')
+            self.assertEqual(self.spawn(kind='image')['provider'], 'antigravity')
+
+    def test_a_dev_chat_routes_a_goal_worker_to_antigravity_first(self):
+        self.store.put('antigravity_enabled', True)
+        self.store.put('opencode_enabled', True)
+        self.store.put('chat_tags:1:2', ['dev_agent'])
+        self.store.put('routes', {'general': ['antigravity/gemini-4-neon-high', 'codex']})
+        task = self.store.task_get(self.task['id'])
+        first = routing.parse('antigravity/gemini-4-neon-high')
+        with patch.dict('coordinator.workers.ACCOUNT_REFUSALS', {'antigravity': lambda store, model: None}):
+            self.assertIsNone(moves.refusal(self.store, first, task, 'Tests pass'))
+            self.assertEqual([moves.text(entry) for entry in routing.candidates(self.store, 'general', task, 'Tests pass')],
+                             ['antigravity/gemini-4-neon-high', 'codex'])
+            self.assertEqual(routing.pick(self.store, 'general', task, 'Tests pass'), first)
+            self.assertEqual(self.spawn(kind='general', goal='Tests pass', work='dev'),
+                             {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'effort': 'medium', 'kind': 'general'})
+        opencode = {'provider': 'opencode', 'model': None}
+        self.assertEqual(moves.refusal(self.store, opencode, task), 'OpenCode workers do not run plugins.')
+        self.store.put('chat_tags:1:2', [])
+        self.assertEqual(moves.refusal(self.store, opencode, task, 'Tests pass'),
+                         "OpenCode workers don't take goals. Use Claude or Codex.")
 
     def test_a_loadout_swap_sets_a_route_list_for_a_while(self):
         owner = self.store.message_save('1:2', 'owner', 'Use Claude for general work today', telegram_message=7)['id']
@@ -216,11 +216,162 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(self.call('routing.set', kind='all').ok)
         self.assertEqual(self.store.get('routes'), {})
         self.store.put('routes', {'general': ['opencode/model-x']})
-        self.assertEqual(routing.routes(self.store)['general'], [routing.parse('codex/gpt-6.2-sol@high')])
+        self.assertEqual(routing.routes(self.store)['general'], [routing.parse('codex/gpt-6.3-astra@high')])
         schema = mcp.input_schema(control_api.BY_ID['workers.spawn'])
         self.assertEqual(schema['properties']['kind']['enum'], list(routing.KINDS))
         self.assertNotIn('provider', schema['required'])
 
+
+    def launch(self, source, **params):
+        arguments = dict({'task': self.task['id'], 'prompt': 'Brief'}, **params)
+        if source == 'cli':
+            return self.call('workers.spawn', **arguments)
+        reply = mcp.dispatch(self.store, {'method': 'tools/call', 'params': {
+            'name': 'workers_spawn', 'arguments': arguments}}, topic='1:2')
+        text = reply['content'][0]['text']
+        return SimpleNamespace(ok=not reply['isError'], text=text,
+                               data=None if reply['isError'] else json.loads(text.splitlines()[-1]))
+
+    def provenance(self, result):
+        self.assertTrue(result.ok, result.text)
+        return dict(self.store.db.execute(
+            'SELECT provider,model,kind,launch_source,route_reason,resolved_route,override_source,override_message '
+            'FROM workers WHERE id=?', (result.data['worker'],)).fetchone())
+
+    def test_every_launch_path_needs_an_explicit_kind(self):
+        self.assertIn('kind', mcp.input_schema(control_api.BY_ID['workers.spawn'])['required'])
+        owner = self.store.message_save('1:2', 'owner', 'Use Claude.')['id']
+        for source in ('cli', 'mcp'):
+            for params in ({}, {'kind': None}, {'provider': 'claude', 'message': owner},
+                           {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'kind': None, 'message': owner}):
+                with self.subTest(source=source, params=params):
+                    result = self.launch(source, **params)
+                    self.assertFalse(result.ok)
+                    self.assertIn('workers.spawn needs kind.', result.text)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM workers').fetchone()[0], 0)
+
+    def test_judgment_and_design_need_a_reason_that_the_worker_keeps(self):
+        for source in ('cli', 'mcp'):
+            for kind in ('judgment', 'design'):
+                for blank in ({}, {'reason': ''}, {'reason': '   '}):
+                    with self.subTest(source=source, kind=kind, blank=blank):
+                        result = self.launch(source, kind=kind, **blank)
+                        self.assertFalse(result.ok)
+                        self.assertIn('kind=%s needs reason=' % kind if not blank else 'for reason.', result.text)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM workers').fetchone()[0], 0)
+        with patch('coordinator.workers.spawn_refusal', return_value=None):
+            judged = self.provenance(self.launch('mcp', kind='judgment', reason=' Independent risky-change review '))
+            designed = self.provenance(self.launch('cli', kind='design', reason='UI design'))
+            general = self.provenance(self.launch('cli', kind='general'))
+        self.assertEqual(judged, {'provider': 'claude', 'model': 'claude-fable-5-2', 'kind': 'judgment',
+                                  'launch_source': 'coordinator:Chat', 'route_reason': 'Independent risky-change review',
+                                  'resolved_route': 'claude/claude-fable-5-2@high', 'override_source': 'route',
+                                  'override_message': None})
+        self.assertEqual((designed['route_reason'], designed['launch_source']), ('UI design', 'cli'))
+        self.assertEqual((general['route_reason'], general['resolved_route']), (None, 'codex/gpt-6.3-astra@high'))
+
+    def test_an_explicit_provider_or_model_needs_a_same_chat_owner_request_on_every_path(self):
+        with self.store.db:
+            self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                                  ('1:3', 1, 3, 'Other chat', self.temp.name))
+            owner = self.store.message_save('1:2', 'owner', 'Use this model.')['id']
+            callback = self.store.message_save('1:2', 'callback', 'Resume')['id']
+            other = self.store.message_save('1:3', 'owner', 'Use this model here.')['id']
+        overrides = ({'provider': 'claude', 'model': 'claude-opus-5-5'}, {'provider': 'claude'},
+                     {'provider': 'codex', 'model': 'gpt-6-luna'}, {'provider': 'antigravity', 'model': 'gemini-4-neon-high'},
+                     {'provider': 'opencode'})
+        with patch('coordinator.workers.spawn_refusal', return_value=None):
+            for source in ('cli', 'mcp'):
+                for override in overrides:
+                    for cited in ({}, {'message': callback}, {'message': other}):
+                        with self.subTest(source=source, override=override, cited=cited):
+                            result = self.launch(source, kind='writing', **override, **cited)
+                            self.assertFalse(result.ok)
+                            self.assertIn('Pass kind and let Torii pick', result.text)
+                    with self.subTest(source=source, override=override, cited=owner):
+                        row = self.provenance(self.launch(source, kind='writing', message=owner, prompt=source, **override))
+                        self.assertEqual((row['provider'], row['kind'], row['override_source'], row['override_message']),
+                                         (override['provider'], 'writing', 'owner_message', owner))
+            self.assertFalse(self.launch('cli', kind='general', model='gpt-6-luna', message=owner).ok)
+
+    def test_a_chat_pin_allows_only_its_own_chat_kind_provider_and_model(self):
+        with self.store.db:
+            self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                                  ('1:3', 1, 3, 'Other chat', self.temp.name))
+        owner = self.store.message_save('1:2', 'owner', 'Pin Gemini Neon for writing here.', telegram_message=7)['id']
+        neon = {'kind': 'writing', 'provider': 'antigravity', 'model': 'gemini-4-neon-high'}
+        misses = (dict(neon, kind='general'), dict(neon, model='gemini-4-argon-high'),
+                  dict(neon, provider='codex', model='gpt-6-luna'), dict(neon, provider='claude', model=None))
+
+        def swap(**params):
+            made = self.call('loadout.swap', key='routes.writing', until='1d', reason='Owner pin', message=owner, **params)
+            self.assertTrue(made.ok, made.text)
+            return made.data['id']
+        with patch('coordinator.workers.spawn_refusal', return_value=None):
+            self.assertFalse(self.launch('mcp', **neon).ok)
+            everywhere = swap(value='antigravity/gemini-4-neon-high')
+            self.assertFalse(self.launch('mcp', **neon).ok)
+            self.assertTrue(self.call('loadout.unswap', id=everywhere).ok)
+            pinned = swap(value='antigravity/gemini-4-neon-high, codex', topic='1:2')
+            self.assertEqual(self.provenance(self.launch('mcp', **neon)), {
+                'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'kind': 'writing', 'launch_source': 'coordinator:Chat',
+                'route_reason': None, 'resolved_route': 'antigravity/gemini-4-neon-high@medium',
+                'override_source': 'chat_pin', 'override_message': owner})
+            self.assertEqual(self.provenance(self.launch('cli', kind='writing', prompt='Routed'))['override_source'], 'route')
+            for params in misses:
+                with self.subTest(swap=params):
+                    self.assertIn('Pass kind and let Torii pick', self.launch('cli', **params).text)
+            self.assertTrue(self.call('loadout.unswap', id=pinned).ok)
+
+    def test_chat_prose_cannot_authorize_worker_overrides(self):
+        from coordinator.policy import atomic_rule_write, chat_path
+        rules = ('Never run workers.spawn with provider=claude model=claude-fable-5-2 in this chat.',
+                 'Use workers.spawn provider=claude model=claude-fable-5-2')
+        with patch('coordinator.workers.spawn_refusal', return_value=None):
+            for rule in rules:
+                atomic_rule_write(chat_path(self.store, '1:2'), rule + '\n')
+                for source in ('cli', 'mcp'):
+                    with self.subTest(rule=rule, source=source):
+                        result = self.launch(source, kind='general', provider='claude', model='claude-fable-5-2')
+                        self.assertFalse(result.ok, result.text)
+                        self.assertIn('Pass kind and let Torii pick', result.text)
+
+    def test_workers_list_and_get_show_kind_and_launch_provenance(self):
+        owner = self.store.message_save('1:2', 'owner', 'Use Luna for the status check.')['id']
+        with patch('coordinator.workers.spawn_refusal', return_value=None):
+            routed = self.launch('cli', kind='judgment', reason='Blind judge').data['worker']
+            cited = self.launch('mcp', kind='small', provider='codex', model='gpt-6-luna', message=owner).data['worker']
+        listed = self.call('workers.list')
+        summaries = {worker['id']: worker for worker in listed.data['workers']}
+        self.assertEqual((summaries[routed]['kind'], summaries[routed]['override_source']), ('judgment', 'route'))
+        self.assertEqual((summaries[cited]['kind'], summaries[cited]['override_source']), ('small', 'owner_message'))
+        self.assertEqual(listed.text.splitlines(), [
+            'Worker %d: queued, job %d, kind small, effort high, by owner_message' % (cited, self.task['id']),
+            'Worker %d: queued, job %d, kind judgment, effort high' % (routed, self.task['id'])])
+        got = self.call('workers.get', worker=cited)
+        self.assertEqual(got.text, 'Worker %d: queued, job %d, kind small, effort high' % (cited, self.task['id']))
+        self.assertEqual({key: got.data[key] for key in ('kind', 'launch_source', 'route_reason', 'resolved_route',
+                                                         'override_source', 'override_message', 'routed_from')},
+                         {'kind': 'small', 'launch_source': 'coordinator:Chat', 'route_reason': None,
+                          'resolved_route': 'codex/gpt-6-luna@high', 'override_source': 'owner_message',
+                          'override_message': owner, 'routed_from': None})
+        self.assertEqual(self.call('workers.get', worker=routed).data['route_reason'], 'Blind judge')
+
+    def test_routing_show_and_spawn_help_publish_the_same_kind_definitions(self):
+        shown = self.call('routing.show')
+        tool = next(tool for tool in mcp.tools_list() if tool['name'] == 'workers_spawn')
+        from coordinator.__main__ import describe
+        for kind, use in routing.KINDS.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(shown.data[kind]['use'], use)
+                self.assertIn('Use for ' + use, shown.text)
+                self.assertIn('%s: %s' % (kind, use), tool['inputSchema']['properties']['kind']['description'])
+                self.assertIn('%s: %s' % (kind, use), describe(control_api.BY_ID['workers.spawn'])['description'])
+        self.assertIn('kind', tool['inputSchema']['required'])
+        for words in ('kind is required', 'judgment and design need reason', 'message=N', 'chat pin'):
+            self.assertIn(words, tool['description'])
+        self.assertIn('all browser-use work (including Ego Lite)', routing.KINDS['small'])
+        self.assertIn('"Needs Fable judgment:" escalations', routing.KINDS['judgment'])
 
 class FallbackTests(unittest.TestCase):
     def setUp(self):
@@ -244,7 +395,7 @@ class FallbackTests(unittest.TestCase):
         self.pool.brokers = {
             'claude': SimpleNamespace(default_model=lambda: 'opus',
                                       capacity=lambda model: self.pool.accounts.select(model=model) is not None),
-            'codex': SimpleNamespace(default_model=lambda: 'gpt-6.2-sol', capacity=lambda model: bool(
+            'codex': SimpleNamespace(default_model=lambda: 'gpt-6.3-astra', capacity=lambda model: bool(
                 self.store.get('codex_enabled', True) and self.pool.codex_accounts.managed()
                 and self.pool.codex_accounts.select() is not None)),
             'antigravity': SimpleNamespace(default_model=lambda: 'g', capacity=lambda model: 'antigravity' not in self.out)}
@@ -270,24 +421,24 @@ class FallbackTests(unittest.TestCase):
             return [moves.text(entry) for entry in moves.chain(self.store, dict({'model': None, 'kind': None}, **worker))]
         self.assertEqual(chain(provider='codex'), ['codex', 'claude/claude-opus-5-5'])
         self.assertEqual(chain(provider='claude', model='claude-haiku-5-5'),
-                         ['claude/claude-haiku-5-5', 'codex/gpt-6.2-sol@high'])
+                         ['claude/claude-haiku-5-5', 'codex/gpt-6.3-astra@high'])
         self.assertEqual(chain(provider='claude', model='claude-haiku-5-5', kind='small'),
                          ['claude/claude-haiku-5-5', 'codex/gpt-6-luna'])
-        self.assertEqual(chain(provider='codex', model='gpt-6.2-sol', kind='general'),
-                         ['codex/gpt-6.2-sol', 'claude/claude-opus-5-5'])
+        self.assertEqual(chain(provider='codex', model='gpt-6.3-astra', kind='general'),
+                         ['codex/gpt-6.3-astra', 'claude/claude-opus-5-5'])
         self.assertEqual(chain(provider='claude', model='claude-fable-5-2', kind='judgment'),
-                         ['claude/claude-fable-5-2', 'claude/claude-opus-5-5@high', 'codex/gpt-6.2-sol'])
+                         ['claude/claude-fable-5-2', 'claude/claude-opus-5-5@high', 'codex/gpt-6.3-astra'])
         self.assertEqual(chain(provider='claude', model='claude-opus-5-5', kind='judgment'),
-                         ['claude/claude-opus-5-5', 'claude/claude-fable-5-2@high', 'codex/gpt-6.2-sol'])
+                         ['claude/claude-opus-5-5', 'claude/claude-fable-5-2@high', 'codex/gpt-6.3-astra'])
         self.assertEqual(chain(provider='claude', model='claude-opus-5-5', kind='general', routed_from='codex'),
-                         ['codex/gpt-6.2-sol@high', 'claude/claude-opus-5-5@high'])
+                         ['codex/gpt-6.3-astra@high', 'claude/claude-opus-5-5@high'])
         self.assertEqual(chain(provider='antigravity', model='gemini-4-argon-high', kind='writing'),
-                         ['antigravity/gemini-4-argon-high', 'claude/claude-opus-5-5', 'codex/gpt-6.2-sol'])
+                         ['antigravity/gemini-4-argon-high', 'claude/claude-opus-5-5', 'codex/gpt-6.3-astra'])
         self.assertEqual(chain(provider='antigravity', model='gemini-4-neon-high', kind='image'),
                          ['antigravity/gemini-4-neon-high', 'codex'])
         self.assertEqual(chain(provider='antigravity', model='gemini-4-neon-high'),
-                         ['antigravity/gemini-4-neon-high', 'codex/gpt-6.2-sol@high', 'claude/claude-opus-5-5'])
-        self.assertEqual(chain(provider='opencode'), ['opencode', 'codex/gpt-6.2-sol@high', 'claude/claude-opus-5-5'])
+                         ['antigravity/gemini-4-neon-high', 'codex/gpt-6.3-astra@high', 'claude/claude-opus-5-5'])
+        self.assertEqual(chain(provider='opencode'), ['opencode', 'codex/gpt-6.3-astra@high', 'claude/claude-opus-5-5'])
         self.store.put('routes', {'general': ['codex/gpt-6.2-sol@high', 'stop']})
         self.assertEqual(chain(provider='codex', model='gpt-6.2-sol', kind='general'), ['codex/gpt-6.2-sol'])
         self.assertEqual(chain(provider='claude', model='claude-opus-5-5'), ['claude/claude-opus-5-5', 'codex/gpt-6.2-sol@high'])
@@ -302,7 +453,7 @@ class FallbackTests(unittest.TestCase):
         self.out.add('codex')
         self.assertIsNone(self.route(self.worker(provider='claude', model='claude-opus-5-5')))
 
-    def test_antigravity_enters_only_through_a_list_that_names_it_and_dev_chats_skip_it(self):
+    def test_antigravity_enters_only_through_a_list_that_names_it_and_takes_dev_chat_goals(self):
         for kind in (None, *routing.KINDS):
             for provider, model in (('claude', 'claude-opus-5-5'), ('codex', 'gpt-6.2-sol')):
                 named = {entry['provider'] for entry in routing.routes(self.store)[kind or 'general']}
@@ -316,7 +467,12 @@ class FallbackTests(unittest.TestCase):
         with patch('coordinator.workers.spawn_refusal', return_value=None):
             self.assertEqual(self.route(worker), 'antigravity/gemini-4-neon-high')
             with patch('coordinator.claude_settings.plugin_switches', return_value={'p': True}):
-                self.assertIsNone(self.route(worker))
+                self.assertEqual(self.route(worker), 'antigravity/gemini-4-neon-high')
+        self.store.put('antigravity_enabled', True)
+        self.store.put('chat_tags:1:2', ['dev_agent'])
+        with patch.dict('coordinator.workers.ACCOUNT_REFUSALS', {'antigravity': lambda store, model: None}):
+            self.assertEqual(self.route(self.worker(provider='codex', kind='image', goal='Tests pass')),
+                             'antigravity/gemini-4-neon-high')
             self.out.add('antigravity')
             self.assertIsNone(self.route(worker))
 
@@ -358,10 +514,10 @@ class FallbackTests(unittest.TestCase):
 
     def test_a_queued_worker_returns_to_its_normal_route(self):
         worker = self.worker(provider='claude', model='claude-opus-5-5', kind='general', routed_from='codex')
-        self.assertEqual(self.route(worker), 'codex/gpt-6.2-sol@high')
+        self.assertEqual(self.route(worker), 'codex/gpt-6.3-astra@high')
         self.assertIsNone(self.route(self.worker(provider='claude', model='claude-opus-5-5', kind='general')))
-        self.assertIsNone(self.route(self.worker(provider='codex', model='gpt-6.2-sol', kind='general')))
-        self.assertEqual(self.route(self.worker(provider='codex', model='gpt-6.2-sol', kind='general'), failed=True),
+        self.assertIsNone(self.route(self.worker(provider='codex', model='gpt-6.3-astra', kind='general')))
+        self.assertEqual(self.route(self.worker(provider='codex', model='gpt-6.3-astra', kind='general'), failed=True),
                          'claude/claude-opus-5-5')
         self.store.put('routes', {'general': ['codex/gpt-6.2-sol', 'claude/claude-opus-5-5']})
         self.assertIsNone(self.route(self.worker(provider='claude', model='claude-opus-5-5', kind='general')))
@@ -395,7 +551,7 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(self.notices(), [])
 
     def test_owner_views_show_the_route_now_and_the_table(self):
-        self.assertEqual(routing.order_line(self.pool), 'Route now: ChatGPT gpt-6.2-sol → Claude Opus 5.5')
+        self.assertEqual(routing.order_line(self.pool), 'Route now: ChatGPT gpt-6.3-astra → Claude Opus 5.5')
         self.out.update({'codex'})
         self.assertEqual(routing.order_line(self.pool), 'Route now: Claude Opus 5.5 · out: ChatGPT')
         self.out.update({'claude'})
@@ -472,6 +628,74 @@ class FallbackTests(unittest.TestCase):
             self.pool.codex_accounts.managed = lambda: True
             self.store.put('codex_enabled', False)
             self.assertEqual(routes(), {'claude': google, 'codex': None, 'antigravity': claude, 'opencode': claude})
+
+
+class FreeCodexAccountRouteTests(unittest.TestCase):
+    """A ChatGPT Free account runs gpt-6-luna but not gpt-6.2-sol, so general work moves on to its next route."""
+
+    def setUp(self):
+        from coordinator.codex_accounts import CodexBroker
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.store = Store(self.root / 'state')
+        self.addCleanup(self.store.close)
+        with self.store.db:
+            self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                                  ('1:2', 1, 2, 'Chat', self.temp.name))
+            self.store.put('codex_auto_switch', True)
+            self.store.put('antigravity_enabled', True)
+            self.store.put('routes', {'general': ['codex/gpt-6.2-sol@high', 'antigravity/gemini-4-neon-high',
+                                                  'claude/claude-opus-5-5@high'],
+                                      'small': ['codex/gpt-6-luna']})
+        self.task = self.store.task_create('1:2', 'Task', worktree=self.temp.name)
+        codex = CodexBroker(self.store)
+        other = SimpleNamespace(default_model=lambda: None, capacity=lambda model: True)
+        self.pool = SimpleNamespace(store=self.store, codex_accounts=codex,
+                                    brokers={'codex': codex, 'antigravity': other, 'claude': other})
+        refusals = patch.dict('coordinator.workers.ACCOUNT_REFUSALS', {'antigravity': lambda store, model: None})
+        refusals.start()
+        self.addCleanup(refusals.stop)
+
+    def accounts(self, **plans):
+        now = time.time()
+        offered = {'pro': ['gpt-6-luna', 'gpt-6.2-sol'], 'free': ['gpt-6-luna']}
+        for alias in plans:
+            (self.root / alias).mkdir(exist_ok=True)
+        with self.store.db:
+            self.store.put('codex_accounts', {alias: {'config_dir': str(self.root / alias), 'enabled': True}
+                                              for alias in plans})
+            self.store.put('codex_account_status', {alias: {
+                'identity': {'email': alias + '@example.com', 'type': 'ChatGPT ' + plan.title(), 'logged_in': True},
+                'observed_at': now, 'models': offered[plan],
+                'usage': {'seven_day': {'utilization': used, 'resets_at': now + 86400}}}
+                for alias, (plan, used) in plans.items()})
+
+    def route(self, kind, model):
+        now = time.time()
+        with self.store.db:
+            worker_id = self.store.db.execute(
+                'INSERT INTO workers(task,topic,provider,prompt,model,kind,fresh,created,updated) '
+                'VALUES (?,?,?,?,?,?,1,?,?)', (self.task['id'], '1:2', 'codex', 'Brief', model, kind, now, now)).lastrowid
+        worker = dict(self.store.db.execute('SELECT * FROM workers WHERE id=?', (worker_id,)).fetchone())
+        entry = moves.next_route(self.pool, worker, self.store.task_get(self.task['id']))
+        return entry and moves.text(entry)
+
+    def test_with_only_a_free_account_small_work_stays_on_codex_and_general_work_moves_on(self):
+        self.accounts(free=('free', 10))
+        self.assertIsNone(self.route('small', 'gpt-6-luna'))
+        self.assertEqual(self.route('general', 'gpt-6.2-sol'), 'antigravity/gemini-4-neon-high')
+
+    def test_with_a_pro_and_a_free_account_general_work_stays_on_codex_on_the_pro_account(self):
+        self.accounts(free=('free', 10), pro=('pro', 10))
+        self.assertIsNone(self.route('general', 'gpt-6.2-sol'))
+        self.assertEqual(self.pool.codex_accounts.select(model='gpt-6.2-sol'), 'pro')
+
+    def test_with_the_pro_account_limited_general_work_moves_on_and_small_work_stays(self):
+        self.accounts(free=('free', 10), pro=('pro', 99))
+        self.assertEqual(self.route('general', 'gpt-6.2-sol'), 'antigravity/gemini-4-neon-high')
+        self.assertIsNone(self.route('small', 'gpt-6-luna'))
+        self.assertIsNone(self.pool.codex_accounts.select(model='gpt-6.2-sol'))
 
 
 class OneMovePerLaunchTests(unittest.IsolatedAsyncioTestCase):

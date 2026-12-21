@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -609,6 +610,88 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.pause_notices(), original)
         self.assertEqual(self.pause_problems(), 1)
 
+    async def test_an_owner_message_written_during_a_credit_check_gets_a_check_of_its_own(self):
+        failed, _ = await self.credit_pause()
+        now = time.time()
+        self.chat.row('Please check credit.')
+        check = opencode_subscription.probe_credit_due
+        late = []
+
+        async def owner_writes_during_the_check(store, aliases=None):
+            if not late:
+                late.append(self.chat.row('I added credit just now.'))
+            await check(store, aliases)
+        with patch.object(opencode_subscription, 'probe_credit', return_value=False) as probe, \
+                patch.object(opencode_subscription, 'probe_credit_due', side_effect=owner_writes_during_the_check):
+            with patch('coordinator.service.time.time', return_value=now):
+                self.assertIs(await self.feed_credit_retry(), failed)
+            probe.assert_called_once()
+            with patch('coordinator.service.time.time', return_value=now + 60):
+                self.assertIs(await self.feed_credit_retry(), failed)
+            self.assertEqual(probe.call_count, 2, 'The message written during the check got no check of its own')
+
+    async def test_a_locked_database_after_a_credit_check_costs_the_chat_one_retry(self):
+        await self.credit_pause()
+        owner = self.chat.row('Please check credit.')
+        owner_key = self.chat.session_key + '_pause_owner'
+        put, locked = self.store.put, []
+
+        def put_once_locked(key, value):
+            if key == owner_key and not locked:
+                locked.append(key)
+                raise sqlite3.OperationalError('database is locked')
+            return put(key, value)
+        feed_once = self.service.feed_once
+
+        async def feed_until_retried():
+            if self.store.get(owner_key) == owner['id']:
+                raise asyncio.CancelledError()
+            return await feed_once()
+        self.service.task_restart_limit, self.service.task_restart_backoff = 2, 0
+        with patch.object(opencode_subscription, 'probe_credit', return_value=False), \
+                patch.object(self.store, 'put', side_effect=put_once_locked), \
+                patch.object(self.service, 'feed_once', side_effect=feed_until_retried):
+            with self.assertRaises(asyncio.CancelledError, msg='The feed loop stopped after one locked write'):
+                await asyncio.wait_for(self.service.supervise('feed', self.service.feed), 20)
+        self.assertEqual(locked, [owner_key])
+        self.assertEqual(self.store.get(owner_key), owner['id'])
+        self.assertEqual([], self.store.db.execute(
+            "SELECT detail FROM problems WHERE code='loop-crashed'").fetchall())
+
+    async def test_an_owner_message_written_to_a_second_chat_during_a_shared_credit_check_gets_its_own_check(self):
+        await self.credit_pause()
+        with self.store.db:
+            self.store.db.execute('INSERT INTO topics(id,chat,thread,name,cwd,enabled) VALUES (?,?,?,?,?,1)',
+                                  ('chat2', 1, 3, 'chat2', str(self.chat.cwd)))
+            for suffix in ('_selection', '_selection_retry_at', '_selection_notice'):
+                self.store.put('coordinator:chat2' + suffix, self.store.get('coordinator:chat' + suffix))
+            self.store.put('coordinator:chat2_pause_owner', 0)
+        self.chat.row('Please check credit.')
+        self.store.message_save('chat2', 'owner', 'Please check credit here too.')
+        gate = asyncio.Event()
+        check = opencode_subscription.probe_credit_due
+
+        async def gated_check(store, aliases=None):
+            await gate.wait()
+            await check(store, aliases)
+        now = time.time()
+        with patch('coordinator.service.PARENT_RECHECK_WAIT', 0.05), \
+                patch.object(opencode_subscription, 'probe_credit', return_value=False) as probe, \
+                patch.object(opencode_subscription, 'probe_credit_due', side_effect=gated_check), \
+                patch('coordinator.service.time.time', return_value=now):
+            self.assertIsNone(await self.service.start_session('chat'))
+            self.store.message_save('chat2', 'owner', 'I added credit just now.')
+            self.assertIsNone(await self.service.start_session('chat2'))
+            gate.set()
+            await settle(asyncio.gather(*self.service.parent_rechecks.values()))
+            self.assertIsNone(await self.service.start_session('chat'))
+            self.assertIsNone(await self.service.start_session('chat2'))
+            probe.assert_called_once()
+            with patch('coordinator.service.time.time', return_value=now + 60), \
+                    patch('coordinator.opencode_subscription.time.time', return_value=now + 60):
+                self.assertIsNone(await self.service.start_session('chat2'))
+            self.assertEqual(probe.call_count, 2, 'The message written to the second chat during the check got no check')
+
     async def test_failed_owner_credit_probes_keep_the_automatic_schedule(self):
         failed, block = await self.credit_pause()
         due = block['until']
@@ -936,6 +1019,56 @@ class OpenCodeQuotaWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(resumed)
         self.chat.parents.append(resumed)
         self.assertIsNone(self.store.get('coordinator:chat_selection_notice'))
+
+    async def test_owner_retry_of_a_rate_limited_chat_survives_a_service_stop_during_the_recheck(self):
+        from coordinator import opencode_runtime
+        from coordinator.session import AccountsUnavailable
+        reset = time.time() + 3600
+        opencode_runtime.record_parent_block(self.store, 'one', 'rate_limited', reset)
+        self.service.pause_parent('chat', AccountsUnavailable(reset, provider='opencode', alias='one'))
+        self.chat.scenario()
+        owner = self.chat.row('The host answers again.')
+        with patch.object(self.service, 'parent_recheck', new_callable=AsyncMock, return_value=False) as interrupted:
+            self.assertIsNone(await self.service.start_session('chat'))
+        interrupted.assert_awaited_once()
+
+        self.service = Service(self.store, None, self.chat.runner, self.chat.cwd)
+        resumed = await self.service.start_session('chat')
+        self.assertIsNotNone(resumed)
+        self.chat.parents.append(resumed)
+        self.service.sessions['chat'] = resumed
+        await self.service.feed_once()
+        await settle(asyncio.gather(*self.service.feed_tasks.values()))
+        await until(resumed.idle)
+        self.assertEqual(self.chat.persisted(owner)['delivered'], 'received')
+
+    async def owner_message_rechecks_a_limit_another_chat_recorded(self, answered_before):
+        from coordinator import opencode_runtime
+        self.chat.scenario()
+        if answered_before:
+            earlier = await self.chat.start()
+            self.chat.parents.append(earlier)
+            await self.chat.send(earlier, self.chat.row('Answered before the limit.'))
+            await until(earlier.idle)
+            await earlier.stop()
+        opencode_runtime.record_parent_block(self.store, 'one', 'rate_limited', time.time() + 3600)
+        owner = self.chat.row('The host answers again.')
+        self.assertIsNone(await self.service.start_session('chat'))
+        resumed = await self.service.start_session('chat')
+        self.assertIsNotNone(resumed, 'the owner message to a chat paused from another chat\'s limit got no recheck')
+        self.chat.parents.append(resumed)
+        self.service.sessions['chat'] = resumed
+        for _ in range(3):
+            await self.service.feed_once()
+            await settle(asyncio.gather(*self.service.feed_tasks.values()))
+            await until(resumed.idle)
+        self.assertEqual(self.chat.persisted(owner)['delivered'], 'received')
+
+    async def test_owner_message_to_an_answered_chat_rechecks_a_limit_another_chat_recorded(self):
+        await self.owner_message_rechecks_a_limit_another_chat_recorded(answered_before=True)
+
+    async def test_first_owner_message_of_a_chat_rechecks_a_limit_another_chat_recorded(self):
+        await self.owner_message_rechecks_a_limit_another_chat_recorded(answered_before=False)
 
     async def test_opencode_retries_do_not_pause_or_relaunch_before_final_error(self):
         release = self.chat.root / 'finish-retries'

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 import uuid
@@ -10,7 +11,7 @@ import uuid
 from coordinator.native_protocol import RunControl
 from coordinator.providers import CODEX_SECRET_OVERRIDES, ProviderRunner
 from coordinator.store import Store
-from tests.support import isolate_shared_mcp_home, settle, stop_test_hosts, until, until_exists
+from tests.support import isolate_shared_mcp_home, settle, stop_test_hosts, until, until_exists, owner_request
 
 
 SERVER = '''#!/usr/bin/env python3
@@ -206,7 +207,8 @@ class CodexSecretsGoalsTests(unittest.IsolatedAsyncioTestCase):
         for index in range(count):
             task = self.store.task_create(topic, 'Queue test %d' % index, worktree=str(self.root))
             spawned = control_api.call(self.store, 'workers.spawn', {
-                'task': task['id'], 'provider': 'codex', 'prompt': 'job prompt'})
+                'task': task['id'], 'provider': 'codex', 'prompt': 'job prompt',
+                    'kind': 'general', 'message': owner_request(self.store, task['id'])})
             self.assertTrue(spawned.ok, spawned.text)
             workers.append(spawned.data['worker'])
         return Service(self.store, None, self.runner, self.root, vault=FakeVault()), topic, workers
@@ -527,6 +529,25 @@ class CodexSecretsGoalsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.request_state(stop), 'uncertain')
             finally:
                 await service.shutdown([run])
+
+    async def test_a_reattached_worker_restarted_for_a_goal_stays_on_its_chatgpt_account(self):
+        home = self.root / 'work-home'
+        home.mkdir()
+        with self.store.db:
+            self.store.put('codex_accounts', {'work': {'config_dir': str(home), 'enabled': True}})
+            self.store.put('codex_account_status', {'work': {
+                'identity': {'email': 'work@example.com', 'logged_in': True}, 'observed_at': time.time()}})
+        with patch.dict(os.environ, {'FAKE_HOLD_TURN': '1', 'FAKE_WAIT_FINISH': '1'}):
+            service, run, worker = await self.reattach_with_pending_goal()
+            try:
+                (self.root / 'finish-turn').touch()
+                self.assertEqual(await settle(service.workers.controls[worker].goal('clear', 'clear')), 'received')
+                await settle(run)
+            finally:
+                await service.shutdown([run])
+        specs = [json.loads(path.read_text()) for path in (self.root / 'state/hosts').glob('*/spec.json')]
+        self.assertEqual(len(specs), 2)
+        self.assertEqual({spec['env'].get('CODEX_HOME') for spec in specs}, {str(home)})
 
     async def test_a_steer_after_reattachment_does_not_hold_the_stop(self):
         with patch.dict(os.environ, {'FAKE_HOLD_TURN': '1', 'FAKE_WAIT_FINISH': '1'}):
@@ -989,7 +1010,8 @@ class CodexSecretsGoalsTests(unittest.IsolatedAsyncioTestCase):
             length,fingerprint,updated) VALUES ('FAKE_SECRET','r','c',?,?,'filled',1,601,?,'abcd1234',1)""",
                               (task['id'], topic, len(value)))
         spawned = control_api.call(self.store, 'workers.spawn', {
-            'task': task['id'], 'provider': 'codex', 'prompt': 'job prompt'})
+            'task': task['id'], 'provider': 'codex', 'prompt': 'job prompt',
+                'kind': 'general', 'message': owner_request(self.store, task['id'])})
         self.assertTrue(spawned.ok, spawned.text)
         pool = WorkerPool(self.store, self.runner, AccountBroker(self.store), vault)
         worker = pool.get(spawned.data['worker'])

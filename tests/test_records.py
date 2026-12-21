@@ -111,6 +111,7 @@ class RecordTests(RecordCase):
             self.store.put('worker_idle_alerts', {'1': {'progress': 9}})
             self.store.put('telegram_update_v1', {'message': 456, 'phase': 'checking'})
             self.store.put('claude_worker_effort', 'high')
+            self.store.put('delegation_acks', False)
         backfill(self.store)
         root = self.store.directory / 'records'
         settings = json.loads((root / 'settings.json').read_text())
@@ -122,11 +123,13 @@ class RecordTests(RecordCase):
         self.assertNotIn('worker_idle_alerts', settings)
         self.assertNotIn('telegram_update_v1', settings)
         self.assertEqual(settings['claude_worker_effort'], 'high')
+        self.assertIs(settings['delegation_acks'], False)
         self.assertNotIn('sk-' + 'x' * 40, (root / 'settings.json').read_text())
         recovered = Store(Path(self.temp.name) / 'restored-config')
         self.addCleanup(recovered.close)
         records_documents.restore(recovered, root)
         self.assertEqual(recovered.get('codex_model'), 'example-model')
+        self.assertIs(recovered.get('delegation_acks'), False)
         self.assertEqual((recovered.directory / 'personal.md').read_text(), 'Personal rule\n')
         self.assertEqual(chat_path(recovered, '-1:2').read_text(), 'Chat rule\n')
         self.assertEqual(records_documents.check(recovered)['count'], 0)
@@ -397,6 +400,19 @@ class RecordTests(RecordCase):
                 self.store.task_update(job['id'], status='done')
         self.assertEqual(self.status(job), 'open')
         self.assertFalse(records_journal.path(self.store.directory, job).exists())
+
+    def test_a_close_inside_an_outer_change_writes_its_record_when_that_change_commits(self):
+        kept, undone = self.store.task_create('-1:2', 'Kept'), self.store.task_create('-1:2', 'Undone')
+        with self.assertRaises(RuntimeError):
+            with self.store.db:
+                self.store.task_update(undone['id'], status='done')
+                raise RuntimeError('later step')
+        self.assertEqual(self.status(undone), 'open')
+        with self.store.db:
+            self.store.task_update(kept['id'], status='done')
+            self.assertFalse(records_journal.path(self.store.directory, kept).exists())
+        self.assertEqual(records_format.read(records_journal.path(self.store.directory, kept))[0]['status'], 'done')
+        self.assertFalse(records_journal.path(self.store.directory, undone).exists())
 
     def test_chat_close_of_waiting_job_matches_check(self):
         job = self.store.task_create('-1:2', 'First')

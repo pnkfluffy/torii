@@ -80,4 +80,72 @@ def update_problem(update):
             if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
                 return 'reaction-' + field + '-objects'
         return None
+    if 'poll_answer' in update:
+        answer = update['poll_answer']
+        if not isinstance(answer, dict) or not _poll_id(answer.get('poll_id')):
+            return 'poll-answer-object'
+        if any(field in answer and not isinstance(answer[field], dict) for field in ('user', 'voter_chat')):
+            return 'poll-answer-voter-object'
+        for field, kind in (('option_ids', int), ('option_persistent_ids', str)):
+            items = answer.get(field, [])
+            if not isinstance(items, list) or len(items) > 12 or any(type(item) is not kind for item in items):
+                return 'poll-answer-' + field
+        return None
+    if 'poll' in update:
+        poll = update['poll']
+        if not isinstance(poll, dict) or not _poll_id(poll.get('id')) or type(poll.get('is_closed')) is not bool:
+            return 'poll-object'
+        return None
     return 'unknown-update-type'
+
+
+def _poll_id(value):
+    return type(value) is str and 1 <= len(value) <= 256
+
+
+QUOTE_STYLES = frozenset({'bold', 'italic', 'underline', 'strikethrough', 'spoiler', 'subscript', 'superscript',
+                          'date_time'})
+
+
+def _flat_rich(value, depth=0):
+    if depth > 16:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = [_flat_rich(item, depth + 1) for item in value]
+        return None if None in parts else ''.join(parts)
+    if not isinstance(value, dict) or not isinstance(value.get('type'), str):
+        return None
+    kind = value['type']
+    if kind in QUOTE_STYLES:
+        return _flat_rich(value.get('text'), depth + 1)
+    field = {'custom_emoji': 'alternative_text', 'mathematical_expression': 'expression'}.get(kind)
+    return value[field] if field and isinstance(value.get(field), str) else None
+
+
+def quote_text(message):
+    """The owner's exact selection from Message.quote, or None when it is absent or malformed.
+
+    Manual text stays verbatim. A quote from a rich message has empty text, so its rich parts are joined
+    with line breaks. The result is context for the agent only, never a command."""
+    quote = message.get('quote')
+    if not isinstance(quote, dict) or not isinstance(quote.get('text'), str):
+        return None
+    position = quote.get('position')
+    if type(position) is not int or position < 0 or quote.get('is_manual', True) is not True:
+        return None
+    text = quote['text']
+    units = len(text.encode('utf-16-le', 'surrogatepass')) // 2
+    entities = quote.get('entities', [])
+    if not isinstance(entities, list) or any(
+            not isinstance(entity, dict) or type(entity.get('offset')) is not int or type(entity.get('length')) is not int
+            or entity['offset'] < 0 or entity['length'] <= 0 or entity['offset'] + entity['length'] > units
+            for entity in entities):
+        return None
+    if not text and isinstance(quote.get('rich_texts'), list):
+        parts = [_flat_rich(part) for part in quote['rich_texts']]
+        text = '' if None in parts else '\n'.join(parts)
+    if not text.strip() or len(text) > 1024 or text != text.encode('utf-8', 'ignore').decode('utf-8'):
+        return None
+    return text

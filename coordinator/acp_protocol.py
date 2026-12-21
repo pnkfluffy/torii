@@ -7,6 +7,7 @@ from enum import Enum
 import json
 from typing import Awaitable, Callable, Optional
 
+from .mcp_authority import NAME as AUTHORITY
 from .native_protocol import RunControl, steer_wire
 
 
@@ -14,14 +15,18 @@ INITIALIZE = {'protocolVersion': 1,
               'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
               'clientInfo': {'name': 'torii', 'version': '1'}}
 CONTINUATIONS = 3
+GOAL_PROMPT = ('/goal {goal}\nThe line above is your goal. Keep working until it is met. A later message /goal <condition> '
+               'replaces it, and /goal clear removes it. End with RESULT: done only when the goal is met; '
+               'otherwise end with RESULT: blocked <why>.')
 REDACTED = '[redacted]'
+CANCELLED = {'outcome': {'outcome': 'cancelled'}}
 
 
 def journal_form(event):
-    """The event as the host journal keeps it: MCP server header values and URLs are redacted."""
+    """The event as the host journal keeps it: MCP server header values, URLs and Torii authority are redacted."""
     params = event.get('params')
     servers = params.get('mcpServers') if isinstance(params, dict) else None
-    if not isinstance(servers, list) or not any(isinstance(server, dict) and 'url' in server for server in servers):
+    if not isinstance(servers, list):
         return event
     redacted = []
     for server in servers:
@@ -30,8 +35,11 @@ def journal_form(event):
             if isinstance(server.get('headers'), list):
                 server['headers'] = [dict(header, value=REDACTED) if isinstance(header, dict) else header
                                      for header in server['headers']]
+        if isinstance(server, dict) and isinstance(server.get('env'), list):
+            server = dict(server, env=[dict(item, value=REDACTED) if isinstance(item, dict) and item.get('name') == AUTHORITY
+                                       else item for item in server['env']])
         redacted.append(server)
-    return {**event, 'params': {**params, 'mcpServers': redacted}}
+    return event if redacted == servers else {**event, 'params': {**params, 'mcpServers': redacted}}
 
 
 @dataclass(frozen=True)
@@ -117,7 +125,7 @@ class AcpRequestError(Exception):
 class AcpProtocol:
     def __init__(self, adapter, process, control: RunControl, session_id, observe_session,
                  reattaching=False, text_limit=200000, cancel_grace=1, mcp_servers=(), persistent=False,
-                 on_prompt=None, separate_prompt=None, session_meta=None):
+                 on_prompt=None, separate_prompt=None, session_meta=None, on_written=None, stops=None):
         if text_limit is not None and text_limit < 1:
             raise ValueError('ACP text limit must be positive')
         self.adapter = adapter
@@ -131,6 +139,10 @@ class AcpProtocol:
         self.session_meta = session_meta
         self.persistent = persistent
         self.on_prompt = on_prompt
+        self.on_written = on_written
+        self.stops = stops
+        self._cancelling = self._cancel_sent = self._last_prompt = None
+        self._stopped_prompts, self._asking, self._withdrawn = set(), set(), set()
         self.separate_prompt = separate_prompt
         self.text = ''
         self.spend = None
@@ -142,18 +154,30 @@ class AcpProtocol:
         self.messages = {}
         self.queued = []
         self._queued_ready = asyncio.Event()
-        self._prompt_written = asyncio.Event()
+        self._prompt_receipts = {}
         self._prompt_messages = ()
         self._completed_prompts = set()
         self.write_lock = asyncio.Lock()
         self.steer_lock = asyncio.Lock()
         self.counter = process.max_request_id()
         self._replay = deque()
+        self._replay_prompts, self._cancelled_prompts = deque(), set()
         if reattaching:
+            prompt = None
             for line in process.written_lines():
                 event = json.loads(line)
                 if isinstance(event, dict) and 'method' in event and type(event.get('id')) is int:
                     self._replay.append(event)
+                    if event['method'] == 'session/prompt':
+                        prompt = event['id']
+                        self._replay_prompts.append(prompt)
+                        if stops is not None and stops(prompt):
+                            self._cancelled_prompts.add(prompt)
+                elif isinstance(event, dict) and event.get('method') == 'session/cancel' and (
+                        (event.get('params') or {}).get('_meta') or {}).get('toriiStop') and prompt is not None:
+                    self._cancelled_prompts.add(prompt)
+            if prompt is not None and process.past_response(prompt) is None and prompt in self._cancelled_prompts:
+                self._cancelling = prompt
         self._starting = True
         self._new_id = next((event['id'] for event in self._replay if event['method'] == 'session/new'), None)
         self._load_id = next((event['id'] for event in self._replay
@@ -183,17 +207,27 @@ class AcpProtocol:
         except ConnectionError:
             pass
 
-    async def write(self, event):
+    async def write(self, event, steers=()):
+        """Write `event`, or call it once the write lock is held for the event to write, or None to write nothing
+        and return False."""
         async with self.write_lock:
             if self.closed:
                 raise BrokenPipeError()
-            journal = journal_form(event)
-            if journal is not event:
-                await self.process.stdin.redacted(json.dumps({**event, 'jsonrpc': '2.0'}),
-                                                  json.dumps({**journal, 'jsonrpc': '2.0'}))
-                return
-            self.process.stdin.write((json.dumps({**event, 'jsonrpc': '2.0'}) + '\n').encode())
-            await self.process.stdin.drain()
+            if callable(event):
+                event = event()
+                if event is None:
+                    return False
+            try:
+                journal = journal_form(event)
+                if journal is not event:
+                    await self.process.stdin.redacted(json.dumps({**event, 'jsonrpc': '2.0'}),
+                                                      json.dumps({**journal, 'jsonrpc': '2.0'}))
+                    return
+                self.process.stdin.write((json.dumps({**event, 'jsonrpc': '2.0'}) + '\n').encode())
+                await self.process.stdin.drain()
+            except BaseException:
+                self.prompt_receipt(steers, 'closed' if getattr(self.process.stdin, 'unsent', False) else 'uncertain')
+                raise
 
     async def request(self, method, params, prior=None, steers=()):
         if prior is None and self._starting and self._replay:
@@ -209,6 +243,7 @@ class AcpProtocol:
             raise RuntimeError('Provider host has a different prior request')
         if method == 'session/prompt':
             self._starting = False
+            self._last_prompt = request_id
             self._prompt_messages = tuple(message_id for message_id, text in steers)
         if method == self.adapter.resume_method:
             self._load_id = request_id
@@ -238,9 +273,11 @@ class AcpProtocol:
                             self.on_prompt(request_id, self._prompt_messages)
                         if self.adapter.before_prompt is not None:
                             self.adapter.before_prompt(self.session_id)
-                    await self.write(event)
+                    await self.write(event, steers)
+                    if method == 'session/prompt' and self.on_written is not None:
+                        self.on_written(request_id, self._prompt_messages)
                 if method == 'session/prompt':
-                    self._prompt_written.set()
+                    self.prompt_receipt(steers, 'received')
                     if not self._started.done():
                         self._started.set_result(None)
                     if self.control.on_outcome is not None:
@@ -264,7 +301,19 @@ class AcpProtocol:
             self.requests.pop(request_id, None)
             if self._prompt_future is future:
                 self._prompt_future = None
+            self.prompt_receipt(steers, 'closed')
             self.finish_input()
+
+    def prompt_receipt(self, steers, receipt):
+        """Answer each idle steer waiting on this prompt write, once, with what that write did."""
+        for message_id, text in steers:
+            future = self._prompt_receipts.pop(message_id, None)
+            if future is not None and not future.done():
+                future.set_result(receipt)
+
+    def drop_queued(self):
+        self.prompt_receipt(self.queued, 'closed')
+        self.queued.clear()
 
     def response(self, method, event):
         if 'error' in event:
@@ -345,6 +394,8 @@ class AcpProtocol:
                         if params.get('sessionId') != self.session_id:
                             raise RuntimeError('Provider host has a different prior session')
                     elif self.queued:
+                        if self._cancel_sent is not None:
+                            await asyncio.shield(self._cancel_sent)
                         count = len(self.queued)
                         if self.separate_prompt is not None:
                             count = 1
@@ -383,6 +434,10 @@ class AcpProtocol:
                 if self._stop_requested:
                     self.complete('stopped', 'owner_stopped')
                     return
+                if reason == 'cancelled' and self.persistent and (self._last_prompt in self._stopped_prompts or (
+                        self.stops is not None and self.stops(self._last_prompt))):
+                    params = None
+                    continue
                 if reason != 'end_turn':
                     code = reason if reason in ('cancelled', 'refusal', 'max_tokens', 'max_turn_requests') else 'invalid_stop_reason'
                     self.complete('failed', code)
@@ -424,13 +479,11 @@ class AcpProtocol:
             if self.persistent:
                 idle = self._prompt_future is None and not self.queued and not self._replay
                 if idle:
-                    self._prompt_written.clear()
+                    receipt = self._prompt_receipts[message_id] = asyncio.get_running_loop().create_future()
                 self.queued.append((message_id, text))
                 self._queued_ready.set()
                 if idle:
-                    await self._prompt_written.wait()
-                    if self.terminal or self.closed:
-                        return 'closed'
+                    return await receipt
                 return 'received'
             native = self.adapter.native_steer
             if native is None:
@@ -494,12 +547,24 @@ class AcpProtocol:
                 self._reply_used_tools = False
             if prompt:
                 self._message_open = False
+                if event['id'] == self._cancelling:
+                    self._cancelling = None
+                if event['id'] in self._replay_prompts:
+                    self._replay_prompts.remove(event['id'])
             if pending is not None and not pending[1].done():
                 method, future = pending
                 try:
                     future.set_result(self.response(method, event))
                 except AcpRequestError as error:
                     future.set_exception(error)
+            if (self.persistent and prior and prior['method'] == 'session/prompt' and event['id'] not in self._completed_prompts
+                    and not self.terminal and not self._stop_requested and (event.get('result') or {}).get('stopReason')
+                    == 'cancelled' and self.stops is not None and self.stops(event['id'])):
+                self._completed_prompts.add(event['id'])
+                self._stopped_prompts.add(event['id'])
+                usage, self.text, self._usage_update = self.prompt_usage(event['result']), '', None
+                return {'type': 'turn.stopped', 'turn_id': event['id'], 'used_tools': used_tools, 'usage': usage,
+                        'messages': list(prior['params'].get('_meta', {}).get('toriiSteers', self._prompt_messages))}
             if (self.persistent and prior and prior['method'] == 'session/prompt'
                     and event['id'] not in self._completed_prompts and not self.terminal
                     and not self._stop_requested and (event.get('result') or {}).get('stopReason') == 'end_turn'):
@@ -516,7 +581,13 @@ class AcpProtocol:
                                       for old in (json.loads(line) for line in self.process.written_lines()))
             if not answered and event['id'] not in self._answering:
                 self._answering.add(event['id'])
-                self.track(self.answer_request(event), 'permission_failed')
+                cancelled = self._cancelling is not None or (
+                    bool(self._replay_prompts) and self._replay_prompts[0] in self._cancelled_prompts)
+                if event['method'] == 'session/request_permission':
+                    self._asking.add(event['id'])
+                    if cancelled:
+                        self._withdrawn.add(event['id'])
+                self.track(self.answer_request(event, cancelled=cancelled), 'permission_failed')
             return None
         params = event.get('params') or {}
         if self._loading or self.terminal or params.get('sessionId') != self.session_id:
@@ -540,7 +611,7 @@ class AcpProtocol:
                 if not self._message_open:
                     self.text = ''
                 self._message_open = True
-                self.text += content['text']
+                self.text += content['text'].replace('\x00', '')
                 if self.text_limit is not None and len(self.text) > self.text_limit:
                     self._reply_has_work = True
                     self.text = self.text[-self.text_limit:]
@@ -556,15 +627,59 @@ class AcpProtocol:
             self._usage_update = update
         return None
 
-    async def answer_request(self, event):
+    async def answer_request(self, event, cancelled=False):
         try:
             if event['method'] == 'session/request_permission':
-                result = await self.adapter.permission(event.get('params') or {})
-                await self.write({'id': event['id'], 'result': result})
+                if event['id'] not in self._asking:
+                    return
+                result = (CANCELLED if cancelled or event['id'] in self._withdrawn or self._cancelling is not None
+                          else await self.adapter.permission(event.get('params') or {}))
+                await self.write(lambda: self._permission_reply(event['id'], result))
             else:
                 await self.write({'id': event['id'], 'error': {'code': -32601, 'message': 'Method not found'}})
         finally:
             self._answering.discard(event['id'])
+            self._asking.discard(event['id'])
+            self._withdrawn.discard(event['id'])
+
+    def _permission_reply(self, request, result):
+        """The one reply to an open permission request, decided as it goes out: cancelled once the owner's Stop
+        withdrew the request, else `result`. None once the request has its reply."""
+        if request not in self._asking:
+            return None
+        withdrawn = request in self._withdrawn
+        self._asking.discard(request)
+        self._withdrawn.discard(request)
+        return {'id': request, 'result': CANCELLED if withdrawn else result}
+
+    def outstanding(self, request_id):
+        """Whether the prompt request `request_id`, as text, still waits for its result."""
+        return any(str(key) == str(request_id) and method == 'session/prompt' and not future.done()
+                   for key, (method, future) in self.requests.items())
+
+    async def interrupt(self, request_id, marker):
+        """Cancel the one outstanding prompt `request_id` for the owner's Stop, and answer each open permission
+        request once as cancelled. Each open request is withdrawn before the cancel waits for the write lock, so a
+        grant decided meanwhile goes out as the cancellation. The cancel names the session, so it goes out only while
+        that prompt still runs, and the next queued prompt waits for it. Return whether it was written."""
+        if self.closed or self.terminal or not self.outstanding(request_id):
+            return False
+        self._cancelling = next(key for key in self.requests if str(key) == str(request_id))
+        self._withdrawn |= self._asking
+        self._cancel_sent, written = asyncio.get_running_loop().create_future(), False
+        cancel = {'method': 'session/cancel', 'params': {'sessionId': self.session_id, '_meta': {'toriiStop': marker}}}
+        try:
+            written = await self.write(lambda: cancel if self.outstanding(request_id) else None)
+        finally:
+            self._cancel_sent.set_result(None)
+            if written is False:
+                self._cancelling = None
+                self._withdrawn.clear()
+        if written is False:
+            return False
+        for request in sorted(self._withdrawn, key=str):
+            await self.write(lambda request=request: self._permission_reply(request, CANCELLED))
+        return True
 
     def track(self, coroutine, failure='protocol_error'):
         task = asyncio.create_task(coroutine)
@@ -585,11 +700,10 @@ class AcpProtocol:
         self.failure = 'owner_stopped' if self._stop_requested else failure
         self.state = AcpState.TERMINAL
         self._queued_ready.set()
-        self._prompt_written.set()
         if self.adapter.queued_receipt == 'queued' and self.control.on_outcome is not None:
             for message_id, text in self.queued:
                 self.control.on_outcome(message_id, 'uncertain')
-        self.queued.clear()
+        self.drop_queued()
         self.control.close()
         for future in self.messages.values():
             if not future.done():
@@ -628,7 +742,7 @@ class AcpProtocol:
             self.state = AcpState.STOPPING
             self.control.close()
             if self.adapter.queued_receipt != 'queued':
-                self.queued.clear()
+                self.drop_queued()
             self._stop_task = self.track(self._cancel())
         return self._stop_task
 

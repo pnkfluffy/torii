@@ -166,7 +166,8 @@ class InvariantTests(unittest.TestCase):
         checks = tuple(check for check in invariants.CHECKS if check[0] == 'sweep')
         with patch.object(invariants, 'CHECKS', checks), patch.object(invariants, 'notice') as notice:
             invariants.check_pending(self.store, now)
-        self.assertEqual(notice.call_args.args[2], 'Periodic cleanup has failed for over a day: cleanup, job-size.')
+        self.assertEqual(notice.call_args.args[2],
+                         'Periodic cleanup has failed for over a day: cleanup (1 item: 1), job-size (1 item: stage).')
         with self.store.db:
             self.store.db.execute("DELETE FROM sweep_failures WHERE sweep IN ('cleanup','job-size')")
         with patch.object(invariants, 'CHECKS', checks), patch.object(invariants, 'notice') as notice:
@@ -209,6 +210,42 @@ class InvariantTests(unittest.TestCase):
         [row] = self.store.db.execute(rows).fetchall()
         self.assertEqual(row['detail'], 'Job storage could not be measured: %s (EACCES)' % locked)
 
+    def test_root_growth_alarms_over_ten_gib_a_day_between_the_last_two_samples(self):
+        now, day, gib = time.time(), invariants.DAY, invariants.GIB
+
+        def growth(*samples):
+            with self.store.db:
+                self.store.db.execute('DELETE FROM storage_samples')
+                self.store.db.executemany('INSERT INTO storage_samples(root,taken,bytes) VALUES (?,?,?)', samples)
+                self.store.put('invariant_storage_checked', 0)
+            with patch.object(invariants, 'large_tree', return_value=False), patch.object(invariants, 'notice') as notice:
+                invariants.check_storage(self.store, now)
+            return [call.args[2] for call in notice.call_args_list if call.args[1] == 'root-growth']
+
+        self.assertEqual(growth(('scratch', now - 60, 50 * gib)), [])
+        self.assertEqual(growth(('scratch', now - day - 60, 45 * gib), ('scratch', now - 60, 50 * gib)), [])
+        self.assertEqual(growth(('results', now - 3 * day, 0), ('results', now - 2 * day, 30 * gib)), [])
+        self.assertEqual(growth(('results', now - 2 * day - 60, 0), ('results', now - day - 60, 11 * gib),
+                                ('results', now - 60, 26 * gib), ('scratch', now - 60, 50 * gib)),
+                         ['Storage roots grew over 10 GiB a day: results (+15.0 GiB/day to 26.0 GiB).'])
+
+    def test_root_growth_combines_multiple_growing_roots_into_one_throttled_notice(self):
+        now, day, gib = time.time(), invariants.DAY, invariants.GIB
+        with self.store.db:
+            self.store.db.executemany('INSERT INTO storage_samples(root,taken,bytes) VALUES (?,?,?)', [
+                ('results', now - day - 10, 0), ('results', now - 10, 15 * gib),
+                ('scratch', now - day - 10, 0), ('scratch', now - 10, 80 * gib),
+                ('worktrees', now - day - 10, 0), ('worktrees', now - 10, 5 * gib),
+            ])
+        invariants.check_growth(self.store, now)
+        invariants.check_growth(self.store, now + 3600)
+        expected = 'Storage roots grew over 10 GiB a day: scratch (+80.0 GiB/day to 80.0 GiB), results (+15.0 GiB/day to 15.0 GiB).'
+        problems = self.store.db.execute("SELECT detail FROM problems WHERE area='invariants' AND code='root-growth'").fetchall()
+        outbox = self.store.db.execute('SELECT text FROM outbox').fetchall()
+        self.assertEqual([row['detail'] for row in problems], [expected])
+        self.assertEqual([row['text'] for row in outbox], ['Torii alert: ' + expected])
+        self.assertLess(expected.index('scratch'), expected.index('results'))
+
     def test_uncommitted_counts_only_record_files(self):
         import subprocess
         root = self.store.directory / 'records'
@@ -221,3 +258,32 @@ class InvariantTests(unittest.TestCase):
             (root / 'chat-1' / '0001.md').write_text('record\n')
             invariants.check_git(self.store, time.time())
         self.assertEqual([call.args[2] for call in pending.call_args_list if call.args[1] == 'uncommitted'], [False, True])
+
+    def test_sweep_alert_summarizes_item_counts_and_relative_paths(self):
+        now = time.time()
+        old = now - invariants.DAY - 10
+        cases = [
+            ([str(self.store.directory / 'scratch' / 'task-14059')],
+             'Periodic cleanup has failed for over a day: cleanup (1 item: scratch/task-14059).'),
+            ([str(self.store.directory / 'scratch' / 'task-14059'),
+              str(self.store.directory / 'scratch' / 'task-14640')],
+             'Periodic cleanup has failed for over a day: cleanup (2 items: scratch/task-14059, scratch/task-14640).'),
+            ([str(self.store.directory / 'scratch' / 'task-14059'),
+              str(self.store.directory / 'scratch' / 'task-14640'),
+              '/Users/secret-owner/private/store/task-99',
+              str(self.store.directory / 'worktrees' / 'task-14999')],
+             'Periodic cleanup has failed for over a day: cleanup (4 items: scratch/task-14059, scratch/task-14640, task-99, and 1 more).'),
+        ]
+        for items, expected in cases:
+            with self.subTest(count=len(items)):
+                with self.store.db:
+                    self.store.db.execute('DELETE FROM sweep_failures')
+                    self.store.db.executemany(
+                        'INSERT INTO sweep_failures(sweep,item,failures,since,failed,retry) VALUES (?,?,9,?,?,?)',
+                        [('cleanup', item, old + index, now - 60, now + 60) for index, item in enumerate(items)])
+                text = invariants.pending_text(self.store, 'sweep', invariants.DAY, now)
+                self.assertEqual(text, expected)
+                self.assertNotIn(str(self.store.directory), text)
+                self.assertNotIn('/Users/secret-owner', text)
+        self.assertEqual(invariants.sweep_item(Mock(directory=str(self.store.directory)),
+                                               str(self.store.directory / 'scratch' / 'task-1')), 'scratch/task-1')

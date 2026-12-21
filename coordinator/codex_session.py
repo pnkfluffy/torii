@@ -11,15 +11,15 @@ import sys
 import time
 import uuid
 
-from . import problems, parent_state
-from .parent_replies import abandoned, completed, failed, outbox_cursor, started
+from . import memory, mcp_authority, problems, parent_state, parent_streams, stream_stops
+from .parent_replies import abandoned, completed, detached, failed, outbox_cursor, started, stopped
 from .claude_settings import PSTACK, plugin_switches
 from .codex_accounts import CodexBroker, codex_environment, codex_skills_pointer
 from .extension import active
 from .failures import internal_detail
 from .native_protocol import NativeProtocol, RequestRejected, RunControl
 from .policy import chat_policy
-from .providers import ProviderRunner, codex_reasoning_effort
+from .providers import ProviderRunner
 from .session import AccountsUnavailable, message_row_groups, message_uuid
 from .shared_mcp import read_entries, codex_launch, codex_inherited, codex_selected
 from .scrub import Scrubber
@@ -45,30 +45,56 @@ def transcript_path(home, thread):
     return next(iter(sorted((Path(home) / 'sessions').glob('**/rollout-*-' + thread + '.jsonl'))), None)
 
 
-def codex_transcript_receipts(path, rows):
+def codex_transcript_entries(path, rows):
     wanted = set(rows)
-    found = set()
     with open(path, errors='replace') as stream:
         for line in stream:
             try:
                 entry = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(entry, dict):
+            if not isinstance(entry, dict) or entry.get('isSidechain') is True:
                 continue
-            payload = entry.get('payload') or {}
-            if not isinstance(payload, dict):
+            payload = entry.get('payload')
+            if not isinstance(payload, dict) or payload.get('model') == '<synthetic>':
                 continue
-            if entry.get('type') == 'response_item' and payload.get('role') == 'user':
+            text = None
+            if entry.get('type') == 'event_msg' and payload.get('type') == 'user_message':
+                text = payload.get('message')
+            elif entry.get('type') != 'response_item':
+                continue
+            elif payload.get('role') == 'user':
                 content = payload.get('content') or []
                 text = '\n'.join(item.get('text', '') for item in content if isinstance(item, dict))
-            elif entry.get('type') == 'event_msg' and payload.get('type') == 'user_message':
-                text = payload.get('message') or ''
-            else:
-                continue
+            elif payload.get('type') == 'function_call_output':
+                yield parent_state.ToolResult(payload.get('call_id'), payload.get('output'))
+            elif (payload.get('type') == 'function_call' and payload.get('namespace') == 'mcp__torii'
+                  and payload.get('name') == 'telegram_send'):
+                try:
+                    arguments = json.loads(payload.get('arguments') or '')
+                except (TypeError, ValueError):
+                    arguments = None
+                yield parent_state.Send(payload.get('call_id'), arguments)
+            elif payload.get('role') == 'assistant' or payload.get('type') in ('function_call', 'custom_tool_call'):
+                yield None
             if isinstance(text, str):
-                found.update(int(row) for row in re.findall(r'\bmessage=(\d+) kind=', text) if int(row) in wanted)
-    return found
+                yield {int(row) for row in re.findall(r'\bmessage=(\d+) kind=', text) if int(row) in wanted}
+
+
+def codex_transcript_receipts(path, rows):
+    return {row for found in codex_transcript_entries(path, rows) if isinstance(found, set) for row in found}
+
+
+def _thread_opened(process):
+    """Whether the app-server behind a host ever opened the thread. Torii can stop between launching a host and
+    the thread start or resume answer; that host refuses every turn, so it must be replaced, not reused."""
+    for line in process.written_lines():
+        request = json.loads(line)
+        if request.get('method') in ('thread/start', 'thread/resume'):
+            response = process.past_response(request['id'])
+            if response is not None and 'result' in response:
+                return True
+    return False
 
 
 class CodexCoordinatorSession:
@@ -90,10 +116,12 @@ class CodexCoordinatorSession:
         self.account_alias = self.model = self.usage_policy = None
         self.tasks = []
         self._monitor_task = self._stop_task = None
+        self._starting = False
         self._stopping = self.closed = self.rejected = self.busy = self.turn_open = False
         self.stale = self.outdated = self.resume_failed = self.switched = False
         self._failure = None
         self._turn_rows, self._unreplayed, self._lost, self._relaunch_rows = set(), set(), set(), set()
+        self._tool_turns = set()
         self._rows = {}
         self._unread_reattach_events = 0
         self._sending = 0
@@ -104,10 +132,11 @@ class CodexCoordinatorSession:
         self._limits = {}
         self._rate_limited = False
         self._home = None
+        self.stream = parent_streams.Stream(self)
 
     @classmethod
     async def start(cls, store, runner_or_binaries, cwd, model, instructions, mcp_config=None,
-                    on_turn=None, receipt_timeout=30, topic=None):
+                    on_turn=None, receipt_timeout=30, topic=None, observer=None):
         runner = (runner_or_binaries if isinstance(runner_or_binaries, ProviderRunner)
                   else ProviderRunner(store.directory, binaries=runner_or_binaries))
         home = next((item['id'] for item in store.topics() if item['enabled'] and item['cwd'] == str(cwd)), None)
@@ -117,6 +146,7 @@ class CodexCoordinatorSession:
         if reattach_only and not store.get(key + '_host'):
             return None
         session = cls(store, runner, on_turn, receipt_timeout, key)
+        session.stream.observer = observer
         client_key = (str((runner.state_dir / 'hosts').resolve()), key)
         if client_key in parent_state._active_clients:
             raise BlockingIOError('Coordinator already has an attached client')
@@ -124,11 +154,11 @@ class CodexCoordinatorSession:
         if not binary:
             raise AccountsUnavailable(None, provider='codex', alias=session.router.active())
         selected_model = store.get('codex_model') or (
-            runner.codex_model() if callable(runner.codex_model) else runner.codex_model) or 'gpt-6.2-sol'
+            runner.codex_model() if callable(runner.codex_model) else runner.codex_model) or 'gpt-6.3-astra'
         agent = parent_state.effective_agent(store, key, 'codex', selected_model)
         selected_model = agent['model']
         saved_host = store.get(key + '_host')
-        alias = session.router.parent_account()
+        alias = session.router.parent_account(selected_model)
         env = session.router.environment(alias) if alias is not None else None
         if env is None and saved_host:
             account_home = (session.router.accounts().get(saved_host.get('account')) or {}).get('config_dir')
@@ -136,7 +166,7 @@ class CodexCoordinatorSession:
                 env = codex_environment(account_home)
         policy = chat_policy(store, key)
         skill_text = ''
-        prompt = instructions + '\nCurrent usage policy:\n' + policy
+        prompt = instructions + '\nCurrent usage policy:\n' + policy + memory.parent_instructions(store, topic or main)
         if env is not None:
             pstack = plugin_switches(store, topic or main).get(PSTACK) is not False
             skill_text = '\n## Codex skills\n\n' + codex_skills_pointer(env, pstack)
@@ -154,11 +184,11 @@ class CodexCoordinatorSession:
                 probe_error = error
                 inherited = set()
             mcp_servers = codex_selected(store, mcp_servers, inherited, topic=topic or main)
-        overrides = cls.overrides(store, topic=topic or main, key=key, servers=mcp_servers)
+        overrides = cls.overrides(store, topic=topic or main, key=key, servers=mcp_servers, model=selected_model)
         from .mcp import tools_hash
         from .cli_identity import identity, PACKAGES
         fingerprint_content = {'tools': tools_hash(store), 'model': selected_model,
-            'effort': codex_reasoning_effort(agent['effort']),
+            'effort': agent['effort'],
             'instructions': instructions + skill_text, 'overrides': overrides,
             'binary': binary, 'cli': identity(binary, PACKAGES['codex'])}
         if entries:
@@ -209,6 +239,7 @@ class CodexCoordinatorSession:
                                                on_handoff=session._turn_starting)
             if attached:
                 session._restore_state(attached['past'])
+            session._starting = not attached
             session.tasks = [asyncio.create_task(session._read_stream()), session.protocol.input_closed]
             session._monitor_task = asyncio.create_task(session._monitor())
             if not attached:
@@ -228,6 +259,7 @@ class CodexCoordinatorSession:
                     await session.protocol.start('', cwd, True, selected_model, developer_instructions=prompt)
             else:
                 session.protocol.counter = session.process.max_request_id()
+                session.outdated = session.outdated or not _thread_opened(session.process)
                 session.control.bind(session.protocol.steer)
             session._find_transcript()
             lost = store.get(key + '_lost')
@@ -235,6 +267,7 @@ class CodexCoordinatorSession:
                 session.stale, session._lost = True, set(lost)
             elif lost:
                 session._settle(lost)
+            session._starting = False
             if session.movable() and session.idle():
                 session.relaunch()
             return session
@@ -252,14 +285,14 @@ class CodexCoordinatorSession:
             raise
 
     @staticmethod
-    def overrides(store, topic=None, key='coordinator', servers=None):
+    def overrides(store, topic=None, key='coordinator', servers=None, model=None):
         root = str(Path(__file__).resolve().parents[1])
-        values = {'model_reasoning_effort': codex_reasoning_effort(parent_state.effective_agent(store, key, 'codex')['effort']),
+        values = {'model_reasoning_effort': parent_state.effective_agent(store, key, 'codex', model)['effort'],
                   'mcp_servers.torii.command': sys.executable,
                   'mcp_servers.torii.args': [str(Path(root) / 'scripts' / 'torii-cli.py'), '--state-dir', str(store.directory), 'mcp'] +
                       (['--topic=' + topic] if topic else []),
-                  'mcp_servers.torii.env': {'PYTHONPATH': root}, 'mcp_servers.torii.required': True,
-                  'mcp_servers.torii.startup_timeout_sec': 30,
+                  'mcp_servers.torii.env': {'PYTHONPATH': root}, 'mcp_servers.torii.env_vars': [mcp_authority.NAME],
+                  'mcp_servers.torii.required': True, 'mcp_servers.torii.startup_timeout_sec': 30,
                   'mcp_servers.torii.default_tools_approval_mode': 'approve',
                   'mcp_servers.torii.omit_tools_from': ['deferred', 'code_mode']}
         upload_timeout = active().telegram_upload_timeout()
@@ -311,14 +344,14 @@ class CodexCoordinatorSession:
         for line in past:
             raw_event = json.loads(line)
             event = self.protocol.handle(raw_event, replay=True)
-            self._response_received(raw_event)
+            self._response_received(raw_event, replay=True)
             if event is not None:
                 self._apply_event(event, replay=True)
         if self.protocol.turn_id:
             self.busy = self.turn_open = True
         self._track(self._turn_rows)
 
-    def _response_received(self, event):
+    def _response_received(self, event, replay=False):
         if 'id' not in event or 'result' not in event:
             return
         request = self.process.past_request(event['id'])
@@ -335,7 +368,12 @@ class CodexCoordinatorSession:
                             self._reply_started(turn_id, snapshot['outbox'],
                                                 self._rows.get(params.get('clientUserMessageId'), ()))
                             self.store.db.execute('DELETE FROM settings WHERE key=?', (key,))
+                if (not replay and request['method'] == 'turn/start' and turn_id not in self._turn_messages
+                        and str(event['id']) in self.stream.pending_requests):
+                    self.stream.bind(turn_id)
                 self._confirm(params.get('clientUserMessageId'), turn_id)
+                if not replay:
+                    self.stream.confirm(turn_id, self._turn_messages.get(turn_id, ()))
 
     def _reply_started(self, turn, outbox=None, rows=()):
         with self.store.transaction():
@@ -357,6 +395,7 @@ class CodexCoordinatorSession:
                                    (cursor, self.host_id, str(turn)))
 
     def _turn_starting(self, request):
+        self.stream.wrote(request)
         topic = (self.key.split(':', 1)[1] if self.key != 'coordinator' else
                  self.store.get('coordinator_session_topic') or self.store.get('coordinator_home_topic'))
         with self.store.transaction():
@@ -374,10 +413,14 @@ class CodexCoordinatorSession:
                 self.store.messages_confirm(rows, 'replayed')
                 for row in rows & self._turn_rows:
                     handed_off(self.store, row)
+            if turn_id is not None:
+                parent_streams.reconcile(self, turn_id, rows)
             self._unreplayed.difference_update(rows)
 
     def _apply_event(self, event, replay=False):
         kind = event.get('type')
+        if kind == 'assistant':
+            self._tool_turns.add(event.get('turn_id'))
         if kind == 'assistant' and not replay:
             from .reactions import parent_tools
             with self.store.db:
@@ -387,20 +430,29 @@ class CodexCoordinatorSession:
             self._confirm(event['message_id'], event.get('turn_id'))
         elif kind == 'item.completed':
             self._replies[event.get('turn_id')] = event['item']['text']
-        elif kind in ('turn.completed', 'turn.failed'):
+        elif kind in ('turn.completed', 'turn.failed', 'turn.stopped'):
             turn_id = event.get('turn_id')
             rows = self._turn_messages.pop(turn_id, set()) if turn_id is not None else set(self._turn_rows)
             reply = self._replies.pop(turn_id, '')
+            used_tools = turn_id in self._tool_turns
+            self._tool_turns.discard(turn_id)
             self.busy = self.turn_open = self.protocol.turn_id is not None
             if replay:
                 self._turn_rows -= rows
                 self._rows = {wire: members for wire, members in self._rows.items() if members.isdisjoint(rows)}
                 return
+            halted = kind != 'turn.completed' and stopped(self.store, self.host_id, turn_id)
+            if kind == 'turn.stopped':
+                kind, event = 'turn.failed', dict(event, error={'code': None if halted else 'provider_error'})
             code = event['error'].get('code') if kind == 'turn.failed' else None
-            if code == 'quota_limited':
+            moved = not halted and code == 'model_unavailable' and not (reply or used_tools) and self._model_refused(rows)
+            if code == 'quota_limited' or moved:
                 with self.store.db:
                     abandoned(self, turn_id)
-                    self.router.record_rate_limit(self.account_alias, self._limits, rejected=True, parent=True)
+                    if not moved:
+                        self.router.record_rate_limit(self.account_alias, self._limits, rejected=True, parent=True)
+                self._rows = {wire: members for wire, members in self._rows.items() if members.isdisjoint(self._turn_rows)}
+                parent_state.refuse_turn(self, self._turn_rows - self._unreplayed)
                 self.relaunch(self._turn_rows | self._unreplayed)
                 return
             if self.on_turn:
@@ -413,6 +465,7 @@ class CodexCoordinatorSession:
             with self.store.db:
                 if kind == 'turn.completed' and not self._stopping:
                     completed(self, turn_id, rows, reply)
+                    self.router.took_work(self.account_alias)
                 elif self._stopping or self.rejected:
                     abandoned(self, turn_id)
                 else:
@@ -451,11 +504,14 @@ class CodexCoordinatorSession:
                     self._unread_reattach_events -= 1
                 raw_event = json.loads(raw)
                 event = self.protocol.handle(raw_event)
+                self.stream.codex(raw_event)
                 if (raw_event.get('method') == 'turn/started' and
                         raw_event.get('params', {}).get('threadId') == self.session_id):
                     turn = raw_event['params']['turn']['id']
                     self._reply_started(turn, rows=self._turn_messages.get(turn, ()))
                 self._response_received(raw_event)
+                if 'id' in raw_event and 'method' not in raw_event:
+                    self.stream.answered(raw_event['id'])
                 if self.protocol.turn_id:
                     self.busy = self.turn_open = True
                 if event is not None:
@@ -500,13 +556,61 @@ class CodexCoordinatorSession:
             self._sending -= 1
 
     def idle(self, *, ignore_recovery=False):
-        return not (self.busy or self.turn_open or (self._sending and parent_state.selection_changed(self)) or
+        return not (self._starting or self.busy or self.turn_open or
+                    (self._sending and parent_state.selection_changed(self)) or
                     self._unread_reattach_events or self._unreplayed or
                     self._recovery_uncertain and not ignore_recovery or self.protocol.background or self.protocol.pending)
 
     def movable(self):
-        return (parent_state.selection_changed(self) or self.stale or self.outdated or
-                self._rate_limited or self.account_alias != (self.router.parent_account() or self.router.active()))
+        target = self.router.parent_account(self.model)
+        if target is None and self.router.parent_account() is None:
+            target = self.router.active()
+        return (parent_state.selection_changed(self) or self.stale or self.outdated or self._rate_limited or
+                target is not None and self.account_alias != target or
+                target is None and self.account_alias is not None and self._rerouted())
+
+    def interruptible(self, stop):
+        return not self.closed and stop.turn in self.protocol._open_turns
+
+    async def interrupt(self, stop):
+        """Interrupt the one turn the owner stopped, by its own ID, so no other turn of the thread can end."""
+        try:
+            await self.protocol.request('turn/interrupt', {'threadId': self.session_id, 'turnId': stop.turn})
+        except RequestRejected:
+            return False
+        return True
+
+    def interrupt_written(self, stop):
+        return stream_stops.journaled(self.process, lambda event: event.get('method') == 'turn/interrupt' and (
+            event.get('params') or {}).get('turnId') == stop.turn)
+
+    def _rerouted(self):
+        """Whether another ChatGPT account that offers the model, or the next provider of the chat's queue, can
+        take this chat now."""
+        from .accounts import AccountBroker
+        from .parent import route
+        provider, alias = route(self.store, AccountBroker(self.store), self.router, self.key, self.runner)
+        return alias is not None and (provider, alias) != ('codex', self.account_alias)
+
+    def _model_refused(self, rows):
+        """Whether the refused turn moves: stop offering the model on this account and say whether another account
+        or provider runs it now. The chat stays put, with the unavailable-model reply, while another turn or message
+        is open, after a reattach Torii could not read, or when the store records a tool or a delivered reply."""
+        if (self._stopping or self.rejected or self._recovery_uncertain or self.account_alias is None or
+                getattr(self.process, 'history_damaged', False) or self.protocol.turn_id is not None or
+                self.protocol.background or self.protocol.pending or
+                self._turn_rows - self._unreplayed - rows - stream_stops.fenced(self.store, self._turn_rows)
+                or self._acted(rows)):
+            return False
+        self.router.refuse_model(self.account_alias, self.model)
+        return self._rerouted()
+
+    def _acted(self, rows):
+        """Whether the store records a tool run, a job or a delivered reply for any of these messages."""
+        found = self.store.db.execute(
+            'SELECT id, topic, telegram_message, turn_tools > 0 OR EXISTS (SELECT 1 FROM tasks WHERE origin=messages.id)'
+            ' AS acted FROM messages WHERE id IN (%s)' % ','.join('?' * len(rows)), sorted(rows)).fetchall()
+        return any(row['acted'] or parent_state.owner_replied(self.store, row['topic'], row) for row in found)
 
     def relaunch(self, rows=()):
         if not parent_state.topic_enabled(self.store, self.key):
@@ -526,9 +630,9 @@ class CodexCoordinatorSession:
 
     def _settle(self, rows):
         self._find_transcript()
-        path = self.transcript_path
-        parent_state.settle(self.store, self.key, rows,
-                            lambda rows: codex_transcript_receipts(path, rows) if path and Path(path).is_file() else set())
+        path = self.transcript_path if self.transcript_path and Path(self.transcript_path).is_file() else None
+        parent_state.settle(self.store, self.key, rows, followed=lambda rows: parent_state.followups(
+            codex_transcript_entries(path, rows) if path else ()))
 
     async def stop(self):
         if self._stop_task is None:
@@ -546,18 +650,16 @@ class CodexCoordinatorSession:
         with self.store.db:
             abandoned(self)
 
-    async def detach(self):
+    async def detach(self, deadline=None):
         self._stopping = True
-        with self.store.db:
-            abandoned(self)
+        detached(self, deadline)
         self.control.close()
         self._monitor_task.cancel()
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(self._monitor_task, *self.tasks, return_exceptions=True)
         self.process.detach()
-        with self.store.db:
-            abandoned(self)
+        detached(self, deadline)
         parent_state._active_clients.discard((str((self.runner.state_dir / 'hosts').resolve()), self.key))
 
     async def wait_closed(self):
